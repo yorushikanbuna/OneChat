@@ -90,7 +90,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 } else {
                     "独立窗口"
                 };
-                format!("{}\n{} · {st}\n{}", c.name(), c.kind.label(), c.embedded.is_some() as u8)
+                format!("{}\n{} · {st}\n{}\n{}", c.name(), c.kind.label(), c.embedded.is_some() as u8, c.kind.can_embed() as u8)
             }),
             _ => None,
         };
@@ -472,6 +472,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 let title = lines.next().unwrap_or("").to_owned();
                 let subtitle = lines.next().unwrap_or("").to_owned();
                 let attached = lines.next() == Some("1");
+                let can_embed = lines.next() == Some("1");
                 let mut rows = vec![
                     ui::PopoverRow::Identity { title, subtitle },
                     ui::PopoverRow::Action {
@@ -501,7 +502,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         danger: false,
                     });
                 }
-                if !attached {
+                if !attached && can_embed {
                     rows.push(ui::PopoverRow::Action {
                         id: 4,
                         label: "定位窗口",
@@ -511,19 +512,21 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         danger: false,
                     });
                 }
-                rows.push(ui::PopoverRow::Divider);
-                rows.push(ui::PopoverRow::Action {
-                    id: if attached { 5 } else { 6 },
-                    label: if attached { "弹出窗口" } else { "接入窗口" },
-                    icon: if attached {
-                        ui::PopoverIcon::Detach
-                    } else {
-                        ui::PopoverIcon::Dock
-                    },
-                    checked: false,
-                    toggle: None,
-                    danger: false,
-                });
+                if can_embed {
+                    rows.push(ui::PopoverRow::Divider);
+                    rows.push(ui::PopoverRow::Action {
+                        id: if attached { 5 } else { 6 },
+                        label: if attached { "弹出窗口" } else { "接入窗口" },
+                        icon: if attached {
+                            ui::PopoverIcon::Detach
+                        } else {
+                            ui::PopoverIcon::Dock
+                        },
+                        checked: false,
+                        toggle: None,
+                        danger: false,
+                    });
+                }
                 let choice = ui::show_popover_sized(host, dark, "账号菜单", rows, anchor, 188, true);
                 if let Some(act) = choice {
                     APP.with(|cell| {

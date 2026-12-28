@@ -132,7 +132,6 @@ pub(super) struct App {
     toast: Option<(String, Instant)>,
     toast_win: ui::ToastWindow,
     hover_card: ui::HoverCard,
-    header_colors: HashMap<u64, u32>,
     last_esc_toast: Option<Instant>,
     wechat_self_hide_at: Option<(u64, Instant)>,
     last_balloon_client_id: Option<u64>,
@@ -149,6 +148,7 @@ pub(super) struct App {
     badge_interval_ms: u32,
     hidden_since: Option<Instant>,
     dark: bool,
+    header_dark: bool,
     pub(super) tray: bool,
     last_tray_open: Option<Instant>,
     skip_next_tray_up: bool,
@@ -225,7 +225,6 @@ impl App {
             toast: None,
             toast_win: ui::ToastWindow::new(),
             hover_card: ui::HoverCard::new(),
-            header_colors: HashMap::new(),
             last_esc_toast: None,
             wechat_self_hide_at: None,
             last_balloon_client_id: None,
@@ -242,6 +241,7 @@ impl App {
             badge_interval_ms: 0,
             hidden_since: None,
             dark,
+            header_dark: desktop::system_dark(),
             tray,
             last_tray_open: None,
             skip_next_tray_up: false,
@@ -450,11 +450,11 @@ impl App {
         let r = ui::rect(self.host);
         let dpi = GetDpiForWindow(self.host).max(96) as i32;
         let vis = self.visible_indices();
-        let pending_free = self.clients.iter().filter(|c| c.embedded.is_none()).count();
+        let pending_free = self.clients.iter().filter(|c| c.kind.can_embed() && c.embedded.is_none()).count();
         let cur_state = self
             .current()
             .map(|c| (c.embedded.is_some(), pending_free));
-        ui::compute_layout(
+        let mut layout = ui::compute_layout(
             r.right,
             r.bottom,
             dpi,
@@ -462,7 +462,12 @@ impl App {
             self.only_unread,
             cur_state,
             self.scroll_x,
-        )
+        );
+        if self.current().is_some_and(|c| !c.kind.can_embed()) {
+            layout.hero_link = None;
+            layout.hero_secondary = None;
+        }
+        layout
     }
 
     unsafe fn screen_rect_for(&self, hit: ui::Hit) -> Option<RECT> {
@@ -480,54 +485,6 @@ impl App {
         Some(r)
     }
 
-    unsafe fn sample_header_color(&mut self) -> bool {
-        let Some(c) = self.current() else { return false };
-        if c.embedded.is_none() || c.parked() || c.hidden_by_close()
-            || IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0
-            || self.qq_curtain.is_some() || !c.valid()
-        {
-            return false;
-        }
-        let hwnd = c.hwnd;
-        let id = c.id;
-        // 企业微信顶部 28 DIP 由独立标题窗绘制，读取其下方同色区域。
-        let rows = if c.kind == Kind::WeCom { [32, 40, 48] } else { [12, 24, 36] };
-        let cr = ui::rect(hwnd);
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-        let mut origin = POINT::default();
-        if ClientToScreen(hwnd, &mut origin) == 0 || cr.right <= 0 {
-            return false;
-        }
-        let dc = GetDC(null_mut());
-        if dc.is_null() {
-            return false;
-        }
-        let mut colors = [0; 9];
-        let mut count = 0;
-        // 取聊天面板标题区中段，避开窗口按钮和导航栏。取中值以避开文字、图标和分隔线。
-        for column in [55, 68, 80] {
-            for y in rows {
-                let pt = POINT { x: origin.x + cr.right * column / 100, y: origin.y + ui::scale(y, dpi) };
-                let hit = WindowFromPoint(pt);
-                if hit == hwnd || (!hit.is_null() && IsChild(hwnd, hit) != 0) {
-                    let pixel = GetPixel(dc, pt.x, pt.y);
-                    if pixel != CLR_INVALID {
-                        colors[count] = ui::colorref(pixel);
-                        count += 1;
-                    }
-                }
-            }
-        }
-        ReleaseDC(null_mut(), dc);
-        if count < 5 {
-            return false;
-        }
-        let colors = &mut colors[..count];
-        colors.sort_unstable_by_key(|&rgb| (rgb >> 16) * 77 + ((rgb >> 8) & 255) * 150 + (rgb & 255) * 29);
-        let rgb = colors[count / 2];
-        self.header_colors.insert(id, rgb) != Some(rgb)
-    }
-
     unsafe fn sync_render(&mut self) {
         self.ensure_active();
         let vis = self.visible_indices();
@@ -538,19 +495,9 @@ impl App {
             .map(|&i| ui::ItemView::from(&self.clients[i]))
             .collect();
         let active_item = self.current().map(ui::ItemView::from);
-        let pending_free = self.clients.iter().filter(|c| c.embedded.is_none()).count();
-        let header_rgb = active_item.as_ref().filter(|item| item.embedded).map(|item| {
-            self.header_colors.get(&item.id).copied().unwrap_or(match (item.kind, self.dark) {
-                (Kind::WeChat, false) => 0xF5F5F5,
-                (Kind::Qq, false) => 0xF7F8FA,
-                (Kind::WeCom, false) => 0xF2F5F8,
-                (Kind::WeChat, true) => 0x262626,
-                (Kind::Qq, true) => 0x1B1B1B,
-                (Kind::WeCom, true) => 0x262A31,
-            })
-        });
+        let pending_free = self.clients.iter().filter(|c| c.kind.can_embed() && c.embedded.is_none()).count();
         let view = ui::HostView {
-            header_rgb,
+            header_dark: self.header_dark,
             only_unread: self.only_unread,
             dark: self.dark,
             maximized: IsZoomed(self.host) != 0,
@@ -792,6 +739,7 @@ impl App {
 
     unsafe fn theme(&mut self) {
         self.dark = self.settings.dark();
+        self.header_dark = desktop::system_dark();
         client::set_pane_theme(self.dark);
         let dcomp_active = RENDER.with(|cell| {
             cell.try_borrow()

@@ -378,21 +378,23 @@ impl Settings {
         match self.theme {
             DARK => true,
             LIGHT => false,
-            _ => {
-                let mut value = 1u32;
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-                    w!("AppsUseLightTheme"),
-                    RRF_RT_REG_DWORD,
-                    null_mut(),
-                    (&mut value as *mut u32).cast(),
-                    &mut 4,
-                );
-                value == 0
-            }
+            _ => system_dark(),
         }
     }
+}
+
+pub unsafe fn system_dark() -> bool {
+    let mut value = 1u32;
+    RegGetValueW(
+        HKEY_CURRENT_USER,
+        w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+        w!("AppsUseLightTheme"),
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&mut value as *mut u32).cast(),
+        &mut 4,
+    );
+    value == 0
 }
 
 unsafe fn string_value(root: HKEY, key: *const u16, name: *const u16) -> Option<String> {

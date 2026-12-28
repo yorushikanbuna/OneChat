@@ -426,7 +426,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         ),
         (
             "启动时自动接入候选窗口",
-            "启动时接入微信、QQ 和企业微信主窗",
+            "启动时接入微信和 QQ 主窗",
             st.snap.auto_attach,
         ),
         (
@@ -775,7 +775,7 @@ fn manage_hit(st: &ManageState<'_>, dx: f32, dy: f32) -> i32 {
                 if (312.0..=376.0).contains(&dx) && (y + 12.0..=y + 46.0).contains(&dy) {
                     return 100 + (i as i32) * 2;
                 }
-                if !row.embedded && (246.0..=304.0).contains(&dx) && (y + 12.0..=y + 46.0).contains(&dy)
+                if !row.embedded && row.kind.can_embed() && (246.0..=304.0).contains(&dx) && (y + 12.0..=y + 46.0).contains(&dy)
                 {
                     return 100 + (i as i32) * 2 + 1;
                 }
@@ -851,7 +851,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
             );
             let pri_hit = 100 + (i as i32) * 2;
             let loc_hit = pri_hit + 1;
-            if !row.embedded {
+            if !row.embedded && row.kind.can_embed() {
                 st.canvas.fill(
                     [246.0, y + 13.0, 58.0, 32.0],
                     16.0,
@@ -859,7 +859,9 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
                 );
                 st.canvas.text("定位", [246.0, y + 13.0, 58.0, 32.0], F_SUB_C, p.ink);
             }
-            let lbl = if row.embedded {
+            let lbl = if !row.kind.can_embed() {
+                "打开"
+            } else if row.embedded {
                 "弹出"
             } else if row.failed.is_some() {
                 "重试"
@@ -892,7 +894,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
     }
     st.canvas.text("添加账号", [304.0, 348.0 + extra, 72.0, 30.0], F_MENU, p.accent);
 
-    let pending: usize = st.rows.iter().filter(|r| !r.embedded).count();
+    let pending: usize = st.rows.iter().filter(|r| r.kind.can_embed() && !r.embedded).count();
     st.canvas.fill(
         [154.0, 398.0 + extra, 90.0, 38.0],
         19.0,
@@ -1010,7 +1012,7 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
                     let ids: Vec<u64> = st
                         .rows
                         .iter()
-                        .filter(|r| !r.embedded)
+                        .filter(|r| r.kind.can_embed() && !r.embedded)
                         .map(|r| r.id)
                         .collect();
                     if ids.is_empty() {
@@ -1281,7 +1283,14 @@ fn add_hit_raw(candidates_len: usize, qq_classic_count: usize, dx: f32, dy: f32)
 }
 
 fn add_hit(st: &AddState<'_>, dx: f32, dy: f32) -> i32 {
-    add_hit_raw(st.candidates.len(), st.qq_classic_count, dx, dy)
+    let hit = add_hit_raw(st.candidates.len(), st.qq_classic_count, dx, dy);
+    if hit >= 100 && (hit - 100) % 2 == 1
+        && !st.candidates[((hit - 100) / 2) as usize].kind.can_embed()
+    {
+        0
+    } else {
+        hit
+    }
 }
 
 unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
@@ -1346,10 +1355,12 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
             );
             let att = 100 + (i as i32) * 2;
             let loc = att + 1;
-            st.canvas.fill([246.0, y + 10.0, 58.0, 30.0], 15.0, if st.hover == loc { p.hover } else { p.muted });
-            st.canvas.text("定位", [246.0, y + 10.0, 58.0, 30.0], F_SUB_C, p.ink);
+            if row.kind.can_embed() {
+                st.canvas.fill([246.0, y + 10.0, 58.0, 30.0], 15.0, if st.hover == loc { p.hover } else { p.muted });
+                st.canvas.text("定位", [246.0, y + 10.0, 58.0, 30.0], F_SUB_C, p.ink);
+            }
             st.canvas.fill([312.0, y + 10.0, 64.0, 30.0], 15.0, if st.hover == att { p.indicator } else { p.accent });
-            st.canvas.text("接入", [312.0, y + 10.0, 64.0, 30.0], F_SUB_C, p.on_accent);
+            st.canvas.text(if row.kind.can_embed() { "接入" } else { "打开" }, [312.0, y + 10.0, 64.0, 30.0], F_SUB_C, p.on_accent);
             st.canvas.fill([24.0, y + 51.0, cw - 48.0, 1.0], 0.0, p.divider);
         }
     }

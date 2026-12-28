@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -529,7 +528,7 @@ unsafe fn run() {
                         let ids: Vec<u64> = app
                             .clients
                             .iter()
-                            .filter(|c| c.embedded.is_none())
+                            .filter(|c| c.kind.can_embed() && c.embedded.is_none())
                             .map(|c| c.id)
                             .collect();
                         if !ids.is_empty() {

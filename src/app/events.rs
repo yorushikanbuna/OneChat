@@ -612,11 +612,12 @@ impl App {
         if self.current().is_none_or(|c| c.embedded.is_none()) {
             stops.push(ui::Hit::HeroPrimary);
             if self.current().is_none()
-                || self.clients.iter().filter(|c| c.embedded.is_none()).count() > 1
+                || (self.current().is_some_and(|c| c.kind.can_embed())
+                    && self.clients.iter().filter(|c| c.kind.can_embed() && c.embedded.is_none()).count() > 1)
             {
                 stops.push(ui::Hit::HeroSecondary);
             }
-            if self.current().is_some() {
+            if self.current().is_some_and(|c| c.kind.can_embed()) {
                 stops.push(ui::Hit::HeroLink);
             }
         }

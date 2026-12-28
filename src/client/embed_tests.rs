@@ -196,6 +196,7 @@ fn qq_deactivate_preserves_existing_tsf_dirty_state() {
         last_screen_pos: Cell::new(None),
         post_attach_sync: Cell::new(PostAttachSync::None),
         qq_tsf_dirty: Cell::new(false),
+        qq_has_been_selected: Cell::new(false),
     });
     unsafe {
         c.deactivate();
@@ -206,4 +207,12 @@ fn qq_deactivate_preserves_existing_tsf_dirty_state() {
         c.deactivate();
     }
     assert!(c.qq_tsf_dirty());
+}
+
+#[test]
+fn wecom_native_window_never_enters_embed_path() {
+    let mut c = crate::app::test_client(1);
+    c.kind = Kind::WeCom;
+    assert_eq!(unsafe { c.attach(null_mut()) }, Err("请从页签打开企业微信原生窗口"));
+    assert!(c.embedded.is_none());
 }

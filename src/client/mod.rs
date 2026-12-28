@@ -76,6 +76,10 @@ pub enum SurfaceSync {
 }
 
 impl Kind {
+    pub fn can_embed(self) -> bool {
+        self != Self::WeCom
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::WeChat => "微信",
@@ -171,6 +175,7 @@ pub struct Embedded {
     // 迫使 Chromium/Electron 产生真实不同宽度的 resize 并重建跨进程 DComp/Viz 表面，避免白屏。
     post_attach_sync: Cell<PostAttachSync>,
     qq_tsf_dirty: Cell<bool>,
+    qq_has_been_selected: Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

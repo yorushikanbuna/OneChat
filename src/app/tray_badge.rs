@@ -562,8 +562,7 @@ impl App {
         if refit_recovered {
             self.schedule_fit_retry(true);
         }
-        let header_changed = self.sample_header_color();
-        if changed || header_changed {
+        if changed {
             self.update_badges();
         } else {
             self.schedule_preview_probes();

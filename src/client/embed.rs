@@ -228,6 +228,10 @@ impl Client {
     }
     pub unsafe fn attach(&mut self, host: HWND) -> Result<(), &'static str> {
         let w = self.hwnd;
+        // 企业微信另有独立的原生标题窗。暂时只从页签打开原生窗口，避免主窗随宿主销毁。
+        if !self.kind.can_embed() {
+            return Err("请从页签打开企业微信原生窗口");
+        }
         if self.embedded.is_some() {
             return Ok(());
         }
@@ -320,6 +324,7 @@ impl Client {
                 PostAttachSync::None
             }),
             qq_tsf_dirty: Cell::new(false),
+            qq_has_been_selected: Cell::new(false),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
@@ -686,13 +691,10 @@ impl Client {
         let Some(e) = &mut self.embedded else {
             return SurfaceSync::Unchanged;
         };
-        // 新接入的 QQ 先在当前账号后方按实际尺寸显示一次，初始化 D3D 子窗。
-        // 等下一次采样再移入独立表面，不激活 QQ，也不改变选中的账号。
-        if self.kind == Kind::Qq
-            && live
-            && !selected
-            && !e.parked
-            && GetWindowLongW(e.pane, GWL_STYLE) as u32 & WS_VISIBLE == 0
+        // 首次显示前，可以离屏初始化 QQ 并采集头像。已显示过的 QQ 在普通切号时保留同一容器。
+        if self.kind == Kind::Qq && live && !selected
+            && (e.qq_has_been_selected.get()
+                || (!e.parked && GetWindowLongW(e.pane, GWL_STYLE) as u32 & WS_VISIBLE == 0))
         {
             return SurfaceSync::Unchanged;
         }
@@ -904,6 +906,15 @@ impl Client {
         let Some(cr) = client_screen_rect(self.hwnd) else {
             return;
         };
+        if self.kind == Kind::Qq {
+            let mut pane = RECT::default();
+            if GetWindowRect(e.pane, &mut pane) == 0
+                || !self.content_rect().is_some_and(|content| EqualRect(&content, &pane) != 0)
+            {
+                e.last_screen_pos.set(None);
+                return;
+            }
+        }
         let pos = (cr.left, cr.top);
         if e.last_screen_pos.get() == Some(pos) {
             return;
@@ -1168,6 +1179,9 @@ impl Client {
             height,
             z_flags | show_flag | copy_flag,
         );
+        if active && self.kind == Kind::Qq && IsWindowVisible(e.pane) != 0 {
+            e.qq_has_been_selected.set(true);
+        }
         self.sync_edge_overlay(active, visible);
         self.fit_child();
         self.sync_close_overlay(true);
@@ -1369,7 +1383,9 @@ impl Client {
             bottom: top_y + top_h,
         };
         UpdateWindow(host);
-        let curtain = ScreenCurtain::capture_rect(host, curtain_cover_rect(pane_r, top_r));
+        let Some(curtain) = ScreenCurtain::capture_rect(host, curtain_cover_rect(pane_r, top_r)) else {
+            return (QqPulseOutcome::Busy, None);
+        };
 
         // 先清除 WS_CHILD 恢复为无任务栏按钮的顶层 popup 再脱离父容器，避免子窗被错误销毁或错序失焦。
         set_style(w, GWL_EXSTYLE, top_ex);
@@ -1449,9 +1465,9 @@ impl Client {
         self.force_sync_screen_pos();
         if activated_ok {
             e.qq_tsf_dirty.set(false);
-            (QqPulseOutcome::Pulsed, curtain)
+            (QqPulseOutcome::Pulsed, Some(curtain))
         } else {
-            (QqPulseOutcome::Busy, None)
+            (QqPulseOutcome::Skipped, Some(curtain))
         }
     }
     pub unsafe fn focus_embedded(&self) -> bool {

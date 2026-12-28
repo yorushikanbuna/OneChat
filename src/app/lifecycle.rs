@@ -73,10 +73,9 @@ impl App {
     }
 
     pub(super) unsafe fn finish_deferred_work(&mut self, work: DeferredWork) {
-        if !self.layout_inner(matches!(work, DeferredWork::Switch { .. })) {
-            if matches!(work, DeferredWork::Switch { .. })
-                && self.deferred_work == Some(DeferredWork::SyncOnly)
-            {
+        self.layout_inner(matches!(work, DeferredWork::Switch { .. }));
+        if self.deferred_work.is_some() {
+            if matches!(work, DeferredWork::Switch { .. }) {
                 self.deferred_work = Some(work);
             }
             return;
@@ -141,7 +140,6 @@ impl App {
         }
         let area = ui::embed_area(self.host);
         self.position_clients(area, reorder);
-        self.sample_header_color();
         self.sync_render();
         self.invalidate_host();
         sync.restored
@@ -609,7 +607,6 @@ impl App {
                 self.deferred_work = Some(DeferredWork::SyncOnly);
             }
             self.schedule_fit_retry(true);
-            self.sample_header_color();
             self.redraw_host();
         } else if !already_laid_out {
             let pause = badge::pause_guard_for(
@@ -642,6 +639,9 @@ impl App {
             }
             self.schedule_qq_tsf_pulse();
             self.schedule_fit_retry(true);
+        } else if activate && !self.clients[i].kind.can_embed() {
+            self.clients[i].activate();
+            self.probe_accounts();
         }
     }
 
@@ -678,9 +678,6 @@ impl App {
         });
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
         let mut changed = self.clients.len() != n;
-        if changed {
-            self.header_colors.retain(|id, _| self.clients.iter().any(|c| c.id == *id));
-        }
         let mut added = 0usize;
         for mut c in client::discover() {
             if self.clients.iter().any(|old| old.hwnd == c.hwnd) {
@@ -700,7 +697,7 @@ impl App {
             if let Some(name) = self.settings.note_for(&c) {
                 c.note = name;
             }
-            if startup_auto_attach {
+            if startup_auto_attach && c.kind.can_embed() {
                 let _ = c.attach(self.host);
             }
             self.clients.push(c);
@@ -762,7 +759,7 @@ impl App {
             let Some(i) = self.index_of(cid) else {
                 continue;
             };
-            if self.clients[i].embedded.is_some() {
+            if self.clients[i].embedded.is_some() || !self.clients[i].kind.can_embed() {
                 continue;
             }
             match self.clients[i].attach(host) {
@@ -827,7 +824,7 @@ impl App {
         let ids: Vec<u64> = self
             .clients
             .iter()
-            .filter(|c| c.embedded.is_none())
+            .filter(|c| c.kind.can_embed() && c.embedded.is_none())
             .map(|c| c.id)
             .collect();
         self.dock_ids(&ids);
@@ -838,6 +835,10 @@ impl App {
         let Some(idx) = self.index_of(id) else {
             return false;
         };
+        if !self.clients[idx].kind.can_embed() {
+            self.select(idx, true);
+            return true;
+        }
         if let Err(msg) = self.clients[idx].attach(host) {
             self.refresh_list();
             self.layout();

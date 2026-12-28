@@ -258,7 +258,7 @@ impl Canvas {
     }
 
     unsafe fn draw_host_body(&mut self, v: &HostView, l: &Layout, p: Palette) {
-        self.draw_header(v, l, p);
+        self.draw_header(v, l, palette(v.header_dark));
         if !l.show_vacant {
             return;
         }
@@ -272,7 +272,11 @@ impl Canvas {
             if let Some(err) = item.failed {
                 self.text(err, [24.0, cy - 6.0, (l.w_dip - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
             } else {
-                let msg = format!("{} 正在独立运行。接入后，可以从顶部页签切换到这个窗口。", item.kind.label());
+                let msg = if item.kind.can_embed() {
+                    format!("{} 正在独立运行。接入后，可以从顶部页签切换到这个窗口。", item.kind.label())
+                } else {
+                    format!("{} 使用原生窗口，点击页签即可打开。", item.kind.label())
+                };
                 self.text(&msg, [24.0, cy - 6.0, (l.w_dip - 48.0).max(0.0), 26.0], F_SUB_C, p.minor);
             }
             if let Some(btn) = l.hero_primary {
@@ -280,7 +284,7 @@ impl Canvas {
                 let bg = if v.hover == Hit::HeroPrimary { p.accent } else { btn_accent };
                 self.fill(btn, 6.0, bg);
                 self.text(
-                    if item.failed.is_some() { "重新接入" } else { "接入窗口" },
+                    if !item.kind.can_embed() { "打开原生窗口" } else if item.failed.is_some() { "重新接入" } else { "接入窗口" },
                     btn,
                     F_BTN,
                     0xFFFFFF,
@@ -299,7 +303,7 @@ impl Canvas {
                     self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 8.0, 2.0, p.focus);
                 }
             }
-            if let Some(btn) = l.hero_link {
+            if let Some(btn) = l.hero_link.filter(|_| item.kind.can_embed()) {
                 if v.hover == Hit::HeroLink {
                     self.fill(btn, 6.0, p.hover);
                 }
@@ -346,15 +350,9 @@ impl Canvas {
 
     unsafe fn draw_header(&mut self, v: &HostView, l: &Layout, p: Palette) {
         let header = HEADER_HEIGHT as f32;
-        let background = if p.high_contrast {
-            p.paper
-        } else {
-            v.header_rgb.unwrap_or(p.frame)
-        };
-        let dark = ((background >> 16) * 77 + ((background >> 8) & 255) * 150
-            + (background & 255) * 29) >> 8 < 136;
-        let ink = if p.high_contrast { p.ink } else if dark { 0xF5F7FA } else { 0x20262E };
-        let theme = palette(dark);
+        let background = if p.high_contrast { p.paper } else { p.frame };
+        let dark = p.dark;
+        let ink = p.ink;
         let wash = if dark { 0xFFFFFF } else { 0x000000 };
         self.fill([0.0, 0.0, l.w_dip, header], 0.0, background);
         self.fill_a([0.0, header - 1.0, l.w_dip, 1.0], 0.0, wash, 0.12);
@@ -417,7 +415,7 @@ impl Canvas {
                     );
                 }
                 if v.keyboard_focus && v.focus == hit {
-                    self.stroke([x + 2.0, 3.0, w - 4.0, header - 6.0], 3.0, 1.5, theme.focus);
+                    self.stroke([x + 2.0, 3.0, w - 4.0, header - 6.0], 3.0, 1.5, p.focus);
                 }
             }
             if let Some(btn) = l.no_unread_btn {
@@ -426,7 +424,7 @@ impl Canvas {
                 }
                 self.text("显示全部账号", btn, F_SUB_C, ink);
                 if v.keyboard_focus && v.focus == Hit::NoUnreadReset {
-                    self.stroke([btn[0] + 2.0, 3.0, btn[2] - 4.0, header - 6.0], 3.0, 1.5, theme.focus);
+                    self.stroke([btn[0] + 2.0, 3.0, btn[2] - 4.0, header - 6.0], 3.0, 1.5, p.focus);
                 }
             }
             self.active_target().0.PopAxisAlignedClip();
@@ -453,7 +451,7 @@ impl Canvas {
                 }
             }
             if v.keyboard_focus && v.focus == hit {
-                self.stroke([btn[0] + 2.0, 3.0, btn[2] - 4.0, header - 6.0], 3.0, 1.5, theme.focus);
+                self.stroke([btn[0] + 2.0, 3.0, btn[2] - 4.0, header - 6.0], 3.0, 1.5, p.focus);
             }
         }
     }

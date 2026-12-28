@@ -118,6 +118,12 @@ impl App {
         let (outcome, curtain) =
             self.clients[i].pulse_qq_top_level_activation(self.host, &mut self.taskbar_badge);
         self.in_qq_pulse = false;
+        if let Some(curtain) = curtain {
+            let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            curtain.demote();
+            self.qq_curtain = Some(curtain);
+            SetTimer(self.host, QQ_CURTAIN_TIMER, QQ_CURTAIN_HOLD_MS, None);
+        }
         match outcome {
             client::QqPulseOutcome::Busy => {
                 if self.qq_pulse_retries < QQ_PULSE_MAX_RETRIES {
@@ -127,12 +133,7 @@ impl App {
             }
             client::QqPulseOutcome::Pulsed => {
                 self.qq_pulse_retries = 0;
-                if let Some(c) = curtain {
-                    let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
-                    c.demote();
-                    self.qq_curtain = Some(c);
-                    SetTimer(self.host, QQ_CURTAIN_TIMER, QQ_CURTAIN_HOLD_MS, None);
-                }
+
             }
             client::QqPulseOutcome::NotNeeded | client::QqPulseOutcome::Skipped => {
                 self.qq_pulse_retries = 0;

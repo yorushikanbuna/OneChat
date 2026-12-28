@@ -589,7 +589,7 @@ pub(crate) fn compute_surface_bg(
 
 #[derive(Clone, Default)]
 pub struct HostView {
-    pub header_rgb: Option<u32>,
+    pub header_dark: bool,
     pub only_unread: bool,
     pub dark: bool,
     pub maximized: bool,

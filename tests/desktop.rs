@@ -4337,6 +4337,7 @@ fn embedded_syncs_wm_move_across_moves_sidebar_and_park() {
 
         // 3) 停放到离屏 surface 期间绝不发送离屏负坐标 WM_MOVE；切回宿主后立刻补发当前真实屏幕坐标。
         assert_eq!(send(qq_w, MOCK_SUB_RENDER, 4, 0), 0);
+        ShowWindowAsync(host, SW_MINIMIZE);
         wait_for("qq parked on offscreen surface", || {
             GetAncestor(qq_w, GA_ROOT) != host
         });
@@ -4359,6 +4360,7 @@ fn embedded_syncs_wm_move_across_moves_sidebar_and_park() {
             "parked QQ must never receive off-screen WM_MOVE"
         );
         // 切回 QQ 迁回宿主，立刻补发当前真实客户区屏幕坐标的 WM_MOVE。
+        ShowWindowAsync(host, SW_RESTORE);
         send(host, WM_APP + 4, qq_idx, 0);
         wait_for("unparked QQ receives real screen WM_MOVE", || {
             GetAncestor(qq_w, GA_ROOT) == host
@@ -4642,18 +4644,16 @@ fn qq_ime_focus_activation_and_unpark_order() {
             focus(q) == q
         });
 
-        // 5) 切到微信使 QQ 离屏停靠，再切回 QQ：迁回时先显 pane 再发 WM_MOVE 且焦点归位。
+        // 普通切号只调整窗体层级，保留 QQ 的容器及已初始化的 TSF。
+        let qq_pane = GetParent(q);
         send(host, WM_APP + 4, wx_idx, 0);
-        wait_for("switched to wx and QQ parked", || {
-            in_host(host, wx) && GetAncestor(q, GA_ROOT) != host
+        wait_for("switched to wx without reparenting QQ", || {
+            in_host(host, wx) && GetParent(qq_pane) == host && GetParent(q) == qq_pane
         });
-        send(q, MOCK_MOVE_INFO, 3, 0);
         send(host, WM_APP + 4, qq_idx, 0);
-        wait_for("switch back unparks QQ with visible WM_MOVE and focus", || {
-            GetAncestor(q, GA_ROOT) == host
-                && in_host(host, q)
-                && focus(q) == q
-                && send(q, MOCK_MOVE_INFO, 1, 0) > 0
+        wait_for("switch back preserves QQ pane, TSF and focus", || {
+            in_host(host, q) && GetParent(q) == qq_pane && focus(q) == q
+                && send(q, MOCK_IME_DIAG, 0, 0) == 1
         });
         assert_eq!(send(q, MOCK_IME_DIAG, 2, 0), 0);
         assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
@@ -5035,6 +5035,7 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
         send(host, WM_COMMAND, 109, 0);
         wait_for("wx attached", || GetAncestor(wx, GA_ROOT) == host);
         send(host, WM_APP + 4, wx_idx, 0);
+        ShowWindowAsync(host, SW_MINIMIZE);
         let mut surface1 = null_mut();
         wait_for("QQ parked on surface1", || {
             let root = GetAncestor(q, GA_ROOT);
@@ -5045,6 +5046,9 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
                 false
             }
         });
+
+        ShowWindowAsync(host, SW_RESTORE);
+        wait_for("WeChat visible while QQ remains parked", || in_host(host, wx));
 
         // 5) parked 状态下向宿主转发 EVENT_OBJECT_FOCUS，不得把离屏 QQ 拉回前台抢切。
         PostMessageW(host, WM_APP + 5, EVENT_OBJECT_FOCUS as usize, q as isize);
@@ -5079,13 +5083,15 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
         });
         assert_eq!(send(q, MOCK_MOVE_INFO, 2, 0), 0);
 
-        // 再次 park：必须复用同一 surface1 HWND。
+        // 再次最小化，QQ 应复用同一 surface1 HWND。
         send(host, WM_APP + 4, wx_idx, 0);
+        ShowWindowAsync(host, SW_MINIMIZE);
         wait_for("QQ re-parked on same surface1 HWND", || {
             GetAncestor(q, GA_ROOT) == surface1 && IsWindowVisible(surface1) != 0
         });
 
         // 6) 切回 QQ 并弹出（detach）：先发 WM_CANCELMODE、恢复独立顶层与真实坐标 WM_MOVE，并最终销毁 surface1。
+        ShowWindowAsync(host, SW_RESTORE);
         send(host, WM_APP + 4, qq_idx, 0);
         wait_for("QQ unparked before detach", || GetAncestor(q, GA_ROOT) == host);
         let client_size = |w: HWND| -> (i32, i32) {
@@ -5882,10 +5888,13 @@ fn qq_pop_out_reveals_minimized_and_preserves_normal_state() {
         // 4) 正常可见启动的 QQ（且处于 D3D parked 离屏停靠态）经右键菜单主动弹出：非最小化、可见、样式与坐标精确还原
         assert_eq!(send(normal_qq, MOCK_SUB_RENDER, 4, 0), 0);
         send(host, WM_APP + 4, wx_idx, 0);
+        ShowWindowAsync(host, SW_MINIMIZE);
         wait_for("normal_qq parked on off-screen surface", || {
             let root = GetAncestor(normal_qq, GA_ROOT);
-            !root.is_null() && root != host && in_host(host, wechat)
+            !root.is_null() && root != host
         });
+        ShowWindowAsync(host, SW_RESTORE);
+        wait_for("wechat restored with QQ still parked", || in_host(host, wechat));
         click_account_menu_detach(normal_idx);
         wait_for("parked normal_qq popped via menu", || GetParent(normal_qq).is_null());
         assert_ne!(IsWindowVisible(normal_qq), 0);
