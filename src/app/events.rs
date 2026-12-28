@@ -44,7 +44,7 @@ impl App {
                 self.redraw_host();
             }
             ui::Hit::WinMin => {
-                ShowWindow(self.host, SW_MINIMIZE);
+                self.request_host_minimize(false);
             }
             ui::Hit::WinMax => {
                 self.toggle_stage_maximize();
@@ -122,7 +122,7 @@ impl App {
             }
             ui::NEXT_UNREAD => self.trigger_next_unread(),
             ui::WIN_MIN => {
-                ShowWindow(host, SW_MINIMIZE);
+                self.request_host_minimize(false);
             }
             ui::WIN_MAX => {
                 self.toggle_stage_maximize();
@@ -539,6 +539,10 @@ pub(crate) unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isi
             state.as_mut()?.event(m, wp, lp)
         } else {
             match m {
+                WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                    PostMessageW(w, HOST_MINIMIZED, 0, 0);
+                    Some(0)
+                }
                 WM_SIZE => {
                     PostMessageW(w, RESIZE, 0, 0);
                     Some(0)

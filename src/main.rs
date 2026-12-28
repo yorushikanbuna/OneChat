@@ -40,6 +40,7 @@ const CLIENT_EVENT: u32 = WM_APP + 5;
 const RESIZE: u32 = WM_APP + 6;
 const ESC_BLOCKED: u32 = WM_APP + 38;
 const QUICK_SWITCH_ACCOUNT: u32 = WM_APP + 40;
+const HOST_MINIMIZED: u32 = WM_APP + 42;
 const SCAN_TIMER: usize = 1;
 
 static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);

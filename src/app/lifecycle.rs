@@ -71,6 +71,7 @@ impl App {
         }
         self.active_id = Some(target_id);
         self.focused_id = Some(target_id);
+        self.host_minimize_pending = false;
         if activate && target_docked {
             self.clients[i].acknowledge();
             self.tray_flash.acknowledge(self.clients[i].number);

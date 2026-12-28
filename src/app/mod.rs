@@ -71,7 +71,9 @@ pub(super) struct App {
     restore_stage_rect: Option<RECT>,
     syncing_from_native_dock: bool,
     dock_refit_retries: u8,
+    dock_restoring_from_iconic: bool,
     dock_pending_activate: bool,
+    host_minimize_pending: bool,
     dock_preview_cache: Option<native_dock::DockPreviewSnapshot>,
     active_id: Option<u64>,
     focused_id: Option<u64>,
@@ -160,7 +162,9 @@ impl App {
             restore_stage_rect: None,
             syncing_from_native_dock: false,
             dock_refit_retries: 0,
+            dock_restoring_from_iconic: false,
             dock_pending_activate: false,
+            host_minimize_pending: false,
             dock_preview_cache: None,
             active_id: None,
             focused_id: None,
@@ -570,6 +574,7 @@ impl App {
             }
         }
         let was_hidden_or_iconic = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
+        self.host_minimize_pending = false;
         self.sync_host_geometry_mode();
         ShowWindow(
             self.host,

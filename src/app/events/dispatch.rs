@@ -416,30 +416,35 @@ impl App {
                 return None;
             }
             WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE && (wp >> 16) == 0 => {
+                if IsIconic(w) != 0 || IsWindowVisible(w) == 0 {
+                    return None;
+                }
                 let kind = (wp & 0xffff) as u32;
                 if let Some(idx) = self.active_native_dock_index() {
-                    let already_visible = self.clients[idx]
-                        .native_dock
-                        .as_ref()
-                        .is_some_and(|d| !d.parked)
-                        && IsWindowVisible(self.clients[idx].hwnd) != 0
-                        && IsIconic(self.clients[idx].hwnd) == 0;
-                    if already_visible {
-                        if kind == WA_ACTIVE
-                            && !self.modal_open
-                            && !self.keyboard_focus
-                            && !primary_mouse_down()
-                        {
+                    let hwnd = self.clients[idx].hwnd;
+                    let parked = self.clients[idx].parked();
+                    let vis = IsWindowVisible(hwnd) != 0;
+                    let iconic = IsIconic(hwnd) != 0;
+                    let want_activate = kind == WA_ACTIVE
+                        && !self.modal_open
+                        && !self.keyboard_focus
+                        && !primary_mouse_down();
+                    if !parked && vis && !iconic {
+                        if want_activate {
                             self.activate_active_native_dock();
                         } else {
                             self.sync_native_dock_zorder();
                         }
-                    } else {
-                        let activate = kind == WA_ACTIVE
-                            && !self.modal_open
-                            && !self.keyboard_focus
-                            && !primary_mouse_down();
-                        self.show_native_dock(idx, activate);
+                    } else if parked && !self.host_minimize_pending {
+                        self.show_native_dock(idx, want_activate);
+                    } else if self.dock_refit_retries > 0 {
+                        if want_activate {
+                            self.dock_pending_activate = true;
+                        }
+                        self.sync_native_dock_zorder();
+                    } else if iconic && !self.dock_restoring_from_iconic && !self.modal_open {
+                        // 活跃窗口最小化时 Windows 会先激活宿主再投递 WinEvent；绝不复活它，直接联动最小化宿主。
+                        self.request_host_minimize(true);
                     }
                     self.redraw_host();
                     return None;
@@ -516,29 +521,25 @@ impl App {
                 self.handle_host_pos_changed(wp_info);
                 return None;
             }
+            HOST_MINIMIZED => {
+                self.host_minimize_pending = false;
+                self.handle_host_minimized();
+            }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
-                if let Some(idx) = self.active_native_dock_index() {
-                    self.refresh_dock_preview_cache(idx);
-                }
-                self.park_all_native_docks();
-                self.sync_badge_timer(IsWindowVisible(w) != 0, true, false);
-                KillTimer(w, FAST_BADGE_TIMER);
-                self.clear_toast();
-                self.hover_card.hide();
-                self.taskbar_badge.reapply(w, self.total_unread());
-                if self.docked_bar_mode {
-                    desktop::invalidate_host_iconic_thumbnail(w);
-                }
+                self.host_minimize_pending = false;
+                self.handle_host_minimized();
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
                 self.sync_badge_timer(IsWindowVisible(w) != 0, false, false);
                 self.expire_toast_if_due();
-                if !self.syncing_from_native_dock {
+                if !self.syncing_from_native_dock && !self.host_minimize_pending {
                     self.layout();
                     if IsWindowVisible(w) != 0 {
                         if let Some(idx) = self.active_native_dock_index() {
                             let c = &self.clients[idx];
-                            if c.parked() || IsIconic(c.hwnd) != 0 || IsWindowVisible(c.hwnd) == 0 {
+                            if (c.parked() || IsIconic(c.hwnd) != 0 || IsWindowVisible(c.hwnd) == 0)
+                                && self.dock_refit_retries == 0
+                            {
                                 // 宿主已主动从最小化/隐藏恢复，解除上一轮最小化的防回弹守卫。
                                 self.control_guard = None;
                                 self.show_native_dock(idx, GetForegroundWindow() == w);
@@ -551,6 +552,7 @@ impl App {
                 }
             }
             WM_SHOWWINDOW if wp == 0 => {
+                self.host_minimize_pending = false;
                 self.park_all_native_docks();
                 self.sync_badge_timer(false, IsIconic(w) != 0, false);
                 KillTimer(w, FAST_BADGE_TIMER);
@@ -651,13 +653,13 @@ impl App {
                 {
                     self.clear_toast();
                     self.hover_card.hide();
+                    self.host_minimize_pending = false;
                     self.control_guard = Some(Instant::now());
                     self.park_all_native_docks();
                     ShowWindow(w, SW_HIDE);
                     self.sync_badge_timer(false, IsIconic(w) != 0, false);
                 } else if wp == BOSS_KEY_HOTKEY_ID as usize {
-                    ShowWindow(w, SW_MINIMIZE);
-                    self.sync_badge_timer(true, true, false);
+                    self.request_host_minimize(false);
                 } else {
                     self.command(desktop::EXIT, 0);
                 }

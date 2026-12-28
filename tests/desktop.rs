@@ -9361,32 +9361,38 @@ fn native_dock_wecom_and_header_logo_add_layout() {
                 && IsWindowVisible(q) == 0
         });
 
-        // 5b) 最小化聊天窗 -> 宿主跟随最小化 -> 还原宿主 -> 聊天窗同步解除 WS_MINIMIZE 并对齐顶栏下方。
-        ShowWindowAsync(wx, SW_MINIMIZE);
-        wait_for("minimizing wx minimizes host", || IsIconic(host) != 0);
-        ShowWindowAsync(host, SW_RESTORE);
-        SetForegroundWindow(host);
-        wait_for("restoring host un-minimizes wx below 40 DIP bar", || {
-            IsIconic(host) == 0
-                && IsIconic(wx) == 0
-                && IsWindowVisible(wx) != 0
-                && aligned_below(host, wx)
-        });
-
-        send(host, WM_APP + 4, qq_idx, 0);
-        wait_for("switched to qq before minimize test", || {
-            IsWindowVisible(q) != 0 && aligned_below(host, q)
-        });
-        ShowWindowAsync(q, SW_MINIMIZE);
-        wait_for("minimizing qq minimizes host", || IsIconic(host) != 0);
-        ShowWindowAsync(host, SW_RESTORE);
-        SetForegroundWindow(host);
-        wait_for("restoring host un-minimizes qq below 40 DIP bar", || {
-            IsIconic(host) == 0
-                && IsIconic(q) == 0
-                && IsWindowVisible(q) != 0
-                && aligned_below(host, q)
-        });
+        // 5b) 最小化聊天窗（含 WM_ACTIVATE 抢先到达的真实竞态场景）-> 聊天窗保持隐藏/最小化且宿主同步最小化 ->
+        // 还原宿主 -> 聊天窗同步解除 WS_MINIMIZE 并对齐顶栏下方；三端均需通过反复最小化/还原。
+        for (name, idx, target) in [("wx", wx_idx, wx), ("wecom", wc_idx, wc), ("qq", qq_idx, q)] {
+            send(host, WM_APP + 4, idx, 0);
+            wait_for(&format!("switched to {name} before minimize test"), || {
+                IsWindowVisible(target) != 0 && IsIconic(target) == 0 && aligned_below(host, target)
+            });
+            for round in 1..=2 {
+                ShowWindowAsync(target, SW_MINIMIZE);
+                // 模拟 Windows 先向 OneChat.Host 投递 WM_ACTIVATE(WA_ACTIVE)，再投递 EVENT_SYSTEM_MINIMIZESTART。
+                send(host, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+                wait_for(&format!("minimizing {name} (round {round}) minimizes host and parks client"), || {
+                    IsIconic(host) != 0 && (IsWindowVisible(target) == 0 || IsIconic(target) != 0)
+                });
+                thread::sleep(Duration::from_millis(120));
+                assert!(
+                    IsIconic(host) != 0 && (IsWindowVisible(target) == 0 || IsIconic(target) != 0),
+                    "{name} must stay parked/minimized after minimizing (round {round}): host_ico={} vis={} ico={}",
+                    IsIconic(host),
+                    IsWindowVisible(target),
+                    IsIconic(target)
+                );
+                ShowWindowAsync(host, SW_RESTORE);
+                SetForegroundWindow(host);
+                wait_for(&format!("restoring host (round {round}) un-minimizes {name} below 40 DIP bar"), || {
+                    IsIconic(host) == 0
+                        && IsIconic(target) == 0
+                        && IsWindowVisible(target) != 0
+                        && aligned_below(host, target)
+                });
+            }
+        }
 
         // 5c) 任务栏悬停缩略图与实时预览位图消息在 40 DIP 顶栏模式下须正常处理。
         assert_eq!(

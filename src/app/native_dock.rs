@@ -996,6 +996,41 @@ impl App {
         }
     }
 
+    pub(super) unsafe fn handle_host_minimized(&mut self) {
+        if let Some(idx) = self.active_native_dock_index() {
+            if !self.clients[idx].parked() {
+                self.refresh_dock_preview_cache(idx);
+            }
+        }
+        self.park_all_native_docks();
+        self.sync_badge_timer(IsWindowVisible(self.host) != 0, true, false);
+        KillTimer(self.host, FAST_BADGE_TIMER);
+        self.clear_toast();
+        self.hover_card.hide();
+        self.taskbar_badge.reapply(self.host, self.total_unread());
+        if self.docked_bar_mode {
+            desktop::invalidate_host_iconic_thumbnail(self.host);
+        }
+    }
+
+    pub(super) unsafe fn request_host_minimize(&mut self, from_client_minimize: bool) {
+        if from_client_minimize {
+            KillTimer(self.host, DOCK_REFIT_TIMER);
+            self.dock_refit_retries = 0;
+            self.dock_restoring_from_iconic = false;
+            self.dock_pending_activate = false;
+        }
+        self.handle_host_minimized();
+        // 异步投递 SC_MINIMIZE，避免在 APP 可变借用内同步触发 WM_SIZE(SIZE_MINIMIZED) 重入。
+        if IsIconic(self.host) == 0 && IsWindowVisible(self.host) != 0 {
+            if GetCapture() == self.host {
+                ReleaseCapture();
+            }
+            self.host_minimize_pending = true;
+            PostMessageW(self.host, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+        }
+    }
+
     pub(super) unsafe fn park_all_native_docks(&mut self) {
         for i in 0..self.clients.len() {
             if self.clients[i].native_dock.is_some() {
@@ -1089,8 +1124,11 @@ impl App {
         self.taskbar_badge.set_tab(w, false);
         if needs_async_settle {
             self.dock_refit_retries = DOCK_REFIT_MAX_RETRIES;
+            self.dock_restoring_from_iconic = was_iconic;
             self.dock_pending_activate = activate && !self.modal_open;
             SetTimer(self.host, DOCK_REFIT_TIMER, DOCK_REFIT_MS, None);
+        } else {
+            self.dock_restoring_from_iconic = false;
         }
         if activate && !self.modal_open && IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
             activate_native_dock_window(w);
@@ -1114,6 +1152,7 @@ impl App {
         if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
             KillTimer(self.host, DOCK_REFIT_TIMER);
             self.dock_refit_retries = 0;
+            self.dock_restoring_from_iconic = false;
             self.dock_pending_activate = false;
             return;
         }
@@ -1121,6 +1160,7 @@ impl App {
         let Some(idx) = self.active_native_dock_index() else {
             KillTimer(self.host, DOCK_REFIT_TIMER);
             self.dock_refit_retries = 0;
+            self.dock_restoring_from_iconic = false;
             self.dock_pending_activate = false;
             return;
         };
@@ -1128,15 +1168,18 @@ impl App {
         if self.clients[idx].valid() && IsHungAppWindow(w) == 0 {
             if IsIconic(w) != 0 {
                 ShowWindowAsync(w, SW_RESTORE);
-            } else if IsWindowVisible(w) == 0 {
-                ShowWindowAsync(
-                    w,
-                    if self.dock_pending_activate && !self.modal_open {
-                        SW_SHOW
-                    } else {
-                        SW_SHOWNOACTIVATE
-                    },
-                );
+            } else {
+                self.dock_restoring_from_iconic = false;
+                if IsWindowVisible(w) == 0 {
+                    ShowWindowAsync(
+                        w,
+                        if self.dock_pending_activate && !self.modal_open {
+                            SW_SHOW
+                        } else {
+                            SW_SHOWNOACTIVATE
+                        },
+                    );
+                }
             }
         }
         self.fit_native_dock();
@@ -1165,6 +1208,7 @@ impl App {
         if settled || self.dock_refit_retries == 0 {
             KillTimer(self.host, DOCK_REFIT_TIMER);
             self.dock_refit_retries = 0;
+            self.dock_restoring_from_iconic = false;
             self.dock_pending_activate = false;
             desktop::invalidate_host_iconic_thumbnail(self.host);
         }
@@ -1476,10 +1520,12 @@ impl App {
                 }
             }
             EVENT_SYSTEM_MINIMIZESTART if is_main && !parked && is_active => {
-                if !control_guarded && host_live {
-                    self.control_guard = Some(now);
-                    ShowWindow(self.host, SW_MINIMIZE);
+                if host_live && !self.dock_restoring_from_iconic && IsIconic(hwnd) != 0 {
+                    self.request_host_minimize(true);
                 }
+            }
+            EVENT_SYSTEM_MINIMIZEEND if is_main && is_active => {
+                self.dock_restoring_from_iconic = false;
             }
             EVENT_OBJECT_HIDE if is_main && !parked && is_active => {
                 if !self_hide_active && !control_guarded && host_live {
