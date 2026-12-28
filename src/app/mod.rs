@@ -586,6 +586,7 @@ impl App {
         );
         SetForegroundWindow(self.host);
         if was_hidden_or_iconic {
+            self.control_guard = None;
             self.wake_badge_timer();
         }
         self.layout();

@@ -16,6 +16,8 @@ use windows_sys::Win32::{
 struct NativeDockedWindow {
     hwnd: usize,
     pid: u32,
+    is_qq: bool,
+    hidden_by_onechat: bool,
     disable_transitions: bool,
     exstyle: u32,
     placement: WINDOWPLACEMENT,
@@ -81,6 +83,7 @@ pub(crate) fn forget_tray(target: TrayIconTarget) {
 pub(crate) fn record_native_dock(
     hwnd: HWND,
     pid: u32,
+    is_qq: bool,
     disable_transitions: bool,
     exstyle: u32,
     placement: WINDOWPLACEMENT,
@@ -91,10 +94,24 @@ pub(crate) fn record_native_dock(
         state.native_docks.push(NativeDockedWindow {
             hwnd,
             pid,
+            is_qq,
+            hidden_by_onechat: false,
             disable_transitions,
             exstyle,
             placement,
         });
+    });
+}
+
+pub(crate) fn set_native_dock_hidden_by_onechat(hwnd: HWND, hidden_by_onechat: bool) {
+    EMERGENCY.update(|state| {
+        if let Some(entry) = state
+            .native_docks
+            .iter_mut()
+            .find(|entry| entry.hwnd == hwnd as usize)
+        {
+            entry.hidden_by_onechat = hidden_by_onechat;
+        }
     });
 }
 
@@ -144,8 +161,14 @@ pub(crate) unsafe fn emergency_restore_once() {
                 );
             }
         }
+        let qq_self_hidden = dock.is_qq && IsWindowVisible(w) == 0 && !dock.hidden_by_onechat;
+        if qq_self_hidden {
+            placement.showCmd = SW_HIDE as u32;
+        }
         SetWindowPlacement(w, &placement);
-        ShowWindowAsync(w, SW_SHOWNA);
+        if !qq_self_hidden {
+            ShowWindowAsync(w, SW_SHOWNA);
+        }
     }
 }
 
@@ -172,6 +195,8 @@ fn emergency_registry_drains_once_and_does_not_wait_on_a_held_lock() {
     let dock = NativeDockedWindow {
         hwnd: 9,
         pid: 10,
+        is_qq: true,
+        hidden_by_onechat: false,
         disable_transitions: true,
         exstyle: 11,
         placement: WINDOWPLACEMENT::default(),

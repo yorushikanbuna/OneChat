@@ -12,6 +12,8 @@ const SELF_HIDE_GUARD_MS: u64 = 500;
 const FIT_MOVE_GUARD_MS: u64 = 250;
 pub(super) const DOCK_REFIT_MS: u32 = 60;
 const DOCK_REFIT_MAX_RETRIES: u8 = 8;
+const DOCK_REFIT_QQ_WAKE_RETRIES: u8 = 16;
+const QQ_WAKE_COOLDOWN_MS: u64 = 600;
 const PREVIEW_MAX_W: i32 = 640;
 const PREVIEW_MAX_H: i32 = 480;
 const PW_RENDERFULLCONTENT_FLAG: u32 = 2;
@@ -594,7 +596,9 @@ impl App {
         let Some(d) = c.native_dock.as_mut() else {
             return;
         };
-        if d.parked {
+        if d.parked
+            || (c.kind == Kind::Qq && IsWindowVisible(c.hwnd) == 0 && !d.hidden_by_onechat)
+        {
             return;
         }
         let target = native_dock_rect_for_stage(stage, header_px, d.cached_insets);
@@ -641,36 +645,134 @@ impl App {
         }
     }
 
+    unsafe fn wake_qq_native(&mut self, idx: usize, allow_raw_fallback: bool) -> bool {
+        let Some((cid, w, pid, kind, valid, cached_target, last_wake)) =
+            self.clients.get(idx).map(|c| {
+                let (cached_target, last_wake) = c
+                    .native_dock
+                    .as_ref()
+                    .map_or((None, None), |d| (d.qq_tray_target, d.last_qq_wake));
+                (
+                    c.id,
+                    c.hwnd,
+                    c.pid,
+                    c.kind,
+                    c.valid(),
+                    cached_target,
+                    last_wake,
+                )
+            })
+        else {
+            return false;
+        };
+        if !valid || kind != Kind::Qq {
+            return false;
+        }
+        if IsWindowVisible(w) != 0 {
+            if let Some(d) = self.clients[idx].native_dock.as_mut() {
+                d.hidden_by_onechat = false;
+                d.last_qq_wake = None;
+            }
+            emergency::set_native_dock_hidden_by_onechat(w, false);
+            return true;
+        }
+        if last_wake.is_some_and(|t| t.elapsed() < Duration::from_millis(QQ_WAKE_COOLDOWN_MS)) {
+            return true;
+        }
+        let target = self
+            .native_tray
+            .qq_tray_target(cid, w)
+            .or(cached_target)
+            .or_else(|| notify::discover_qq_tray_target(w, self.native_tray.cached_qq_uids()));
+        if let Some(d) = self.clients[idx].native_dock.as_mut() {
+            if let Some(t) = target {
+                d.qq_tray_target = Some(t);
+            }
+            d.last_qq_wake = Some(Instant::now());
+        }
+        let _ = AllowSetForegroundWindow(pid);
+        if notify::wake_qq_via_tray(w, target, self.native_tray.cached_qq_uids()) {
+            return true;
+        }
+        if allow_raw_fallback && !notify::has_qq_electron_tray(w) {
+            ShowWindowAsync(
+                w,
+                if self.dock_pending_activate && !self.modal_open {
+                    SW_SHOW
+                } else {
+                    SW_SHOWNOACTIVATE
+                },
+            );
+            return true;
+        }
+        false
+    }
+
     pub(super) unsafe fn hide_native_dock_tabs(&mut self) {
-        for c in &self.clients {
-            let Some(d) = &c.native_dock else {
-                continue;
+        for i in 0..self.clients.len() {
+            let (cid, w, kind, valid, parked, need_qq_target) = {
+                let c = &self.clients[i];
+                let Some(d) = &c.native_dock else {
+                    continue;
+                };
+                (
+                    c.id,
+                    c.hwnd,
+                    c.kind,
+                    c.valid(),
+                    d.parked,
+                    c.kind == Kind::Qq && d.qq_tray_target.is_none(),
+                )
             };
-            if !c.valid() {
+            if !valid {
                 continue;
             }
-            if !parks_by_hide(c.kind)
-                && d.parked
-                && IsIconic(c.hwnd) == 0
-                && IsHungAppWindow(c.hwnd) == 0
-            {
-                let ex = GetWindowLongW(c.hwnd, GWL_EXSTYLE) as u32;
-                let parked_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
-                if ex != parked_ex {
-                    set_exstyle(c.hwnd, parked_ex);
+            if need_qq_target {
+                let target = self.native_tray.qq_tray_target(cid, w).or_else(|| {
+                    (IsWindowVisible(w) != 0)
+                        .then(|| notify::discover_qq_tray_target(w, self.native_tray.cached_qq_uids()))
+                        .flatten()
+                });
+                if let Some(t) = target {
+                    if let Some(d) = self.clients[i].native_dock.as_mut() {
+                        d.qq_tray_target = Some(t);
+                    }
                 }
             }
-            self.taskbar_badge.set_tab(c.hwnd, false);
+            if !parks_by_hide(kind)
+                && parked
+                && IsIconic(w) == 0
+                && IsHungAppWindow(w) == 0
+            {
+                let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+                let parked_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+                if ex != parked_ex {
+                    set_exstyle(w, parked_ex);
+                }
+            }
+            self.taskbar_badge.set_tab(w, false);
         }
     }
 
     pub(super) unsafe fn attach_native_dock(&mut self, idx: usize, start_parked: bool) -> bool {
+        let Some((cid, w, kind, already_docked, valid)) = self.clients.get(idx).map(|c| {
+            (c.id, c.hwnd, c.kind, c.native_dock.is_some(), c.valid())
+        }) else {
+            return false;
+        };
+        if already_docked {
+            return true;
+        }
+        let qq_tray_target = if kind == Kind::Qq && valid {
+            self.native_tray
+                .qq_tray_target(cid, w)
+                .or_else(|| notify::discover_qq_tray_target(w, self.native_tray.cached_qq_uids()))
+        } else {
+            None
+        };
         let Some(c) = self.clients.get_mut(idx) else {
             return false;
         };
-        if c.native_dock.is_some() {
-            return true;
-        }
         let w = c.hwnd;
         if !c.valid() || IsHungAppWindow(w) != 0 {
             let msg = "接入失败，窗口暂时没有响应。请确认客户端可用后重试。";
@@ -690,7 +792,14 @@ impl App {
         let was_visible = IsWindowVisible(w) != 0;
         let disable_transitions = c.kind != Kind::WeCom;
         let cached_insets = measure_frame_insets(w).unwrap_or_default();
-        emergency::record_native_dock(w, c.pid, disable_transitions, orig_exstyle, placement);
+        emergency::record_native_dock(
+            w,
+            c.pid,
+            c.kind == Kind::Qq,
+            disable_transitions,
+            orig_exstyle,
+            placement,
+        );
         if disable_transitions {
             set_transitions_disabled(w, true);
         }
@@ -702,11 +811,14 @@ impl App {
             orig_exstyle,
             was_visible,
             parked: false,
+            hidden_by_onechat: false,
+            qq_tray_target,
+            last_qq_wake: None,
             cached_insets,
             last_target_rect: None,
             last_badge_sample: None,
             self_move_until: Some(Instant::now() + Duration::from_millis(SELF_MOVE_GUARD_MS)),
-            self_hide_until: Some(Instant::now() + Duration::from_millis(SELF_HIDE_GUARD_MS)),
+            self_hide_until: None,
         });
         if start_parked {
             self.park_native_dock(idx);
@@ -953,22 +1065,32 @@ impl App {
         d.parked = true;
         d.last_target_rect = None;
         d.self_move_until = Some(now + Duration::from_millis(SELF_MOVE_GUARD_MS));
-        d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
         if IsHungAppWindow(w) != 0 {
             return;
         }
         if parks_by_hide(kind) {
             // QQ 与企业微信直接 SW_HIDE 且不改 GWL_EXSTYLE，避免 Chromium 离屏遮挡冻结渲染子窗。
-            if !was_parked || IsWindowVisible(w) != 0 || IsIconic(w) != 0 {
+            if kind == Kind::Qq && IsWindowVisible(w) == 0 && !d.hidden_by_onechat {
+                // 保留用户自行关闭到托盘的状态，避免后续恢复误走裸 SW_SHOW。
+                d.self_hide_until = None;
+                emergency::set_native_dock_hidden_by_onechat(w, false);
+            } else if !was_parked || IsWindowVisible(w) != 0 || IsIconic(w) != 0 {
+                d.hidden_by_onechat = true;
+                d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
+                emergency::set_native_dock_hidden_by_onechat(w, true);
                 ShowWindowAsync(w, SW_HIDE);
             }
             self.taskbar_badge.set_tab(w, false);
         } else if IsIconic(w) != 0 {
             // 微信已被最小化时直接隐藏，避免带 WS_EX_TOOLWINDOW 的最小化残留块。
+            d.hidden_by_onechat = true;
+            d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
+            emergency::set_native_dock_hidden_by_onechat(w, true);
             ShowWindowAsync(w, SW_HIDE);
             self.taskbar_badge.set_tab(w, false);
         } else {
             // 微信保持 WS_VISIBLE 并移到虚拟屏左外侧，确保后台 PrintWindow 与 OCR 继续工作。
+            d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
             let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
             let parked_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
             if ex != parked_ex {
@@ -1074,6 +1196,12 @@ impl App {
         let was_iconic = IsIconic(w) != 0;
         let was_zoomed = IsZoomed(w) != 0;
         let was_hidden = IsWindowVisible(w) == 0;
+        if !was_parked && !was_hidden {
+            d.hidden_by_onechat = false;
+            d.last_qq_wake = None;
+            emergency::set_native_dock_hidden_by_onechat(w, false);
+        }
+        let qq_self_hidden = kind == Kind::Qq && !was_iconic && was_hidden && !d.hidden_by_onechat;
         let needs_async_settle =
             was_iconic || was_zoomed || was_hidden || (was_parked && parks_by_hide(kind));
         let guard_ms = if needs_async_settle {
@@ -1083,9 +1211,22 @@ impl App {
         };
         d.parked = false;
         d.self_move_until = Some(now + Duration::from_millis(guard_ms));
-        d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
 
         if IsHungAppWindow(w) != 0 {
+            return;
+        }
+        let target = native_dock_rect_for_stage(stage, header_px, d.cached_insets);
+        d.last_target_rect = Some(target);
+        if qq_self_hidden {
+            // QQ 自行关闭到托盘后严禁裸 SetWindowPos/SW_SHOW，须先经托盘回调让 Electron 自行恢复。
+            self.dock_refit_retries = DOCK_REFIT_QQ_WAKE_RETRIES;
+            self.dock_restoring_from_iconic = false;
+            self.dock_pending_activate = activate && !self.modal_open;
+            self.wake_qq_native(idx, true);
+            self.taskbar_badge.set_tab(w, false);
+            SetTimer(self.host, DOCK_REFIT_TIMER, DOCK_REFIT_MS, None);
+            self.park_other_native_docks(idx);
+            desktop::invalidate_host_iconic_thumbnail(self.host);
             return;
         }
         if !parks_by_hide(kind) {
@@ -1098,8 +1239,6 @@ impl App {
         if was_iconic || was_zoomed {
             ShowWindowAsync(w, SW_RESTORE);
         }
-        let target = native_dock_rect_for_stage(stage, header_px, d.cached_insets);
-        d.last_target_rect = Some(target);
         let tw = target.right - target.left;
         let th = target.bottom - target.top;
         SetWindowPos(
@@ -1165,12 +1304,27 @@ impl App {
             return;
         };
         let w = self.clients[idx].hwnd;
+        let kind = self.clients[idx].kind;
         if self.clients[idx].valid() && IsHungAppWindow(w) == 0 {
             if IsIconic(w) != 0 {
                 ShowWindowAsync(w, SW_RESTORE);
+            } else if IsWindowVisible(w) != 0 {
+                self.dock_restoring_from_iconic = false;
+                if let Some(d) = self.clients[idx].native_dock.as_mut() {
+                    d.hidden_by_onechat = false;
+                    d.last_qq_wake = None;
+                }
+                emergency::set_native_dock_hidden_by_onechat(w, false);
             } else {
                 self.dock_restoring_from_iconic = false;
-                if IsWindowVisible(w) == 0 {
+                let qq_self_hidden = kind == Kind::Qq
+                    && !self.clients[idx]
+                        .native_dock
+                        .as_ref()
+                        .is_some_and(|d| d.hidden_by_onechat);
+                if qq_self_hidden {
+                    self.wake_qq_native(idx, true);
+                } else {
                     ShowWindowAsync(
                         w,
                         if self.dock_pending_activate && !self.modal_open {
@@ -1182,7 +1336,15 @@ impl App {
                 }
             }
         }
-        self.fit_native_dock();
+        let still_qq_self_hidden = kind == Kind::Qq
+            && IsWindowVisible(w) == 0
+            && !self.clients[idx]
+                .native_dock
+                .as_ref()
+                .is_some_and(|d| d.hidden_by_onechat);
+        if !still_qq_self_hidden {
+            self.fit_native_dock();
+        }
         self.hide_native_dock_tabs();
         self.sync_native_dock_zorder();
         if self.dock_pending_activate
@@ -1234,7 +1396,9 @@ impl App {
         let Some(d) = c.native_dock.as_mut() else {
             return;
         };
-        if d.parked {
+        if d.parked
+            || (c.kind == Kind::Qq && IsWindowVisible(c.hwnd) == 0 && !d.hidden_by_onechat)
+        {
             return;
         }
         if let Some(fresh) = measure_frame_insets(c.hwnd) {
@@ -1305,6 +1469,17 @@ impl App {
     }
 
     pub(super) unsafe fn detach_native_dock(&mut self, idx: usize, reveal: bool) -> bool {
+        let Some((cid, w, cached_target)) = self.clients.get(idx).map(|c| {
+            (
+                c.id,
+                c.hwnd,
+                c.native_dock.as_ref().and_then(|d| d.qq_tray_target),
+            )
+        }) else {
+            return true;
+        };
+        let tray_target = self.native_tray.qq_tray_target(cid, w).or(cached_target);
+        let cached_qq_uids = self.native_tray.cached_qq_uids().to_vec();
         let Some(c) = self.clients.get_mut(idx) else {
             return true;
         };
@@ -1315,6 +1490,8 @@ impl App {
         let disable_transitions = c.kind != Kind::WeCom;
         emergency::forget_native_dock(w);
         if IsWindow(w) != 0 && GetAncestor(w, GA_ROOT) == w && IsHungAppWindow(w) == 0 {
+            let qq_self_hidden =
+                c.kind == Kind::Qq && IsWindowVisible(w) == 0 && !d.hidden_by_onechat;
             if disable_transitions {
                 set_transitions_disabled(w, false);
             }
@@ -1322,6 +1499,9 @@ impl App {
                 set_exstyle(w, d.orig_exstyle);
             }
             let mut placement = client::restore_placement(d.placement, reveal);
+            if qq_self_hidden {
+                placement.showCmd = SW_HIDE as u32;
+            }
             placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
             let mut wr = RECT::default();
             let offscreen = GetWindowRect(w, &mut wr) != 0
@@ -1341,13 +1521,26 @@ impl App {
                 }
             }
             let _ = SetWindowPlacement(w, &placement);
-            if reveal || d.was_visible {
-                ShowWindowAsync(w, SW_SHOWNA);
+            if qq_self_hidden {
+                // 弹出/退出时不得对自行隐藏的 QQ 裸发 SW_SHOWNA；仅显式弹出时经托盘唤醒。
+                if reveal {
+                    let _ = AllowSetForegroundWindow(c.pid);
+                    if !notify::wake_qq_via_tray(w, tray_target, &cached_qq_uids)
+                        && !notify::has_qq_electron_tray(w)
+                    {
+                        ShowWindowAsync(w, SW_SHOWNA);
+                        SetForegroundWindow(w);
+                    }
+                }
+            } else {
+                if reveal || d.was_visible {
+                    ShowWindowAsync(w, SW_SHOWNA);
+                }
+                if reveal {
+                    SetForegroundWindow(w);
+                }
             }
             self.taskbar_badge.set_tab(w, true);
-            if reveal {
-                SetForegroundWindow(w);
-            }
         }
         c.generation = client::next_generation();
         c.failed = None;
@@ -1527,8 +1720,14 @@ impl App {
             EVENT_SYSTEM_MINIMIZEEND if is_main && is_active => {
                 self.dock_restoring_from_iconic = false;
             }
-            EVENT_OBJECT_HIDE if is_main && !parked && is_active => {
-                if !self_hide_active && !control_guarded && host_live {
+            EVENT_OBJECT_HIDE if is_main => {
+                if !self_hide_active {
+                    if let Some(d) = self.clients[i].native_dock.as_mut() {
+                        d.hidden_by_onechat = false;
+                    }
+                    emergency::set_native_dock_hidden_by_onechat(hwnd, false);
+                }
+                if !parked && is_active && !self_hide_active && !control_guarded && host_live {
                     if let Some(d) = self.clients[i].native_dock.as_mut() {
                         d.parked = true;
                         d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
@@ -1538,6 +1737,15 @@ impl App {
                 }
             }
             EVENT_OBJECT_SHOW if is_main => {
+                // 停靠隐藏在途时忽略先前 SW_SHOW 的迟到事件，防止清掉 self_hide_until/hidden_by_onechat。
+                if !(parked && self_hide_active) {
+                    if let Some(d) = self.clients[i].native_dock.as_mut() {
+                        d.hidden_by_onechat = false;
+                        d.last_qq_wake = None;
+                        d.self_hide_until = None;
+                    }
+                    emergency::set_native_dock_hidden_by_onechat(hwnd, false);
+                }
                 self.taskbar_badge.set_tab(hwnd, false);
                 if parked && !self_hide_active && !control_guarded {
                     let had_pending = self.clients[i].pending.is_some();
@@ -1545,19 +1753,15 @@ impl App {
                     if had_pending {
                         self.focus_unread(i, false);
                     }
-                } else if !parked
-                    && is_active
-                    && self.dock_pending_activate
-                    && !self.modal_open
-                    && !self.keyboard_focus
-                    && IsIconic(hwnd) == 0
-                {
+                } else if !parked && is_active && IsIconic(hwnd) == 0 {
                     self.fit_native_dock();
-                    let fg = GetForegroundWindow();
-                    if fg == self.host || fg == hwnd {
-                        activate_native_dock_window(hwnd);
+                    if self.dock_pending_activate && !self.modal_open && !self.keyboard_focus {
+                        let fg = GetForegroundWindow();
+                        if fg == self.host || fg == hwnd {
+                            activate_native_dock_window(hwnd);
+                        }
+                        self.dock_pending_activate = false;
                     }
-                    self.dock_pending_activate = false;
                     self.sync_native_dock_zorder();
                 }
             }

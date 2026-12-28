@@ -929,6 +929,84 @@ unsafe fn qq_thread_all_embedded(owner_thread: u32, clients: &[Client]) -> bool 
     found_any
 }
 
+unsafe fn find_unique_qq_tray_owner(hwnd: HWND) -> Option<HWND> {
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        if class(w) == "Electron_NotifyIconHostWindow" {
+            (*(data as *mut Vec<HWND>)).push(w);
+        }
+        1
+    }
+    let thread = GetWindowThreadProcessId(hwnd, null_mut());
+    if thread == 0 {
+        return None;
+    }
+    let mut owners: Vec<HWND> = Vec::new();
+    EnumThreadWindows(thread, Some(visit), &mut owners as *mut _ as _);
+    let [owner] = owners.as_slice() else {
+        return None;
+    };
+    Some(*owner)
+}
+
+unsafe fn is_valid_qq_tray_owner(owner: usize) -> bool {
+    owner != 0
+        && IsWindow(owner as HWND) != 0
+        && class(owner as HWND) == "Electron_NotifyIconHostWindow"
+}
+
+pub unsafe fn has_qq_electron_tray(hwnd: HWND) -> bool {
+    find_unique_qq_tray_owner(hwnd).is_some()
+}
+
+pub unsafe fn discover_qq_tray_target(hwnd: HWND, cached_uids: &[u32]) -> Option<(usize, u32)> {
+    let owner = find_unique_qq_tray_owner(hwnd)?;
+    let owner_key = owner as usize;
+    let mut candidates = cached_uids.to_vec();
+    for fallback in [3u32, 1, 2, 0] {
+        if !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+    }
+    for uid in 4u32..=16 {
+        if !candidates.contains(&uid) {
+            candidates.push(uid);
+        }
+    }
+    candidates.into_iter().find_map(|uid| {
+        is_tray_icon_visible(TrayIconTarget::Uid {
+            hwnd: owner_key,
+            uid,
+        })
+        .then_some((owner_key, uid))
+    })
+}
+
+// 通过 Electron 托盘回调消息唤醒自行隐藏到托盘的 QQ，避免裸 SW_SHOW 破坏 Chromium 输入路由。
+pub unsafe fn wake_qq_via_tray(
+    hwnd: HWND,
+    cached: Option<(usize, u32)>,
+    cached_uids: &[u32],
+) -> bool {
+    // QQ 已可见时绝不发送托盘左键点击，防止反向切换回隐藏。
+    if IsWindowVisible(hwnd) != 0 {
+        return true;
+    }
+    let (owner, uid) = if let Some((owner, uid)) = cached.filter(|&(owner, _)| is_valid_qq_tray_owner(owner)) {
+        (owner as HWND, uid)
+    } else if let Some((owner, uid)) = discover_qq_tray_target(hwnd, cached_uids) {
+        (owner as HWND, uid)
+    } else {
+        let Some(owner) = find_unique_qq_tray_owner(hwnd) else {
+            return false;
+        };
+        let uid = cached_uids.first().copied().unwrap_or(3);
+        (owner, uid)
+    };
+    let down = PostMessageW(owner, WM_APP + 1, uid as usize, WM_LBUTTONDOWN as isize);
+    let up = PostMessageW(owner, WM_APP + 1, uid as usize, WM_LBUTTONUP as isize);
+    down != 0 && up != 0
+}
+
 unsafe fn find_qq_uid_target(
     c: &Client,
     clients: &[Client],
@@ -1011,6 +1089,32 @@ impl NativeTrayHider {
 
     pub fn force_refresh(&mut self) {
         self.ids_at = None;
+    }
+
+    pub fn cached_qq_uids(&self) -> &[u32] {
+        &self.cached_ids.1
+    }
+
+    pub unsafe fn qq_tray_target(&self, client_id: u64, hwnd: HWND) -> Option<(usize, u32)> {
+        if let Some(&(_, TrayIconTarget::Uid { hwnd: owner, uid })) = self.hidden.iter().find(|&&(cid, target)| {
+            cid == client_id
+                && matches!(target, TrayIconTarget::Uid { hwnd: owner, .. } if is_valid_qq_tray_owner(owner))
+        }) {
+            return Some((owner, uid));
+        }
+        let thread = GetWindowThreadProcessId(hwnd, null_mut());
+        if thread == 0 {
+            return None;
+        }
+        self.hidden.iter().find_map(|&(_, target)| match target {
+            TrayIconTarget::Uid { hwnd: owner, uid }
+                if is_valid_qq_tray_owner(owner)
+                    && GetWindowThreadProcessId(owner as HWND, null_mut()) == thread =>
+            {
+                Some((owner, uid))
+            }
+            _ => None,
+        })
     }
 
     pub unsafe fn restore_for(&mut self, client_id: u64) {

@@ -9451,3 +9451,305 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         println!("PASS: unified 40 DIP bar + zero-SetParent NativeDock (bidir drag, scrim/dialog centering, pseudo-max, expand-on-pop, exit restore)");
     });
 }
+
+const MOCK_ELECTRON_SELF_HIDE: u32 = WM_APP + 26;
+const MOCK_ELECTRON_STATE: u32 = WM_APP + 27;
+
+unsafe extern "system" fn mock_electron_tray_proc(
+    w: HWND,
+    m: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if m == WM_APP + 1 && wp == 3 {
+        let target = GetPropW(w, w!("EQ_TARGET")) as HWND;
+        if lp == WM_LBUTTONDOWN as isize {
+            SetPropW(w, w!("EQ_BTN_DOWN"), 1usize as HANDLE);
+            return 0;
+        }
+        if lp == WM_LBUTTONUP as isize && GetPropW(w, w!("EQ_BTN_DOWN")) as usize == 1 {
+            RemovePropW(w, w!("EQ_BTN_DOWN"));
+            if !target.is_null() {
+                let wakes = (GetPropW(target, w!("EQ_TRAY_WAKE_CNT")) as usize).saturating_add(1);
+                SetPropW(target, w!("EQ_TRAY_WAKE_CNT"), wakes as HANDLE);
+                SetPropW(target, w!("EQ_TRAY_ALLOW_SHOW"), 1usize as HANDLE);
+                ShowWindow(target, SW_SHOW);
+                RemovePropW(target, w!("EQ_TRAY_ALLOW_SHOW"));
+                RemovePropW(target, w!("EQ_SELF_HIDDEN"));
+                NotifyWinEvent(EVENT_OBJECT_SHOW, target, OBJID_WINDOW, 0);
+            }
+            return 0;
+        }
+    }
+    DefWindowProcW(w, m, wp, lp)
+}
+
+unsafe extern "system" fn mock_qq_electron_wndproc(
+    w: HWND,
+    m: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match m {
+        WM_WINDOWPOSCHANGING => {
+            let wp_ptr = lp as *const WINDOWPOS;
+            if !wp_ptr.is_null() {
+                let vis = (GetWindowLongW(w, GWL_STYLE) as u32 & WS_VISIBLE) != 0;
+                let flags = (*wp_ptr).flags;
+                if (flags & SWP_SHOWWINDOW) != 0
+                    && !vis
+                    && GetPropW(w, w!("EQ_SELF_HIDDEN")) as usize == 1
+                    && GetPropW(w, w!("EQ_TRAY_ALLOW_SHOW")) as usize == 0
+                {
+                    let poisoned =
+                        (GetPropW(w, w!("EQ_POISONED")) as usize).saturating_add(1);
+                    SetPropW(w, w!("EQ_POISONED"), poisoned as HANDLE);
+                }
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
+        MOCK_ELECTRON_SELF_HIDE => {
+            SetPropW(w, w!("EQ_SELF_HIDDEN"), 1usize as HANDLE);
+            ShowWindow(w, SW_HIDE);
+            NotifyWinEvent(EVENT_OBJECT_HIDE, w, OBJID_WINDOW, 0);
+            0
+        }
+        MOCK_ELECTRON_STATE => match wp {
+            0 => GetPropW(w, w!("EQ_POISONED")) as isize,
+            1 => GetPropW(w, w!("EQ_TRAY_WAKE_CNT")) as isize,
+            _ => 0,
+        },
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(w, m, wp, lp),
+    }
+}
+
+#[test]
+fn mock_qq_electron_tray() {
+    if std::env::current_exe().unwrap().file_name().unwrap() != "QQ.exe" {
+        return;
+    }
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        let inst = GetModuleHandleW(null());
+        let class = w!("Chrome_WidgetWin_1");
+        let renderer = w!("Chrome_RenderWidgetHostHWND");
+        let tray_class = w!("Electron_NotifyIconHostWindow");
+        assert_ne!(
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(mock_qq_electron_wndproc),
+                hInstance: inst,
+                lpszClassName: class,
+                ..Default::default()
+            }),
+            0
+        );
+        assert_ne!(
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: inst,
+                lpszClassName: renderer,
+                ..Default::default()
+            }),
+            0
+        );
+        assert_ne!(
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(mock_electron_tray_proc),
+                hInstance: inst,
+                lpszClassName: tray_class,
+                ..Default::default()
+            }),
+            0
+        );
+        let dpi = GetDpiForSystem() as i32;
+        let style =
+            (WS_OVERLAPPEDWINDOW & !WS_SYSMENU) | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
+        let w = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            class,
+            w!("QQ"),
+            style,
+            80,
+            80,
+            860 * dpi / 96,
+            620 * dpi / 96,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        assert!(!w.is_null());
+        assert!(!CreateWindowExW(
+            0,
+            renderer,
+            null(),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            1,
+            1,
+            w,
+            null_mut(),
+            inst,
+            null(),
+        )
+        .is_null());
+        let tray = CreateWindowExW(
+            0,
+            tray_class,
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        assert!(!tray.is_null());
+        SetPropW(tray, w!("EQ_TARGET"), w as HANDLE);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+fn qq_self_hide_wakes_via_electron_tray_never_raw_show() {
+    test_desktop("qq-self-hide-tray", |exe, mock, label| unsafe {
+        let (tray_wnd, tray_thread) = spawn_mock_tray(GetThreadDesktop(GetCurrentThreadId()));
+        let qq = exe.with_file_name("QQ.exe");
+        fs::copy(mock, &qq).unwrap();
+
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq_electron_tray", label);
+        let mut q = null_mut();
+        wait_for("mock electron qq ready", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ"));
+            !q.is_null() && IsWindowVisible(q) != 0
+        });
+
+        let config = exe.with_file_name("OneChat.json");
+        fs::write(&config, r#"{"auto_attach_authorized":false}"#).unwrap();
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("OneChat.Host"));
+        wait_for("host discovers wx and qq", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 2
+        });
+
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let vis_rect = |w: HWND| -> RECT {
+            let mut dwm_r = RECT::default();
+            if windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+                w,
+                windows_sys::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut dwm_r as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            ) == 0
+                && dwm_r.right > dwm_r.left
+                && dwm_r.bottom > dwm_r.top
+            {
+                dwm_r
+            } else {
+                rect(w)
+            }
+        };
+        let aligned_below = |h: HWND, c: HWND| -> bool {
+            let hr = rect(h);
+            let cr = vis_rect(c);
+            hr.bottom - hr.top == px(40)
+                && cr.top == hr.bottom
+                && cr.left == hr.left
+                && cr.right == hr.right
+                && cr.bottom - cr.top >= px(350)
+        };
+        let idx_of = |w: HWND| -> usize {
+            (0..2usize)
+                .find(|&i| send(host, QUERY_STATE, 7, i as isize) as HWND == w)
+                .unwrap()
+        };
+        let (wx_idx, qq_idx) = (idx_of(wx), idx_of(q));
+
+        // 1) 接入两端；OneChat 自身切号引发的 SW_HIDE -> SW_SHOW 保持快路径（不触发托盘唤醒）。
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("both docked into 40 DIP bar", || {
+            rect(host).bottom - rect(host).top == px(40)
+        });
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("switched to wechat and hid qq", || {
+            IsWindowVisible(q) == 0 && aligned_below(host, wx)
+        });
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("switched back to qq via fast SW_SHOW", || {
+            IsWindowVisible(q) != 0 && aligned_below(host, q)
+        });
+        assert_eq!(
+            send(q, MOCK_ELECTRON_STATE, 1, 0),
+            0,
+            "OneChat park/show must not send tray wake"
+        );
+        assert_eq!(
+            send(q, MOCK_ELECTRON_STATE, 0, 0),
+            0,
+            "OneChat park/show must not poison QQ"
+        );
+
+        // 2) 切到 QQ 后立即（< 150ms）模拟 QQ 点击自身 × 关闭到托盘，不得被 self_hide_until 吞掉。
+        Sleep(80);
+        send(q, MOCK_ELECTRON_SELF_HIDE, 0, 0);
+        wait_for("qq self-hide hides host to tray", || {
+            IsWindowVisible(q) == 0 && IsWindowVisible(host) == 0
+        });
+
+        // 3) 重新打开 OneChat（OPEN=201），必须走 WM_APP+1 (LBUTTONDOWN + LBUTTONUP) 唤醒 QQ。
+        send(host, WM_COMMAND, 201, 0);
+        wait_for("reopen wakes self-hidden qq via electron tray", || {
+            IsWindowVisible(host) != 0
+                && IsWindowVisible(q) != 0
+                && aligned_below(host, q)
+                && send(q, MOCK_ELECTRON_STATE, 1, 0) == 1
+        });
+        assert_eq!(
+            send(q, MOCK_ELECTRON_STATE, 0, 0),
+            0,
+            "reopen must never raw SW_SHOW a self-hidden QQ"
+        );
+
+        // 4) 再次模拟 QQ 自行关闭到托盘后退出 OneChat，必须保留 QQ 隐藏且不得毒化。
+        send(q, MOCK_ELECTRON_SELF_HIDE, 0, 0);
+        wait_for("second self-hide hides host to tray", || {
+            IsWindowVisible(q) == 0 && IsWindowVisible(host) == 0
+        });
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert_eq!(
+            IsWindowVisible(q),
+            0,
+            "exiting OneChat must leave self-hidden QQ hidden"
+        );
+        assert_eq!(
+            send(q, MOCK_ELECTRON_STATE, 0, 0),
+            0,
+            "exiting OneChat must never raw SW_SHOWNA a self-hidden QQ"
+        );
+        assert_eq!(send(q, MOCK_ELECTRON_STATE, 1, 0), 1);
+
+        drop(qq_proc);
+        drop(wx_proc);
+        PostMessageW(tray_wnd, WM_CLOSE, 0, 0);
+        let _ = tray_thread.join();
+        let _ = fs::remove_file(&config);
+        let _ = fs::remove_file(&qq);
+        println!("PASS: QQ self-hide wakes via Electron WM_APP+1 tray message and never gets raw SW_SHOW/SW_SHOWNA");
+    });
+}
