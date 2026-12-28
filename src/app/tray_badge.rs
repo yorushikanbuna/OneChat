@@ -163,7 +163,7 @@ impl App {
         let raw = self
             .clients
             .iter()
-            .filter(|c| c.embedded.is_some() && c.unread() && c.valid())
+            .filter(|c| c.is_docked() && c.unread() && c.valid())
             .map(ui::ItemView::from)
             .collect();
         desktop::rank_unread_items(raw)
@@ -181,7 +181,7 @@ impl App {
             .enumerate()
             .filter(|(_, c)| {
                 c.pending.is_some()
-                    && c.embedded.is_some()
+                    && c.is_docked()
                     && c.valid()
                     && !c.hidden_by_close()
             })
@@ -196,7 +196,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, c)| {
-                c.unread() && c.embedded.is_some() && c.valid() && !c.hidden_by_close()
+                c.unread() && c.is_docked() && c.valid() && !c.hidden_by_close()
             })
             .map(|(i, c)| (i, c.effective_unread_count().max(1)))
             .collect();
@@ -229,7 +229,7 @@ impl App {
     unsafe fn schedule_preview_probes(&mut self) {
         let now = Instant::now();
         for c in &mut self.clients {
-            if c.embedded.is_none() || !c.valid() || c.kind == Kind::WeCom {
+            if !c.is_docked() || !c.valid() || c.kind == Kind::WeCom {
                 continue;
             }
             if !c.unread() {
@@ -316,7 +316,7 @@ impl App {
             if self.account_tx.try_send(client::UiaRequest::ProbeAccount {
                 id: c.id,
                 avatar_at,
-                allow_screen: c.embedded.is_none() || (self.active_id == Some(c.id) && !c.parked()),
+                allow_screen: !c.is_docked() || (self.active_id == Some(c.id) && !c.parked()),
                 hwnd: c.hwnd as usize,
                 pid: c.pid,
                 kind: c.kind,
@@ -340,6 +340,7 @@ impl App {
         let now = Instant::now();
         let host_visible = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
         let fg_hwnd = GetForegroundWindow();
+        let active_is_fg_dock = self.is_active_native_dock_window(fg_hwnd);
         while let Ok(res) = self.account_rx.try_recv() {
             // id 跨接入保持不变，销毁后即使 HWND 和 PID 被复用也不会串号。
             let Some(i) = self
@@ -364,8 +365,9 @@ impl App {
                         ui_changed = true;
                     }
                     if let Some(ref p) = next_preview {
-                        let host_away =
-                            !host_visible || fg_hwnd != self.host || self.active_id != Some(c.id);
+                        let viewing_active = self.active_id == Some(c.id)
+                            && (fg_hwnd == self.host || active_is_fg_dock);
+                        let host_away = !host_visible || !viewing_active;
                         let dedupe_key = (p.sender.clone(), p.snippet.clone());
                         if host_away && c.last_notified_preview.as_ref() != Some(&dedupe_key) {
                             c.last_notified_preview = Some(dedupe_key);
@@ -487,11 +489,12 @@ impl App {
         let mut clear_close_toast = false;
         let mut detached_closed = Vec::new();
         let active_idx = self.active_index();
+        self.hide_native_dock_tabs();
         for (i, c) in self.clients.iter_mut().enumerate() {
-            if c.embedded.is_none() || !c.valid() {
+            if !c.is_docked() || !c.valid() {
                 continue;
             }
-            if c.hidden_by_close() {
+            if c.embedded.is_some() && c.hidden_by_close() {
                 if GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
                     c.set_hidden_by_close(false);
                     clear_close_toast = true;
@@ -507,7 +510,6 @@ impl App {
                 }
             }
             c.sync_pending_screen_pos();
-            c.hide_qq_tab(&mut self.taskbar_badge, false);
             if let Some(n) = c.title_count() {
                 if c.set_count(n) {
                     changed = true;
@@ -529,26 +531,47 @@ impl App {
             {
                 continue;
             }
-            let Some(e) = &mut c.embedded else { continue };
-            if should_skip_badge_sample(
-                is_qq,
-                is_parked,
-                now,
-                self.switch_quiet_at,
-                e.last_badge_sample,
-            ) {
-                continue;
+            if let Some(e) = &mut c.embedded {
+                if should_skip_badge_sample(
+                    is_qq,
+                    is_parked,
+                    now,
+                    self.switch_quiet_at,
+                    e.last_badge_sample,
+                ) {
+                    continue;
+                }
+                self.sampler.send(badge::Request {
+                    kind: c.kind,
+                    hwnd: c.hwnd as usize,
+                    pid: c.pid,
+                    pane: e.pane as usize,
+                    generation: c.generation,
+                    root: if is_parked { e.surface } else { self.host } as usize,
+                    allow_full: is_parked || (active_idx == Some(i) && host_live),
+                });
+                e.last_badge_sample = Some(now);
+            } else if let Some(d) = &mut c.native_dock {
+                if should_skip_badge_sample(
+                    is_qq,
+                    is_parked,
+                    now,
+                    self.switch_quiet_at,
+                    d.last_badge_sample,
+                ) {
+                    continue;
+                }
+                self.sampler.send(badge::Request {
+                    kind: c.kind,
+                    hwnd: c.hwnd as usize,
+                    pid: c.pid,
+                    pane: 0,
+                    generation: c.generation,
+                    root: c.hwnd as usize,
+                    allow_full: true,
+                });
+                d.last_badge_sample = Some(now);
             }
-            self.sampler.send(badge::Request {
-                kind: c.kind,
-                hwnd: c.hwnd as usize,
-                pid: c.pid,
-                pane: e.pane as usize,
-                generation: c.generation,
-                root: if is_parked { e.surface } else { self.host } as usize,
-                allow_full: is_parked || (active_idx == Some(i) && host_live),
-            });
-            e.last_badge_sample = Some(now);
         }
         if clear_close_toast {
             self.pending_close_toast = None;
@@ -607,22 +630,37 @@ impl App {
         if c.kind == Kind::WeCom || !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
             return;
         }
-        let Some(e) = &mut c.embedded else {
-            return;
-        };
-        if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, e.last_badge_sample) {
-            return;
+        if let Some(e) = &mut c.embedded {
+            if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, e.last_badge_sample)
+            {
+                return;
+            }
+            self.sampler.send(badge::Request {
+                kind: c.kind,
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                pane: e.pane as usize,
+                generation: c.generation,
+                root: self.host as usize,
+                allow_full: true,
+            });
+            e.last_badge_sample = Some(now);
+        } else if let Some(d) = &mut c.native_dock {
+            if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, d.last_badge_sample)
+            {
+                return;
+            }
+            self.sampler.send(badge::Request {
+                kind: c.kind,
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                pane: 0,
+                generation: c.generation,
+                root: c.hwnd as usize,
+                allow_full: true,
+            });
+            d.last_badge_sample = Some(now);
         }
-        self.sampler.send(badge::Request {
-            kind: c.kind,
-            hwnd: c.hwnd as usize,
-            pid: c.pid,
-            pane: e.pane as usize,
-            generation: c.generation,
-            root: self.host as usize,
-            allow_full: true,
-        });
-        e.last_badge_sample = Some(now);
     }
 
     pub(super) unsafe fn focus_unread(&self, i: usize, after_current: bool) {
@@ -631,18 +669,23 @@ impl App {
             .get(i)
             .filter(|c| c.kind != Kind::WeCom && c.valid() && !c.hidden_by_close())
         {
-            if let Some(e) = &c.embedded {
-                let cancel_gen = client::cancel_focus_unread();
-                let _ = self.account_tx.try_send(client::UiaRequest::FocusUnread {
-                    hwnd: c.hwnd as usize,
-                    pid: c.pid,
-                    generation: c.generation,
-                    cancel_gen,
-                    kind: c.kind,
-                    pane: e.pane as usize,
-                    after_current,
-                });
-            }
+            let pane = if let Some(e) = &c.embedded {
+                e.pane as usize
+            } else if c.native_dock.is_some() {
+                0
+            } else {
+                return;
+            };
+            let cancel_gen = client::cancel_focus_unread();
+            let _ = self.account_tx.try_send(client::UiaRequest::FocusUnread {
+                hwnd: c.hwnd as usize,
+                pid: c.pid,
+                generation: c.generation,
+                cancel_gen,
+                kind: c.kind,
+                pane,
+                after_current,
+            });
         }
     }
 
@@ -677,7 +720,7 @@ impl App {
         let states: Vec<(u64, bool, bool)> = self
             .clients
             .iter()
-            .map(|c| (c.id, c.embedded.is_some(), c.valid()))
+            .map(|c| (c.id, c.is_docked(), c.valid()))
             .collect();
         let Some(idx) = resolve_open_account_target(&states, client_id) else {
             if IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0 {
@@ -696,7 +739,7 @@ impl App {
             .clients
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.embedded.is_some() && c.unread() && c.valid())
+            .filter(|(_, c)| c.is_docked() && c.unread() && c.valid())
             .map(|(i, _)| i)
             .collect();
         if attached.is_empty() {
@@ -725,14 +768,14 @@ impl App {
         let has_any = self
             .clients
             .iter()
-            .any(|c| c.embedded.is_some() && c.unread() && c.valid());
+            .any(|c| c.is_docked() && c.unread() && c.valid());
         if !has_any {
             self.show_toast("所有未读消息都看完了");
             return;
         }
         if let Some(cur) = self.active_index() {
             let c = &self.clients[cur];
-            if c.embedded.is_some() && c.unread() && c.valid() {
+            if c.is_docked() && c.unread() && c.valid() {
                 self.focus_unread(cur, true);
                 return;
             }

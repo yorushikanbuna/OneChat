@@ -1006,6 +1006,7 @@ fn account_notes_persist_across_offline_and_restart() {
         pending: None,
         failed: None,
         embedded: None,
+        native_dock: None,
         unread_preview: None,
         preview_probe_at: None,
         preview_sig: None,

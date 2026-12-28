@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, TryLockError};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
-    Graphics::Dwm::{DwmSetWindowAttribute, DWMNCRP_USEWINDOWSTYLE, DWMWA_NCRENDERING_POLICY},
+    Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMNCRP_USEWINDOWSTYLE, DWMWA_NCRENDERING_POLICY,
+        DWMWA_TRANSITIONS_FORCEDISABLED,
+    },
     System::Diagnostics::Debug::{
         SetUnhandledExceptionFilter, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     },
@@ -22,10 +25,20 @@ struct EmbeddedWindow {
     normal_rect: [i32; 4],
 }
 
+#[derive(Clone, Copy)]
+struct NativeDockedWindow {
+    hwnd: usize,
+    pid: u32,
+    is_qq: bool,
+    exstyle: u32,
+    placement: WINDOWPLACEMENT,
+}
+
 #[derive(Default)]
 struct EmergencyState {
     tray: Vec<TrayIconTarget>,
     windows: Vec<EmbeddedWindow>,
+    native_docks: Vec<NativeDockedWindow>,
 }
 
 struct EmergencyRecovery {
@@ -39,6 +52,7 @@ impl EmergencyRecovery {
             state: Mutex::new(EmergencyState {
                 tray: Vec::new(),
                 windows: Vec::new(),
+                native_docks: Vec::new(),
             }),
             started: AtomicBool::new(false),
         }
@@ -110,6 +124,30 @@ pub(crate) fn forget_embedded(hwnd: HWND) {
     EMERGENCY.update(|state| state.windows.retain(|entry| entry.hwnd != hwnd as usize));
 }
 
+pub(crate) fn record_native_dock(
+    hwnd: HWND,
+    pid: u32,
+    is_qq: bool,
+    exstyle: u32,
+    placement: WINDOWPLACEMENT,
+) {
+    EMERGENCY.update(|state| {
+        let hwnd = hwnd as usize;
+        state.native_docks.retain(|entry| entry.hwnd != hwnd);
+        state.native_docks.push(NativeDockedWindow {
+            hwnd,
+            pid,
+            is_qq,
+            exstyle,
+            placement,
+        });
+    });
+}
+
+pub(crate) fn forget_native_dock(hwnd: HWND) {
+    EMERGENCY.update(|state| state.native_docks.retain(|entry| entry.hwnd != hwnd as usize));
+}
+
 pub(crate) unsafe fn emergency_restore_once() {
     let Some(state) = EMERGENCY.take_once() else {
         return;
@@ -169,6 +207,44 @@ pub(crate) unsafe fn emergency_restore_once() {
         SetWindowPos(w, null_mut(), x, y, cx, cy, pos_flags);
         ShowWindow(w, SW_SHOWNA);
     }
+    for dock in state.native_docks {
+        let w = dock.hwnd as HWND;
+        let mut pid = 0;
+        if GetWindowThreadProcessId(w, &mut pid) == 0 || pid != dock.pid {
+            continue;
+        }
+        if dock.is_qq {
+            let disabled = 0i32;
+            DwmSetWindowAttribute(
+                w,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&disabled as *const i32).cast(),
+                4,
+            );
+        }
+        SetWindowLongW(w, GWL_EXSTYLE, dock.exstyle as i32);
+        let mut placement = dock.placement;
+        placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
+        let mut wr = RECT::default();
+        let offscreen = GetWindowRect(w, &mut wr) != 0
+            && wr.right <= GetSystemMetrics(SM_XVIRTUALSCREEN);
+        if offscreen {
+            let r = placement.rcNormalPosition;
+            if r.right - r.left >= 100 && r.bottom - r.top >= 100 {
+                SetWindowPos(
+                    w,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+            }
+        }
+        SetWindowPlacement(w, &placement);
+        ShowWindowAsync(w, SW_SHOWNA);
+    }
 }
 
 unsafe extern "system" fn unhandled_exception(_: *const EXCEPTION_POINTERS) -> i32 {
@@ -199,14 +275,27 @@ fn emergency_registry_drains_once_and_does_not_wait_on_a_held_lock() {
         exstyle: 8,
         normal_rect: [100, 100, 900, 700],
     };
+    let dock = NativeDockedWindow {
+        hwnd: 9,
+        pid: 10,
+        is_qq: true,
+        exstyle: 11,
+        placement: WINDOWPLACEMENT::default(),
+    };
     recovery.update(|state| {
         state.tray.push(tray);
         state.windows.push(window);
+        state.native_docks.push(dock);
         assert!(recovery.take_once().is_none());
     });
     let state = recovery.take_once().unwrap();
     assert!(state.tray == [tray]);
     assert_eq!(state.windows, [window]);
-    recovery.update(|state| assert!(state.tray.is_empty() && state.windows.is_empty()));
+    assert_eq!(state.native_docks.len(), 1);
+    assert_eq!(state.native_docks[0].hwnd, 9);
+    assert!(state.native_docks[0].is_qq);
+    recovery.update(|state| {
+        assert!(state.tray.is_empty() && state.windows.is_empty() && state.native_docks.is_empty())
+    });
     assert!(recovery.take_once().is_none());
 }

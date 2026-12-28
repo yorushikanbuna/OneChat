@@ -1,14 +1,13 @@
 mod events;
 mod lifecycle;
 mod modals;
-mod qq_pulse;
+mod native_dock;
 mod tray_badge;
 
 #[cfg(test)]
 mod tests;
 
 use self::modals::run_pending_modal;
-use self::qq_pulse::{QQ_CURTAIN_TIMER, QQ_PULSE_TIMER};
 use self::tray_badge::{BADGE_TIMER, FAST_BADGE_TIMER};
 use super::*;
 
@@ -17,7 +16,6 @@ pub(super) use self::events::winproc;
 pub(crate) use self::tests::test_client;
 
 const MODAL_TRIGGER: u32 = WM_APP + 13;
-const QQ_TSF_PULSE: u32 = WM_APP + 39;
 const BOSS_KEY_HOTKEY_ID: i32 = 1;
 const FIT_TIMER: usize = 6;
 const TOAST_TIMER: usize = 8;
@@ -119,6 +117,7 @@ pub(super) struct App {
     pub(super) host: HWND,
     pub(super) clients: Vec<Client>,
     qq_classic_count: usize,
+    syncing_from_native_dock: bool,
     active_id: Option<u64>,
     focused_id: Option<u64>,
     only_unread: bool,
@@ -135,10 +134,6 @@ pub(super) struct App {
     last_esc_toast: Option<Instant>,
     wechat_self_hide_at: Option<(u64, Instant)>,
     last_balloon_client_id: Option<u64>,
-    in_qq_pulse: bool,
-    qq_pulse_retries: u8,
-    qq_curtain: Option<client::ScreenCurtain>,
-    host_reveal_at: Option<Instant>,
     tray_popup: ui::TrayUnreadPopup,
     pending_modal: Option<PendingModal>,
     pub(super) modal_open: bool,
@@ -212,6 +207,7 @@ impl App {
             host,
             clients: vec![],
             qq_classic_count: 0,
+            syncing_from_native_dock: false,
             active_id: None,
             focused_id: None,
             only_unread: false,
@@ -228,10 +224,6 @@ impl App {
             last_esc_toast: None,
             wechat_self_hide_at: None,
             last_balloon_client_id: None,
-            in_qq_pulse: false,
-            qq_pulse_retries: 0,
-            qq_curtain: None,
-            host_reveal_at: None,
             tray_popup: ui::TrayUnreadPopup::new(),
             pending_modal: None,
             modal_open: false,
@@ -403,7 +395,7 @@ impl App {
             return;
         };
         let c = &self.clients[idx];
-        let state = if c.embedded.is_some() {
+        let state = if c.is_docked() {
             "已接入"
         } else if c.failed.is_some() {
             "接入失败"
@@ -450,11 +442,11 @@ impl App {
         let r = ui::rect(self.host);
         let dpi = GetDpiForWindow(self.host).max(96) as i32;
         let vis = self.visible_indices();
-        let pending_free = self.clients.iter().filter(|c| c.kind.can_embed() && c.embedded.is_none()).count();
+        let pending_free = self.clients.iter().filter(|c| !c.is_docked()).count();
         let cur_state = self
             .current()
-            .map(|c| (c.embedded.is_some(), pending_free));
-        let mut layout = ui::compute_layout(
+            .map(|c| (c.is_docked(), pending_free));
+        ui::compute_layout(
             r.right,
             r.bottom,
             dpi,
@@ -462,12 +454,7 @@ impl App {
             self.only_unread,
             cur_state,
             self.scroll_x,
-        );
-        if self.current().is_some_and(|c| !c.kind.can_embed()) {
-            layout.hero_link = None;
-            layout.hero_secondary = None;
-        }
-        layout
+        )
     }
 
     unsafe fn screen_rect_for(&self, hit: ui::Hit) -> Option<RECT> {
@@ -495,7 +482,7 @@ impl App {
             .map(|&i| ui::ItemView::from(&self.clients[i]))
             .collect();
         let active_item = self.current().map(ui::ItemView::from);
-        let pending_free = self.clients.iter().filter(|c| c.kind.can_embed() && c.embedded.is_none()).count();
+        let pending_free = self.clients.iter().filter(|c| !c.is_docked()).count();
         let view = ui::HostView {
             header_dark: self.header_dark,
             only_unread: self.only_unread,
@@ -536,7 +523,7 @@ impl App {
     }
 
     unsafe fn invalidate_host(&self) {
-        if self.current().is_some_and(|c| c.embedded.is_some()) {
+        if self.current().is_some_and(Client::is_docked) {
             let mut r = ui::rect(self.host);
             r.bottom = ui::embed_area(self.host).top;
             InvalidateRect(self.host, &r, 0);
@@ -615,8 +602,8 @@ impl App {
     unsafe fn refresh_list(&mut self) {
         self.ensure_active();
         self.tray_flash.sync_clients(&self.clients);
-        if self.clients.iter().any(|c| c.embedded.is_some()) {
-            self.hide_qq_tabs();
+        if self.clients.iter().any(Client::is_docked) {
+            self.hide_native_dock_tabs();
             SetTimer(self.host, notify::TRAY_INPUT, 15, None);
         } else {
             KillTimer(self.host, notify::TRAY_INPUT);
@@ -662,7 +649,7 @@ impl App {
             self.avoid_hidden_by_close(idx);
         }
         if let Some(idx) = self.active_index() {
-            if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
+            if self.clients[idx].is_docked() && !self.clients[idx].hidden_by_close() {
                 self.clients[idx].acknowledge();
                 let num = self.clients[idx].number;
                 self.tray_flash.acknowledge(num);
@@ -697,15 +684,18 @@ impl App {
         }
         if was_hidden_or_iconic {
             self.wake_badge_timer();
-            self.mark_host_reveal();
         }
         self.layout();
+        if let Some(idx) = self.active_native_dock_index() {
+            self.show_native_dock(idx, true);
+        } else {
+            self.park_all_native_docks();
+        }
         self.flush_pending_close_toast();
-        if !has_blocked_hidden {
+        if !has_blocked_hidden && !self.native_dock_active() {
             if let Some(idx) = self.active_index() {
                 if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
                     self.clients[idx].activate();
-                    self.schedule_qq_tsf_pulse();
                     self.update_badges();
                     return;
                 }
@@ -718,10 +708,13 @@ impl App {
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
-        self.clear_host_reveal();
-        self.clear_qq_curtain();
         self.native_tray.restore_all();
         let mut ok = true;
+        for i in 0..self.clients.len() {
+            if self.clients[i].native_dock.is_some() {
+                ok &= self.detach_native_dock(i, false);
+            }
+        }
         for c in &mut self.clients {
             ok &= if c.hidden_by_close() {
                 c.detach_keep_hidden(&mut self.taskbar_badge)

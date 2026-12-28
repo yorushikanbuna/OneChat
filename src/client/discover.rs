@@ -341,6 +341,7 @@ pub unsafe fn discover() -> Vec<Client> {
                     pending: None,
                     failed: None,
                     embedded: None,
+                    native_dock: None,
                     unread_preview: None,
                     preview_probe_at: None,
                     preview_sig: None,
@@ -365,9 +366,16 @@ impl Client {
         let mut pid = 0;
         GetWindowThreadProcessId(self.hwnd, &mut pid) != 0
             && pid == self.pid
-            && match &self.embedded {
-                Some(e) => GetParent(self.hwnd) == e.pane,
-                None => window_kind(self.hwnd) == Some(self.kind) && self.title_count().is_some(),
+            && match (&self.embedded, &self.native_dock) {
+                (Some(e), _) => GetParent(self.hwnd) == e.pane,
+                (None, Some(_)) => {
+                    GetAncestor(self.hwnd, GA_ROOT) == self.hwnd
+                        && GetWindow(self.hwnd, GW_OWNER).is_null()
+                        && (GetWindowLongW(self.hwnd, GWL_STYLE) as u32 & WS_CHILD) == 0
+                }
+                (None, None) => {
+                    window_kind(self.hwnd) == Some(self.kind) && self.title_count().is_some()
+                }
             }
     }
     // 已嵌入的 QQ 主窗若被 QQ 切回经典模式（丢失 attach 强制的 WS_MAXIMIZEBOX，或原地收窄到经典窄面板），

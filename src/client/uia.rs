@@ -321,7 +321,7 @@ unsafe fn post_client_click(
         x: (br.left + br.right) / 2,
         y: (br.top + br.bottom) / 2,
     };
-    let recorded = if ScreenToClient(scope.pane, &mut pane_pt) != 0 {
+    let recorded = if !scope.pane.is_null() && ScreenToClient(scope.pane, &mut pane_pt) != 0 {
         record_synth_click_at(
             scope.pane as usize,
             pane_pt.x,
@@ -475,12 +475,21 @@ unsafe fn is_active_embedded(host: HWND, pane: HWND, hwnd: HWND, pid: u32) -> bo
     if GetWindowThreadProcessId(hwnd, &mut cur_pid) == 0
         || cur_pid != pid
         || IsHungAppWindow(hwnd) != 0
-        || GetParent(hwnd) != pane
-        || GetParent(pane) != host
         || IsWindowVisible(host) == 0
         || IsIconic(host) != 0
-        || IsWindowVisible(pane) == 0
     {
+        return false;
+    }
+    if pane.is_null() {
+        let mut wr = RECT::default();
+        return GetAncestor(hwnd, GA_ROOT) == hwnd
+            && GetWindow(hwnd, GW_OWNER).is_null()
+            && IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
+            && GetWindowRect(hwnd, &mut wr) != 0
+            && wr.right > GetSystemMetrics(SM_XVIRTUALSCREEN);
+    }
+    if GetParent(hwnd) != pane || GetParent(pane) != host || IsWindowVisible(pane) == 0 {
         return false;
     }
     let mut r = RECT::default();

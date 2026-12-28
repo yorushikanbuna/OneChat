@@ -5,7 +5,6 @@ impl App {
         if self.modal_open {
             return;
         }
-        self.clear_qq_curtain();
         self.hover_card.hide();
         self.tray_popup.hide();
         self.pending_modal = Some(modal);
@@ -33,14 +32,14 @@ impl App {
                 kind: c.kind,
                 name: c.name(),
                 pid: c.pid,
-                embedded: c.embedded.is_some(),
+                embedded: c.is_docked(),
                 failed: c.failed,
             })
             .collect()
     }
 
     fn manage_summary(&self) -> String {
-        let attached = self.clients.iter().filter(|c| c.embedded.is_some()).count();
+        let attached = self.clients.iter().filter(|c| c.is_docked()).count();
         let free = self.clients.len().saturating_sub(attached);
         format!("已接入 {attached} 个，独立运行 {free} 个")
     }
@@ -55,7 +54,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
             return None;
         }
         let modal = app.pending_modal.take()?;
-        app.clear_qq_curtain();
         app.modal_open = true;
         client::set_pane_modal_open(true);
         let dark = app.dark;
@@ -85,12 +83,13 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
         let extra = match &modal {
             PendingModal::AccountMenu(cid, _) => app.index_of(*cid).map(|i| {
                 let c = &app.clients[i];
-                let st = if c.embedded.is_some() {
+                let attached = c.is_docked();
+                let st = if attached {
                     "已接入"
                 } else {
                     "独立窗口"
                 };
-                format!("{}\n{} · {st}\n{}\n{}", c.name(), c.kind.label(), c.embedded.is_some() as u8, c.kind.can_embed() as u8)
+                format!("{}\n{} · {st}\n{}", c.name(), c.kind.label(), attached as u8)
             }),
             _ => None,
         };
@@ -472,7 +471,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 let title = lines.next().unwrap_or("").to_owned();
                 let subtitle = lines.next().unwrap_or("").to_owned();
                 let attached = lines.next() == Some("1");
-                let can_embed = lines.next() == Some("1");
                 let mut rows = vec![
                     ui::PopoverRow::Identity { title, subtitle },
                     ui::PopoverRow::Action {
@@ -502,7 +500,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         danger: false,
                     });
                 }
-                if !attached && can_embed {
+                if !attached {
                     rows.push(ui::PopoverRow::Action {
                         id: 4,
                         label: "定位窗口",
@@ -512,21 +510,19 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         danger: false,
                     });
                 }
-                if can_embed {
-                    rows.push(ui::PopoverRow::Divider);
-                    rows.push(ui::PopoverRow::Action {
-                        id: if attached { 5 } else { 6 },
-                        label: if attached { "弹出窗口" } else { "接入窗口" },
-                        icon: if attached {
-                            ui::PopoverIcon::Detach
-                        } else {
-                            ui::PopoverIcon::Dock
-                        },
-                        checked: false,
-                        toggle: None,
-                        danger: false,
-                    });
-                }
+                rows.push(ui::PopoverRow::Divider);
+                rows.push(ui::PopoverRow::Action {
+                    id: if attached { 5 } else { 6 },
+                    label: if attached { "弹出窗口" } else { "接入窗口" },
+                    icon: if attached {
+                        ui::PopoverIcon::Detach
+                    } else {
+                        ui::PopoverIcon::Dock
+                    },
+                    checked: false,
+                    toggle: None,
+                    danger: false,
+                });
                 let choice = ui::show_popover_sized(host, dark, "账号菜单", rows, anchor, 188, true);
                 if let Some(act) = choice {
                     APP.with(|cell| {
@@ -630,8 +626,13 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 } else if let Some(next_modal) = followup {
                     app.queue_modal(next_modal);
                 } else if GetActiveWindow() == host || GetFocus() == host {
-                    app.focus_current_client(true);
-                    app.schedule_qq_tsf_pulse();
+                    if let Some(idx) = app.active_native_dock_index() {
+                        app.show_native_dock(idx, true);
+                    } else {
+                        app.focus_current_client(true);
+                    }
+                } else {
+                    app.sync_native_dock_zorder();
                 }
             }
         }

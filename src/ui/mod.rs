@@ -9,7 +9,9 @@ pub(crate) use canvas::{
     color, current_desktop_name, dcomp_disabled_by_env, is_default_desktop_name,
     F_ACC, F_BTN, F_HEAD, F_MENU, F_SUB, F_SUB_C,
 };
-pub(crate) use overlays::Scrim;
+pub(crate) use overlays::{
+    active_scrim_hwnd, Scrim,
+};
 pub use overlays::{
     compute_tray_popup_pos, point_in_keepalive_zone, show_edit_account, show_popover,
     show_popover_sized, validate_note, EditResult, HoverCard, KeepAliveAction, PopoverIcon,
@@ -39,21 +41,7 @@ pub const SELECT: u32 = WM_APP + 4;
 pub const QUERY_STATE: u32 = WM_APP + 10;
 pub const QUERY_HIT_POINT: u32 = WM_APP + 11;
 pub const QUERY_ITEM_CHAR: u32 = WM_APP + 12;
-
-pub unsafe fn reduced_motion() -> bool {
-    let mut anim = 1i32;
-    if SystemParametersInfoW(
-        0x1042, // SPI_GETCLIENTAREAANIMATION
-        0,
-        (&mut anim as *mut i32).cast(),
-        0,
-    ) != 0
-    {
-        anim == 0
-    } else {
-        false
-    }
-}
+pub(crate) const SYNC_NATIVE_ZORDER: u32 = WM_APP + 41;
 
 pub const HEADER_HEIGHT: i32 = 40;
 pub const ACCOUNT_TAB_WIDTH: f32 = 136.0;
@@ -174,7 +162,7 @@ impl From<&Client> for ItemView {
                 Kind::WeCom => "企".to_owned(),
             }
         };
-        let state = if c.embedded.is_some() {
+        let state = if c.is_docked() {
             "已接入"
         } else if c.failed.is_some() {
             "接入失败"
@@ -193,7 +181,7 @@ impl From<&Client> for ItemView {
             name: c.name(),
             status: format!("{} · {state}", c.kind.label()),
             badge_text,
-            embedded: c.embedded.is_some(),
+            embedded: c.is_docked(),
             failed: c.failed,
             unread: c.unread(),
             count: c.unread_count(),
@@ -256,30 +244,44 @@ pub fn compute_layout(
     let win_close = [w_dip - 46.0, 0.0, 46.0, header];
     let win_max = [win_close[0] - 46.0, 0.0, 46.0, header];
     let win_min = [win_max[0] - 46.0, 0.0, 46.0, header];
-    let right = if show_vacant { win_min[0] } else { w_dip - 8.0 };
-    let more_btn = [right - 40.0, 0.0, 40.0, header];
-    let add_btn = [more_btn[0] - 36.0, 0.0, 36.0, header];
-    // 留一段连续标题栏用于拖动窗口，即使账号很多也不会被页签填满。
-    let tab_right = (add_btn[0] - 48.0).max(44.0);
-    let content_w = visible_count as f32 * ACCOUNT_TAB_WIDTH;
-    let (scroll_back, scroll_forward) = if content_w > tab_right - 44.0 {
-        (
-            Some([44.0, 0.0, 26.0, header]),
-            Some([tab_right - 26.0, 0.0, 26.0, header]),
-        )
+    // 左上角 Logo 区域触发「更多操作」菜单；右侧已接入态全宽留作标题栏拖动区。
+    let more_btn = [0.0, 0.0, 40.0, header];
+    let right_bound = if show_vacant { win_min[0] } else { w_dip };
+    let strip_start = 40.0;
+    let add_w = 36.0;
+    let drag_reserve = 48.0;
+    let strip_max_right = (right_bound - drag_reserve - add_w).max(strip_start);
+    let content_w = if visible_count > 0 {
+        visible_count as f32 * ACCOUNT_TAB_WIDTH
+    } else if only_unread {
+        132.0
     } else {
-        (None, None)
+        0.0
     };
-    let tab_left = if scroll_back.is_some() { 70.0 } else { 44.0 };
-    let tab_right = if scroll_forward.is_some() { tab_right - 26.0 } else { tab_right };
+    let overflow = visible_count > 0 && content_w > strip_max_right - strip_start;
+    let (scroll_back, scroll_forward, tab_left, tab_right) = if overflow {
+        let back = [strip_start, 0.0, 26.0, header];
+        let fwd = [strip_max_right - 26.0, 0.0, 26.0, header];
+        (Some(back), Some(fwd), strip_start + 26.0, strip_max_right - 26.0)
+    } else {
+        let end = (strip_start + content_w).min(strip_max_right);
+        (None, None, strip_start, end)
+    };
     let account_clip = [tab_left, 0.0, (tab_right - tab_left).max(0.0), header];
-    let max_scroll = (content_w - account_clip[2]).max(0.0);
+    let max_scroll = if overflow {
+        (content_w - account_clip[2]).max(0.0)
+    } else {
+        0.0
+    };
     let scroll = scroll_x.clamp(0.0, max_scroll);
     let account_rows = (0..visible_count)
         .map(|i| [tab_left + i as f32 * ACCOUNT_TAB_WIDTH - scroll, 0.0, ACCOUNT_TAB_WIDTH, header])
         .collect();
     let no_unread_btn = (visible_count == 0 && only_unread)
-        .then_some([tab_left, 0.0, 132.0, header]);
+        .then_some([tab_left, 0.0, 132.0_f32.min(account_clip[2]), header]);
+    // `+` 紧贴页签列表（或溢出时的右滚箭头）右侧。
+    let add_x = if overflow { strip_max_right } else { tab_right };
+    let add_btn = [add_x, 0.0, add_w, header];
 
     let cx = w_dip / 2.0;
     let cy = (header + h_dip) / 2.0;
@@ -403,18 +405,31 @@ fn top_tabs_do_not_overlap_the_embedded_client_or_overflow_controls() {
         let h = scale(560, dpi);
         let full = compute_layout(w, h, dpi, 3, false, Some((true, 0)), 0.0);
         assert_eq!((full.embed.left, full.embed.top, full.embed.right, full.embed.bottom), (0, scale(40, dpi), w, h));
+        // 左上角 Logo 区域触发 Hit::More
+        assert_eq!(full.hit_test_dip(20.0, 20.0), Hit::More);
+        assert_eq!(full.more_btn, [0.0, 0.0, 40.0, 40.0]);
         assert_eq!(full.hit_test_dip(70.0, 20.0), Hit::Account(0));
         assert_eq!(full.hit_test_dip(70.0, 40.0), Hit::None);
+        // 3 个页签时 `+` 紧贴第 3 个页签右缘，右侧留出可拖动标题栏空白
+        assert_eq!(full.add_btn[0], 40.0 + 3.0 * ACCOUNT_TAB_WIDTH);
+        assert_eq!(full.hit_test_dip(full.add_btn[0] + 18.0, 20.0), Hit::Add);
+        assert_eq!(full.hit_test_dip(full.add_btn[0] + full.add_btn[2] + 24.0, 20.0), Hit::Caption);
         assert!(full.hit_rect(Hit::WinClose).is_none());
         assert!(full.scroll_forward.is_none());
+
         let overflow = compute_layout(w, h, dpi, 10, false, Some((true, 0)), f32::MAX);
         assert!(overflow.hit_rect(Hit::Account(0)).is_none());
         let [x, _, width, _] = overflow.hit_rect(Hit::Account(9)).unwrap();
         assert_eq!(overflow.hit_test_dip(x + width / 2.0, 20.0), Hit::Account(9));
-        let [x, _, width, _] = overflow.scroll_forward.unwrap();
-        assert_eq!(overflow.hit_test_dip(x + width / 2.0, 20.0), Hit::ScrollForward);
+        let [sx, _, swidth, _] = overflow.scroll_forward.unwrap();
+        assert_eq!(overflow.hit_test_dip(sx + swidth / 2.0, 20.0), Hit::ScrollForward);
+        // 溢出时 `+` 紧贴右滚箭头右侧，且距右边界至少保留 48 DIP 拖动区
+        assert_eq!(overflow.add_btn[0], sx + swidth);
+        assert!(overflow.add_btn[0] + overflow.add_btn[2] <= overflow.w_dip - 48.0);
+
         let empty = compute_layout(w, h, dpi, 0, true, None, 0.0);
         assert_eq!(empty.hit_test_dip(70.0, 20.0), Hit::NoUnreadReset);
+        assert_eq!(empty.add_btn[0], empty.no_unread_btn.unwrap()[0] + empty.no_unread_btn.unwrap()[2]);
         assert_eq!(empty.hit_test_dip(680.0, 20.0), Hit::WinClose);
     }
 }

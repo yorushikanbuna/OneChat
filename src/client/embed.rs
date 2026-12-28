@@ -1,102 +1,9 @@
 use super::*;
 use super::discover::identity;
 use super::overlays::{
-    close_overlay_size_dip, create_close_overlay, create_edge_overlay, curtain_cover_rect,
-    ensure_pane_class, EDGE_BORDER_DIP, PANE_KIND_QQ, PANE_KIND_WECHAT,
+    close_overlay_size_dip, create_close_overlay, create_edge_overlay, ensure_pane_class,
+    EDGE_BORDER_DIP, PANE_KIND_WECHAT,
 };
-use windows_sys::Win32::System::Threading::*;
-
-const POST_ATTACH_NUDGE_TIMEOUT_MS: u64 = 350;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PostAttachSync {
-    None,
-    Pending,
-    Nudging {
-        nudge_w: i32,
-        target_w: i32,
-        target_h: i32,
-        started_at: Instant,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PostAttachStep {
-    Normal,
-    StartNudge { nudge_w: i32, target_h: i32 },
-    WaitNudge,
-    RestoreTarget { target_w: i32, target_h: i32 },
-}
-
-fn step_post_attach_sync(
-    state: PostAttachSync,
-    cur_w: i32,
-    cur_h: i32,
-    target_w: i32,
-    target_h: i32,
-    now: Instant,
-) -> (PostAttachSync, PostAttachStep) {
-    match state {
-        PostAttachSync::None => (PostAttachSync::None, PostAttachStep::Normal),
-        PostAttachSync::Pending => {
-            if cur_w != target_w || cur_h != target_h {
-                (PostAttachSync::None, PostAttachStep::Normal)
-            } else {
-                let nudge_w = (target_w - 1).max(1);
-                (
-                    PostAttachSync::Nudging {
-                        nudge_w,
-                        target_w,
-                        target_h,
-                        started_at: now,
-                    },
-                    PostAttachStep::StartNudge { nudge_w, target_h },
-                )
-            }
-        }
-        PostAttachSync::Nudging {
-            nudge_w,
-            target_w: nudged_w,
-            target_h: nudged_h,
-            started_at,
-        } => {
-            if target_w != nudged_w || target_h != nudged_h {
-                (PostAttachSync::None, PostAttachStep::Normal)
-            } else if cur_w == nudge_w
-                || now.saturating_duration_since(started_at)
-                    >= Duration::from_millis(POST_ATTACH_NUDGE_TIMEOUT_MS)
-            {
-                (
-                    PostAttachSync::None,
-                    PostAttachStep::RestoreTarget { target_w, target_h },
-                )
-            } else {
-                (state, PostAttachStep::WaitNudge)
-            }
-        }
-    }
-}
-
-const GPU_MISSING_DEBOUNCE_COUNT: u8 = 3;
-pub(super) const GPU_MISSING_DEBOUNCE_MS: u64 = 1500;
-
-pub(super) fn should_unpark_on_missing_gpu_child(
-    missing_state: &mut Option<(Instant, u8)>,
-    now: Instant,
-) -> bool {
-    let (since, count) = match missing_state {
-        Some((since, count)) => {
-            *count = count.saturating_add(1);
-            (*since, *count)
-        }
-        None => {
-            *missing_state = Some((now, 1));
-            (now, 1)
-        }
-    };
-    count >= GPU_MISSING_DEBOUNCE_COUNT
-        || now.saturating_duration_since(since) >= Duration::from_millis(GPU_MISSING_DEBOUNCE_MS)
-}
 
 unsafe fn set_style(w: HWND, index: i32, value: u32) -> bool {
     SetLastError(0);
@@ -134,7 +41,7 @@ unsafe fn client_screen_rect(w: HWND) -> Option<RECT> {
     })
 }
 
-fn restore_placement(
+pub(crate) fn restore_placement(
     mut placement: WINDOWPLACEMENT,
     reveal_if_minimized: bool,
 ) -> WINDOWPLACEMENT {
@@ -202,14 +109,11 @@ fn pack_size(w: i32, h: i32) -> isize {
 }
 
 impl Client {
-    pub unsafe fn classic_mode_while_embedded(&self) -> bool {
-        if self.kind != Kind::Qq {
+    pub unsafe fn classic_mode_while_docked(&self) -> bool {
+        if self.kind != Kind::Qq || self.native_dock.is_none() {
             return false;
         }
-        let Some(e) = &self.embedded else {
-            return false;
-        };
-        if GetParent(self.hwnd) != e.pane {
+        if !self.valid() || IsHungAppWindow(self.hwnd) != 0 {
             return false;
         }
         let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
@@ -228,9 +132,9 @@ impl Client {
     }
     pub unsafe fn attach(&mut self, host: HWND) -> Result<(), &'static str> {
         let w = self.hwnd;
-        // 企业微信另有独立的原生标题窗。暂时只从页签打开原生窗口，避免主窗随宿主销毁。
+        // QQ 与企业微信均走原生顶层贴靠（NativeDock），仅微信使用 SetParent 容器嵌入。
         if !self.kind.can_embed() {
-            return Err("请从页签打开企业微信原生窗口");
+            return Err("该应用使用原生顶层贴靠");
         }
         if self.embedded.is_some() {
             return Ok(());
@@ -289,15 +193,7 @@ impl Client {
             self.failed = Some(msg);
             return Err(msg);
         }
-        SetWindowLongPtrW(
-            pane,
-            GWLP_USERDATA,
-            match self.kind {
-                Kind::WeChat => PANE_KIND_WECHAT,
-                Kind::Qq => PANE_KIND_QQ,
-                Kind::WeCom => 0,
-            },
-        );
+        SetWindowLongPtrW(pane, GWLP_USERDATA, PANE_KIND_WECHAT);
         let orig_parent = GetParent(w);
         let was_visible = IsWindowVisible(w) != 0;
         let style = GetWindowLongW(w, GWL_STYLE) as u32 & !(WS_MINIMIZE | WS_MAXIMIZE);
@@ -310,7 +206,6 @@ impl Client {
             parked: false,
             hidden_by_close: false,
             last_badge_sample: None,
-            gpu_child_missing_since: None,
             attached_at: 0,
             orig_parent,
             was_visible,
@@ -318,20 +213,12 @@ impl Client {
             style,
             exstyle,
             last_screen_pos: Cell::new(None),
-            post_attach_sync: Cell::new(if self.kind == Kind::Qq {
-                PostAttachSync::Pending
-            } else {
-                PostAttachSync::None
-            }),
-            qq_tsf_dirty: Cell::new(false),
-            qq_has_been_selected: Cell::new(false),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
             ..Default::default()
         };
-        if self.kind != Kind::Qq
-            && GetGUIThreadInfo(GetWindowThreadProcessId(w, null_mut()), &mut gui) != 0
+        if GetGUIThreadInfo(GetWindowThreadProcessId(w, null_mut()), &mut gui) != 0
             && IsChild(w, gui.hwndFocus) != 0
         {
             self.focus = gui.hwndFocus;
@@ -339,52 +226,8 @@ impl Client {
         if IsIconic(w) != 0 || IsZoomed(w) != 0 {
             ShowWindow(w, SW_RESTORE);
         }
-        // Chromium (QQ NT) 仅对顶层窗口处理 WM_ACTIVATE；接入加上 WS_CHILD 后再发会被忽略。
-        // 趁 QQ 仍是顶层窗口且宿主（或其弹窗）持有前台时，借助临时 AttachThreadInput + SetActiveWindow
-        // 同步完成一次真实顶层激活（此时 GetActiveWindow() == w），使 InputMethodWinTSF::OnFocus 恢复。
-        let mut top_activated = false;
-        let prev_fg = if self.kind == Kind::Qq
-            && IsWindowVisible(host) != 0
-            && IsIconic(host) == 0
-            && IsWindowVisible(w) != 0
-        {
-            let tid = GetWindowThreadProcessId(w, null_mut());
-            let mut info = GUITHREADINFO {
-                cbSize: size_of::<GUITHREADINFO>() as _,
-                ..Default::default()
-            };
-            let already_active = GetGUIThreadInfo(tid, &mut info) != 0 && info.hwndActive == w;
-            top_activated = already_active;
-            let fg = GetForegroundWindow();
-            let active = GetActiveWindow();
-            let host_owns_fg = fg.is_null()
-                || fg == host
-                || GetWindow(fg, GW_OWNER) == host
-                || active == host;
-            if !already_active && host_owns_fg && fg != w {
-                let cur_tid = GetCurrentThreadId();
-                let attached = tid != 0 && tid != cur_tid && AttachThreadInput(cur_tid, tid, 1) != 0;
-                if attached || tid == cur_tid {
-                    SetActiveWindow(w);
-                    top_activated = GetActiveWindow() == w;
-                    if top_activated && GetFocus() != w {
-                        SetFocus(w);
-                    }
-                    if attached {
-                        AttachThreadInput(cur_tid, tid, 0);
-                    }
-                    Some(if !fg.is_null() { fg } else { active })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         // 保留 WS_MAXIMIZEBOX（无 WS_CAPTION/WS_THICKFRAME 不会绘任何标题栏或边框），
-        // 使微信 Qt 与 QQ Chromium 原生支持双击顶部标题栏触发最大化/还原联动。
+        // 使微信 Qt 原生支持双击顶部标题栏触发最大化/还原联动。
         let child = (style
             & !(WS_POPUP
                 | WS_CAPTION
@@ -437,27 +280,10 @@ impl Client {
                 saved.attached_at = GetTickCount64();
                 saved.edge_overlay = create_edge_overlay(pane);
                 saved.overlay = create_close_overlay(pane, host);
-                saved.qq_tsf_dirty.set(self.kind == Kind::Qq && !top_activated);
                 self.generation = next_generation();
                 self.failed = None;
                 self.embedded = Some(saved);
-                if let Some(fg) = prev_fg {
-                    if !fg.is_null() && IsWindow(fg) != 0 {
-                        SetForegroundWindow(fg);
-                        if fg == host || GetWindow(fg, GW_OWNER) == host {
-                            SetActiveWindow(fg);
-                        }
-                    }
-                }
                 return Ok(());
-            }
-        }
-        if let Some(fg) = prev_fg {
-            if !fg.is_null() && IsWindow(fg) != 0 {
-                SetForegroundWindow(fg);
-                if fg == host || GetWindow(fg, GW_OWNER) == host {
-                    SetActiveWindow(fg);
-                }
             }
         }
         saved.restore(w, false);
@@ -466,19 +292,6 @@ impl Client {
         let msg = "接入失败。请确认两个程序以相同权限运行，且窗口已从其他管理器弹出。";
         self.failed = Some(msg);
         Err(msg)
-    }
-    pub unsafe fn hide_qq_tab(&self, taskbar: &mut notify::TaskbarBadge, force: bool) {
-        if self.kind != Kind::Qq || self.embedded.is_none() || !self.valid() {
-            return;
-        }
-        let ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
-        let docked = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
-        if ex != docked && IsHungAppWindow(self.hwnd) == 0 {
-            set_style(self.hwnd, GWL_EXSTYLE, docked);
-        }
-        if force || ex != docked {
-            taskbar.set_tab(self.hwnd, false);
-        }
     }
     pub unsafe fn detach(
         &mut self,
@@ -600,85 +413,6 @@ impl Client {
         self.acknowledge();
         true
     }
-    // 将已切为经典模式的 QQ 窗口以独立顶层经典窗口形式弹出（不恢复旧的效率模式样式/几何），
-    // 随后由 discover_qq_classic_count 识别并引导切回效率模式。
-    pub unsafe fn detach_classic(&mut self, taskbar: &mut notify::TaskbarBadge) -> bool {
-        let Some(e) = &self.embedded else { return true };
-        let pause = badge::pause_guard_for(self.hwnd as usize, badge::PAUSE_WAIT_TIMEOUT);
-        if !pause.is_drained() {
-            return false;
-        }
-        let mut wr = RECT::default();
-        GetWindowRect(self.hwnd, &mut wr);
-        // 停靠在离屏 surface 时当前屏幕坐标为负，改按接入前的原始顶层位置弹出。
-        let (out_x, out_y) = if e.parked {
-            (e.placement.rcNormalPosition.left, e.placement.rcNormalPosition.top)
-        } else {
-            (wr.left, wr.top)
-        };
-        ShowWindow(e.pane, SW_HIDE);
-        let policy = 0i32; // DWMNCRP_USEWINDOWSTYLE
-        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
-            self.hwnd,
-            2,
-            (&policy as *const i32).cast(),
-            4,
-        );
-        let classic_style = (e.style & !(WS_MAXIMIZEBOX | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE))
-            | WS_VISIBLE;
-        // 先恢复顶层经典样式再解绑父容器，避免 WS_CHILD 窗口被 SetParent 到桌面后随容器销毁。
-        set_style(self.hwnd, GWL_EXSTYLE, e.exstyle);
-        set_style(self.hwnd, GWL_STYLE, classic_style);
-        let target_parent = if !e.orig_parent.is_null() && IsWindow(e.orig_parent) != 0 {
-            e.orig_parent
-        } else {
-            null_mut()
-        };
-        SetParent(self.hwnd, target_parent);
-        if IsChild(e.pane, self.hwnd) != 0 || GetParent(self.hwnd) == e.pane {
-            ShowWindow(e.pane, SW_SHOWNA);
-            return false;
-        }
-        SetWindowPos(
-            self.hwnd,
-            null_mut(),
-            out_x,
-            out_y,
-            wr.right - wr.left,
-            wr.bottom - wr.top,
-            SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
-            taskbar.set_tab(self.hwnd, true);
-        }
-        emergency::forget_embedded(self.hwnd);
-        DestroyWindow(e.pane);
-        if !e.surface.is_null() && IsWindow(e.surface) != 0 {
-            DestroyWindow(e.surface);
-        }
-        self.generation = next_generation();
-        self.failed = None;
-        self.embedded = None;
-        self.count = 0;
-        self.badge_count = 0;
-        self.badge = false;
-        self.acknowledge();
-        true
-    }
-    pub fn parked(&self) -> bool {
-        self.embedded.as_ref().is_some_and(|e| e.parked)
-    }
-    pub fn hidden_by_close(&self) -> bool {
-        self.embedded.as_ref().is_some_and(|e| e.hidden_by_close)
-    }
-    pub fn set_hidden_by_close(&mut self, hidden: bool) {
-        if let Some(e) = &mut self.embedded {
-            e.hidden_by_close = hidden;
-            if hidden {
-                e.last_screen_pos.set(None);
-            }
-        }
-    }
     // 硬件渲染子窗或最小化的子窗可能不响应 WM_PRINT。给它们独立的合成表面，
     // 只移动本进程的容器，客户端的直接父窗口不变。返回是否需要重新布局。
     pub unsafe fn sync_surface(
@@ -686,45 +420,21 @@ impl Client {
         host: HWND,
         live: bool,
         selected: bool,
-        area: RECT,
+        _area: RECT,
     ) -> SurfaceSync {
         let Some(e) = &mut self.embedded else {
             return SurfaceSync::Unchanged;
         };
-        // 首次显示前，可以离屏初始化 QQ 并采集头像。已显示过的 QQ 在普通切号时保留同一容器。
-        if self.kind == Kind::Qq && live && !selected
-            && (e.qq_has_been_selected.get()
-                || (!e.parked && GetWindowLongW(e.pane, GWL_STYLE) as u32 & WS_VISIBLE == 0))
-        {
-            return SurfaceSync::Unchanged;
-        }
         let has_child = |class| !FindWindowExW(self.hwnd, null_mut(), class, null()).is_null();
         let park = if live && selected {
-            e.gpu_child_missing_since = None;
             false
         } else {
             match self.kind {
-                Kind::Qq => {
-                    if has_child(w!("Intermediate D3D Window")) {
-                        e.gpu_child_missing_since = None;
-                        true
-                    } else if e.parked {
-                        if !should_unpark_on_missing_gpu_child(
-                            &mut e.gpu_child_missing_since,
-                            Instant::now(),
-                        ) {
-                            return SurfaceSync::Unchanged;
-                        }
-                        false
-                    } else {
-                        false
-                    }
-                }
-                Kind::WeCom => false,
                 Kind::WeChat => {
                     has_child(w!("MMUIRenderSubWindowHW"))
                         || (!live && has_child(w!("MMUIRenderSubWindow")))
                 }
+                Kind::Qq | Kind::WeCom => false,
             }
         };
         if !park {
@@ -747,38 +457,20 @@ impl Client {
                 ShowWindow(e.surface, SW_HIDE);
             }
             e.parked = false;
-            e.gpu_child_missing_since = None;
             e.last_screen_pos.set(None);
-            if self.kind == Kind::Qq {
-                e.qq_tsf_dirty.set(true);
-            } else {
-                RedrawWindow(
-                    self.hwnd,
-                    null(),
-                    null_mut(),
-                    RDW_INVALIDATE | RDW_ALLCHILDREN,
-                );
-            }
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
             return SurfaceSync::Restored;
         }
         let mut r = RECT::default();
         if GetClientRect(self.hwnd, &mut r) == 0 || r.right < 100 || r.bottom < 100 {
             return SurfaceSync::Unchanged;
         }
-        let (width, height) = if self.kind == Kind::Qq {
-            // 直接最小化时宿主客户区为零，保留已排好的大小。隐藏自启则取正常布局。
-            let mut pane = RECT::default();
-            GetClientRect(e.pane, &mut pane);
-            if pane.right >= 100 && pane.bottom >= 100 {
-                (pane.right, pane.bottom)
-            } else if area.right - area.left >= 100 && area.bottom - area.top >= 100 {
-                (area.right - area.left, area.bottom - area.top)
-            } else {
-                (r.right, r.bottom)
-            }
-        } else {
-            (r.right, r.bottom)
-        };
+        let (width, height) = (r.right, r.bottom);
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN) - width - 64;
         let dpi = GetWindowDpiAwarenessContext(e.pane);
         let valid_reuse = !e.surface.is_null()
@@ -845,7 +537,6 @@ impl Client {
         }
         e.surface = surface;
         e.parked = true;
-        e.gpu_child_missing_since = None;
         e.last_screen_pos.set(None);
         SetWindowPos(
             e.pane,
@@ -865,19 +556,10 @@ impl Client {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        if self.kind == Kind::Qq {
-            self.fit_child();
-            RedrawWindow(
-                self.hwnd,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN,
-            );
-        }
         SurfaceSync::Unchanged
     }
     // QQ NT 的左、右、下三边各有 4 DIP 的客户区内边框，不在 Win32 非客户区中。
-    unsafe fn frame_padding(&self) -> i32 {
+    pub(crate) unsafe fn frame_padding(&self) -> i32 {
         if self.kind == Kind::Qq {
             ui::scale(4, GetDpiForWindow(self.hwnd).max(96) as i32)
         } else {
@@ -957,17 +639,13 @@ impl Client {
         let mut pane_r = RECT::default();
         // 新容器在首次布局前为 1×1 占位尺寸，禁止按占位尺寸缩放客户端。
         if e.hidden_by_close
-            || (self.parked() && self.kind != Kind::Qq)
+            || self.parked()
             || !self.valid()
             || GetWindowRect(e.pane, &mut pane_r) == 0
             || pane_r.right - pane_r.left <= 1
             || pane_r.bottom - pane_r.top <= 1
             || IsHungAppWindow(self.hwnd) != 0
         {
-            return true;
-        }
-        // 已嵌入 QQ 若已切为经典模式，停止强行拉回嵌入尺寸，交由主循环脱离并引导用户切回效率模式。
-        if self.kind == Kind::Qq && self.classic_mode_while_embedded() {
             return true;
         }
         // 兜底：若微信自身清除了 WS_VISIBLE（非覆盖窗路径），宿主可见时异步恢复显示，避免恢复宿主后空白。
@@ -981,62 +659,10 @@ impl Client {
         }
         let (width, height) = (pane_r.right - pane_r.left, pane_r.bottom - pane_r.top);
         let ins = super::nc_insets(self.hwnd);
-        let pad = self.frame_padding();
         let (target_w, target_h) = (
-            width + ins.left + ins.right + 2 * pad,
-            height + ins.top + ins.bottom + pad,
+            width + ins.left + ins.right,
+            height + ins.top + ins.bottom,
         );
-        let mut cur = RECT::default();
-        let (cur_w, cur_h) = if GetWindowRect(self.hwnd, &mut cur) != 0 {
-            (cur.right - cur.left, cur.bottom - cur.top)
-        } else {
-            (0, 0)
-        };
-        let (next_sync, step) = step_post_attach_sync(
-            e.post_attach_sync.get(),
-            cur_w,
-            cur_h,
-            target_w,
-            target_h,
-            Instant::now(),
-        );
-        e.post_attach_sync.set(next_sync);
-        match step {
-            PostAttachStep::StartNudge { nudge_w, target_h } => {
-                e.last_screen_pos.set(None);
-                SetWindowPos(
-                    self.hwnd,
-                    null_mut(),
-                    -ins.left - pad,
-                    -ins.top,
-                    nudge_w,
-                    target_h,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
-                );
-                return false;
-            }
-            PostAttachStep::WaitNudge => return false,
-            PostAttachStep::RestoreTarget { target_w, target_h } => {
-                e.last_screen_pos.set(None);
-                SetWindowPos(
-                    self.hwnd,
-                    null_mut(),
-                    -ins.left - pad,
-                    -ins.top,
-                    target_w,
-                    target_h,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
-                );
-                RedrawWindow(
-                    self.hwnd,
-                    null(),
-                    null_mut(),
-                    RDW_INVALIDATE | RDW_ALLCHILDREN,
-                );
-                return false;
-            }
-            PostAttachStep::Normal => {}
-        }
         if self
             .content_rect()
             .is_some_and(|cr| EqualRect(&cr, &pane_r) != 0)
@@ -1050,7 +676,7 @@ impl Client {
         SetWindowPos(
             self.hwnd,
             null_mut(),
-            -ins.left - pad,
+            -ins.left,
             -ins.top,
             target_w,
             target_h,
@@ -1102,10 +728,6 @@ impl Client {
         }
         // 用户按住鼠标左键拖动微信边缘时不抢尺寸，松手后再自动贴合容器。
         if primary_mouse_down() {
-            return None;
-        }
-        // 同尺寸接入 1px 扰动期间跳过 Refit，由 FIT_TIMER 正常驱动恢复目标尺寸。
-        if matches!(e.post_attach_sync.get(), PostAttachSync::Nudging { .. }) {
             return None;
         }
         let mut pane_r = RECT::default();
@@ -1179,9 +801,6 @@ impl Client {
             height,
             z_flags | show_flag | copy_flag,
         );
-        if active && self.kind == Kind::Qq && IsWindowVisible(e.pane) != 0 {
-            e.qq_has_been_selected.set(true);
-        }
         self.sync_edge_overlay(active, visible);
         self.fit_child();
         self.sync_close_overlay(true);
@@ -1322,154 +941,6 @@ impl Client {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
-    pub fn qq_tsf_dirty(&self) -> bool {
-        self.kind == Kind::Qq
-            && self
-                .embedded
-                .as_ref()
-                .is_some_and(|e| e.qq_tsf_dirty.get())
-    }
-    pub unsafe fn pulse_qq_top_level_activation(
-        &self,
-        host: HWND,
-        taskbar: &mut notify::TaskbarBadge,
-    ) -> (QqPulseOutcome, Option<ScreenCurtain>) {
-        if self.kind != Kind::Qq || !self.qq_tsf_dirty() {
-            return (QqPulseOutcome::NotNeeded, None);
-        }
-        let Some(e) = &self.embedded else {
-            return (QqPulseOutcome::NotNeeded, None);
-        };
-        let w = self.hwnd;
-        if e.parked
-            || e.hidden_by_close
-            || !self.valid()
-            || IsWindowVisible(w) == 0
-            || IsWindowVisible(host) == 0
-            || IsIconic(host) != 0
-            || GetForegroundWindow() != host
-            || GetParent(w) != e.pane
-        {
-            return (QqPulseOutcome::Skipped, None);
-        }
-        if IsHungAppWindow(w) != 0 {
-            return (QqPulseOutcome::Busy, None);
-        }
-        let pause = badge::pause_guard_for(w as usize, Duration::from_millis(80));
-        if !pause.is_drained() {
-            return (QqPulseOutcome::Busy, None);
-        }
-        let mut pane_r = RECT::default();
-        if GetWindowRect(e.pane, &mut pane_r) == 0 {
-            return (QqPulseOutcome::Skipped, None);
-        }
-        if pane_r.right - pane_r.left <= 1 || pane_r.bottom - pane_r.top <= 1 {
-            return (QqPulseOutcome::Busy, None);
-        }
-        let cur_style = GetWindowLongW(w, GWL_STYLE) as u32;
-        let cur_ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
-        let ins = super::nc_insets(w);
-        let pad = self.frame_padding();
-        let top_ex = (cur_ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
-        let top_style = (cur_style & !WS_CHILD) | WS_POPUP | WS_VISIBLE;
-        let top_x = pane_r.left - ins.left - pad;
-        let top_y = pane_r.top - ins.top;
-        let top_w = (pane_r.right - pane_r.left) + ins.left + ins.right + 2 * pad;
-        let top_h = (pane_r.bottom - pane_r.top) + ins.top + ins.bottom + pad;
-        let top_r = RECT {
-            left: top_x,
-            top: top_y,
-            right: top_x + top_w,
-            bottom: top_y + top_h,
-        };
-        UpdateWindow(host);
-        let Some(curtain) = ScreenCurtain::capture_rect(host, curtain_cover_rect(pane_r, top_r)) else {
-            return (QqPulseOutcome::Busy, None);
-        };
-
-        // 先清除 WS_CHILD 恢复为无任务栏按钮的顶层 popup 再脱离父容器，避免子窗被错误销毁或错序失焦。
-        set_style(w, GWL_EXSTYLE, top_ex);
-        set_style(w, GWL_STYLE, top_style);
-        SetParent(w, null_mut());
-        if GetParent(w) == e.pane {
-            set_style(w, GWL_STYLE, cur_style);
-            set_style(w, GWL_EXSTYLE, cur_ex);
-            return (QqPulseOutcome::Busy, None);
-        }
-        SetWindowPos(
-            w,
-            HWND_TOP,
-            top_x,
-            top_y,
-            top_w,
-            top_h,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOREDRAW,
-        );
-
-        let qq_tid = GetWindowThreadProcessId(w, null_mut());
-        let cur_tid = GetCurrentThreadId();
-        let attached =
-            qq_tid != 0 && qq_tid != cur_tid && AttachThreadInput(cur_tid, qq_tid, 1) != 0;
-        let mut activated_ok = false;
-        if attached || qq_tid == cur_tid {
-            // 确保先在顶层态完成一次真实 WA_INACTIVE（触发 Chromium StoreFocusedView +
-            // DetachTextInputClient + InputMethodWinTSF::OnBlur），并保证当前活动窗不是 w，
-            // 随后的 SetActiveWindow(w) 才能触发 RestoreFocusedView -> TSFBridge::SetFocusedClient -> SetFocus(text_doc_mgr)。
-            if GetActiveWindow() == w {
-                SetActiveWindow(host);
-            } else {
-                let mut res = 0usize;
-                SendMessageTimeoutW(
-                    w,
-                    WM_ACTIVATE,
-                    WA_INACTIVE as usize,
-                    0,
-                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                    150,
-                    &mut res,
-                );
-            }
-            SetActiveWindow(w);
-            activated_ok = GetActiveWindow() == w;
-            if activated_ok {
-                SetFocus(w);
-            }
-            if attached {
-                AttachThreadInput(cur_tid, qq_tid, 0);
-            }
-        }
-
-        // 先恢复 WS_CHILD 再迁回 pane（与 attach 一致），避免顶层窗 SetParent 触发额外 WA_INACTIVE。
-        set_style(w, GWL_STYLE, cur_style);
-        SetParent(w, e.pane);
-        let mut pane_cr = RECT::default();
-        GetClientRect(e.pane, &mut pane_cr);
-        let target_w = pane_cr.right + ins.left + ins.right + 2 * pad;
-        let target_h = pane_cr.bottom + ins.top + ins.bottom + pad;
-        SetWindowPos(
-            w,
-            null_mut(),
-            -ins.left - pad,
-            -ins.top,
-            target_w,
-            target_h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOREDRAW,
-        );
-
-        SetForegroundWindow(host);
-        SetActiveWindow(host);
-        SetFocus(w);
-        self.hide_qq_tab(taskbar, true);
-        self.sync_edge_overlay(true, true);
-        self.sync_close_overlay(true);
-        self.force_sync_screen_pos();
-        if activated_ok {
-            e.qq_tsf_dirty.set(false);
-            (QqPulseOutcome::Pulsed, Some(curtain))
-        } else {
-            (QqPulseOutcome::Skipped, Some(curtain))
-        }
-    }
     pub unsafe fn focus_embedded(&self) -> bool {
         let Some(e) = &self.embedded else {
             return false;
@@ -1484,36 +955,24 @@ impl Client {
             return false;
         }
         let cur = GetFocus();
-        if self.kind == Kind::Qq {
-            if cur == self.hwnd || (!cur.is_null() && IsChild(self.hwnd, cur) != 0) {
-                return true;
-            }
-            SetFocus(self.hwnd);
-            let after = GetFocus();
-            after == self.hwnd || (!after.is_null() && IsChild(self.hwnd, after) != 0)
-        } else {
-            if cur == self.hwnd || (!cur.is_null() && IsChild(self.hwnd, cur) != 0) {
-                return true;
-            }
-            let target = if IsChild(self.hwnd, self.focus) != 0 && IsWindowVisible(self.focus) != 0 {
-                self.focus
-            } else {
-                self.hwnd
-            };
-            SetFocus(target);
-            let after = GetFocus();
-            after == target
-                || after == self.hwnd
-                || (!after.is_null() && IsChild(self.hwnd, after) != 0)
+        if cur == self.hwnd || (!cur.is_null() && IsChild(self.hwnd, cur) != 0) {
+            return true;
         }
+        let target = if IsChild(self.hwnd, self.focus) != 0 && IsWindowVisible(self.focus) != 0 {
+            self.focus
+        } else {
+            self.hwnd
+        };
+        SetFocus(target);
+        let after = GetFocus();
+        after == target
+            || after == self.hwnd
+            || (!after.is_null() && IsChild(self.hwnd, after) != 0)
     }
     pub unsafe fn deactivate(&self) {
         if self.embedded.is_some() && self.valid() && IsHungAppWindow(self.hwnd) == 0 {
-            // 微信需要显式失活才能恢复未读提醒。QQ 的 TSF 由正常的焦点消息处理。
             PostMessageW(self.hwnd, WM_NCACTIVATE, 0, 0);
-            if self.kind != Kind::Qq {
-                PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
-            }
+            PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
         }
     }
     pub unsafe fn activate(&mut self) {
@@ -1537,18 +996,10 @@ impl Client {
         if IsHungAppWindow(self.hwnd) != 0 {
             return;
         }
-        let focused = self.focus_embedded();
-        if self.kind == Kind::Qq {
-            // Chromium 对 WS_CHILD 忽略 WA_ACTIVE；仅刷非客户区与真实坐标，TSF 恢复交由顶层激活脉冲处理。
-            if focused {
-                PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
-                self.force_sync_screen_pos();
-            }
-        } else {
-            PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
-            PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
-            self.force_sync_screen_pos();
-        }
+        let _ = self.focus_embedded();
+        PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
+        PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+        self.force_sync_screen_pos();
     }
 }
 

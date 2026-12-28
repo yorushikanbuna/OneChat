@@ -296,6 +296,15 @@ pub struct Request {
 impl Request {
     unsafe fn current(&self) -> bool {
         let (w, pane, root) = (self.hwnd as HWND, self.pane as HWND, self.root as HWND);
+        if pane.is_null() {
+            let mut pid = 0u32;
+            return GetWindowThreadProcessId(w, &mut pid) != 0
+                && pid == self.pid
+                && GetAncestor(w, GA_ROOT) == w
+                && GetWindow(w, GW_OWNER).is_null()
+                && IsWindowVisible(w) != 0
+                && IsIconic(w) == 0;
+        }
         if GetParent(w) != pane || GetParent(pane) != root {
             return false;
         }

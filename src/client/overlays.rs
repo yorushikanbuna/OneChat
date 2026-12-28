@@ -1,9 +1,5 @@
 use super::*;
 use std::sync::Mutex;
-use windows_sys::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
-    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-};
 
 static PANE_DARK: AtomicBool = AtomicBool::new(false);
 static PANE_GLASS: AtomicBool = AtomicBool::new(false);
@@ -105,7 +101,6 @@ pub fn set_pane_glass(enabled: bool) {
 }
 
 pub(super) const PANE_KIND_WECHAT: isize = 1;
-pub(super) const PANE_KIND_QQ: isize = 2;
 
 fn pane_uses_glass_brush(pane_kind: isize, glass_host: bool) -> bool {
     glass_host && pane_kind == PANE_KIND_WECHAT
@@ -150,191 +145,17 @@ pub unsafe fn disable_window_ime_tsf(hwnd: HWND) {
     });
 }
 
-// 微信 4.2.x 与 QQ NT 效率模式客户区右上角关闭按钮实测几何（96 DPI，贴右边界与顶边）。
+// 微信 4.2.x 客户区右上角关闭按钮实测几何（96 DPI，贴右边界与顶边）。
 const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
 const WECHAT_CLOSE_BTN_H_DIP: i32 = 40;
-const QQ_CLOSE_BTN_W_DIP: i32 = 34;
-const QQ_CLOSE_BTN_H_DIP: i32 = 38;
 
 pub(super) fn close_overlay_size_dip(kind: Kind) -> (i32, i32) {
     match kind {
         Kind::WeChat => (WECHAT_CLOSE_BTN_W_DIP, WECHAT_CLOSE_BTN_H_DIP),
-        Kind::Qq => (QQ_CLOSE_BTN_W_DIP, QQ_CLOSE_BTN_H_DIP),
-        Kind::WeCom => (30, 24),
+        Kind::Qq | Kind::WeCom => (30, 24),
     }
 }
 
-const CURTAIN_CLASS: *const u16 = w!("OneChat.Curtain");
-
-struct CurtainPaint {
-    dc: HDC,
-    w: i32,
-    h: i32,
-}
-
-unsafe extern "system" fn curtain_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
-    match m {
-        WM_ERASEBKGND => 1,
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
-        WM_NCHITTEST => HTTRANSPARENT as isize,
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(w, &mut ps);
-            let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *const CurtainPaint;
-            if !ptr.is_null() {
-                let st = &*ptr;
-                BitBlt(dc, 0, 0, st.w, st.h, st.dc, 0, 0, SRCCOPY);
-            }
-            EndPaint(w, &ps);
-            0
-        }
-        WM_NCDESTROY => {
-            let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut CurtainPaint;
-            if !ptr.is_null() {
-                SetWindowLongPtrW(w, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
-            }
-            0
-        }
-        _ => DefWindowProcW(w, m, wp, lp),
-    }
-}
-
-pub struct ScreenCurtain {
-    hwnd: HWND,
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-}
-
-pub(super) fn curtain_cover_rect(pane_r: RECT, top_r: RECT) -> RECT {
-    RECT {
-        left: pane_r.left.min(top_r.left),
-        top: pane_r.top.min(top_r.top),
-        right: pane_r.right.max(top_r.right),
-        bottom: pane_r.bottom.max(top_r.bottom),
-    }
-}
-
-impl ScreenCurtain {
-    pub(super) unsafe fn capture_rect(owner: HWND, r: RECT) -> Option<Self> {
-        let w = r.right - r.left;
-        let h = r.bottom - r.top;
-        if w <= 16 || h <= 16 {
-            return None;
-        }
-        static REGISTERED: std::sync::Once = std::sync::Once::new();
-        let inst = GetModuleHandleW(null());
-        REGISTERED.call_once(|| {
-            let wc = WNDCLASSW {
-                hInstance: inst,
-                lpfnWndProc: Some(curtain_proc),
-                lpszClassName: CURTAIN_CLASS,
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
-        });
-        let _ = DwmFlush();
-        let screen = GetDC(null_mut());
-        if screen.is_null() {
-            return None;
-        }
-        let dc = CreateCompatibleDC(screen);
-        if dc.is_null() {
-            ReleaseDC(null_mut(), screen);
-            return None;
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = null_mut();
-        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if bmp.is_null() {
-            DeleteDC(dc);
-            ReleaseDC(null_mut(), screen);
-            return None;
-        }
-        let old = SelectObject(dc, bmp as _);
-        let copied = BitBlt(dc, 0, 0, w, h, screen, r.left, r.top, SRCCOPY) != 0 && GdiFlush() != 0;
-        ReleaseDC(null_mut(), screen);
-        if !copied {
-            SelectObject(dc, old);
-            DeleteObject(bmp as _);
-            DeleteDC(dc);
-            return None;
-        }
-        let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
-            CURTAIN_CLASS,
-            null(),
-            WS_POPUP,
-            r.left,
-            r.top,
-            w,
-            h,
-            owner,
-            null_mut(),
-            inst,
-            null(),
-        );
-        if hwnd.is_null() {
-            SelectObject(dc, old);
-            DeleteObject(bmp as _);
-            DeleteDC(dc);
-            return None;
-        }
-        let paint_state = Box::into_raw(Box::new(CurtainPaint { dc, w, h }));
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
-        disable_window_ime_tsf(hwnd);
-        for (attr, value) in [
-            (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED),
-            (DWMWA_TRANSITIONS_FORCEDISABLED, 1),
-            (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND),
-        ] {
-            DwmSetWindowAttribute(hwnd, attr as u32, (&value as *const i32).cast(), 4);
-        }
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        UpdateWindow(hwnd);
-        let _ = DwmFlush();
-        Some(Self { hwnd, dc, bmp, old })
-    }
-
-    pub unsafe fn demote(&self) {
-        if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
-            return;
-        }
-        SetWindowPos(
-            self.hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
-}
-
-impl Drop for ScreenCurtain {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
-                DestroyWindow(self.hwnd);
-            }
-            SelectObject(self.dc, self.old);
-            DeleteObject(self.bmp as _);
-            DeleteDC(self.dc);
-        }
-    }
-}
 const OVERLAY_CLASS: *const u16 = w!("OneChat.CloseOverlay");
 const OVERLAY_HOST_PROP: *const u16 = w!("OneChat.CloseOverlayHost");
 const OVERLAY_LAYERED_PROP: *const u16 = w!("OneChat.CloseOverlayLayered");
@@ -437,6 +258,61 @@ unsafe fn edge_overlay_nclbuttondown(w: HWND, wp: usize, lp: isize) -> Option<is
     Some(0)
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct CloseOverlayState {
+    hover: bool,
+    pressed: bool,
+}
+
+impl CloseOverlayState {
+    fn alpha(&self) -> u8 {
+        if self.hover || self.pressed {
+            255
+        } else {
+            1
+        }
+    }
+
+    fn bg_rgb(&self) -> Option<u32> {
+        if self.pressed {
+            Some(0xB22417)
+        } else if self.hover {
+            Some(0xC42B1C)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn sync_close_overlay_visual(w: HWND, st: CloseOverlayState) {
+    if !GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+        SetLayeredWindowAttributes(w, 0, st.alpha(), LWA_ALPHA);
+    }
+    InvalidateRect(w, null(), 0);
+    UpdateWindow(w);
+}
+
+unsafe fn paint_close_overlay_active(w: HWND, dc: HDC, bg_rgb: u32) {
+    let mut r = RECT::default();
+    GetClientRect(w, &mut r);
+    let bg = CreateSolidBrush(ui::colorref(bg_rgb));
+    FillRect(dc, &r, bg);
+    DeleteObject(bg as _);
+    let dpi = GetDpiForWindow(w).max(96) as i32;
+    let d = ui::scale(5, dpi).max(4);
+    let pen_w = (dpi / 96).max(1);
+    let pen = CreatePen(PS_SOLID, pen_w, ui::colorref(0xFFFFFF));
+    let old = SelectObject(dc, pen as _);
+    let cx = (r.left + r.right) / 2;
+    let cy = (r.top + r.bottom) / 2;
+    MoveToEx(dc, cx - d, cy - d, null_mut());
+    LineTo(dc, cx + d + 1, cy + d + 1);
+    MoveToEx(dc, cx + d, cy - d, null_mut());
+    LineTo(dc, cx - d - 1, cy + d + 1);
+    SelectObject(dc, old);
+    DeleteObject(pen as _);
+}
+
 unsafe fn paint_close_overlay_fallback(w: HWND, dc: HDC) {
     let dark = PANE_DARK.load(Ordering::Relaxed);
     let mut r = RECT::default();
@@ -458,14 +334,25 @@ unsafe fn paint_close_overlay_fallback(w: HWND, dc: HDC) {
     DeleteObject(pen as _);
 }
 
+unsafe fn cursor_in_client(w: HWND) -> bool {
+    let mut pt = POINT::default();
+    let mut cr = RECT::default();
+    GetCursorPos(&mut pt) != 0
+        && ScreenToClient(w, &mut pt) != 0
+        && GetClientRect(w, &mut cr) != 0
+        && PtInRect(&cr, pt) != 0
+}
+
 unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut CloseOverlayState;
     match m {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
-            // 有 DWM 时用近透明 layered 子窗透出微信原生 ×；无 DWM 的隔离桌面回退自绘匹配 ×。
-            if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
+            if let Some(bg_rgb) = (!ptr.is_null()).then(|| (*ptr).bg_rgb()).flatten() {
+                paint_close_overlay_active(w, dc, bg_rgb);
+            } else if GetPropW(w, OVERLAY_LAYERED_PROP).is_null() {
                 paint_close_overlay_fallback(w, dc);
             }
             EndPaint(w, &ps);
@@ -480,22 +367,109 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
             }
             DefWindowProcW(w, m, wp, lp)
         }
+        WM_NCMOUSEMOVE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.hover || st.pressed {
+                    st.hover = false;
+                    st.pressed = false;
+                    sync_close_overlay_visual(w, *st);
+                }
+            }
+            DefWindowProcW(w, m, wp, lp)
+        }
         WM_NCLBUTTONDOWN => {
             if let Some(res) = edge_overlay_nclbuttondown(w, wp, lp) {
                 return res;
             }
             DefWindowProcW(w, m, wp, lp)
         }
-        WM_LBUTTONUP => {
-            // 命中微信自带 × 区域：仅通知宿主自身收至 OneChat 托盘，绝不把点击透传给微信。
-            let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
-            if !host.is_null() && IsWindow(host) != 0 {
-                PostMessageW(host, WM_CLOSE, 0, 0);
+        WM_MOUSEMOVE => {
+            let mut ev = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: w,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut ev);
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if !st.hover {
+                    st.hover = true;
+                    sync_close_overlay_visual(w, *st);
+                }
             }
             0
         }
-        WM_LBUTTONDOWN
-        | WM_LBUTTONDBLCLK
+        WM_MOUSELEAVE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if st.hover || st.pressed {
+                    st.hover = false;
+                    st.pressed = false;
+                    sync_close_overlay_visual(w, *st);
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.hover = true;
+                st.pressed = true;
+                SetCapture(w);
+                sync_close_overlay_visual(w, *st);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let mut inside = false;
+            if GetCapture() == w {
+                ReleaseCapture();
+            }
+            let mut cr = RECT::default();
+            let pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            if GetClientRect(w, &mut cr) != 0 && PtInRect(&cr, pt) != 0 {
+                inside = true;
+            }
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.hover = false;
+                st.pressed = false;
+                sync_close_overlay_visual(w, *st);
+            }
+            if inside {
+                // 命中微信自带 × 区域：仅通知宿主自身收至 OneChat 托盘，绝不把点击透传给微信。
+                let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
+                if !host.is_null() && IsWindow(host) != 0 {
+                    PostMessageW(host, WM_CLOSE, 0, 0);
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let next_hover = cursor_in_client(w);
+                if st.pressed || st.hover != next_hover {
+                    st.pressed = false;
+                    st.hover = next_hover;
+                    sync_close_overlay_visual(w, *st);
+                }
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            if !ptr.is_null() {
+                SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK
         | WM_RBUTTONDOWN
         | WM_RBUTTONUP
         | WM_MBUTTONDOWN
@@ -640,6 +614,8 @@ pub(super) unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
     if layered && SetLayeredWindowAttributes(overlay, 0, 1, LWA_ALPHA) != 0 {
         SetPropW(overlay, OVERLAY_LAYERED_PROP, 1 as HANDLE);
     }
+    let state = Box::into_raw(Box::new(CloseOverlayState::default()));
+    SetWindowLongPtrW(overlay, GWLP_USERDATA, state as isize);
     disable_window_ime_tsf(overlay);
     SetPropW(overlay, OVERLAY_HOST_PROP, host as HANDLE);
     overlay
@@ -932,8 +908,6 @@ mod edge_tests {
     fn pane_glass_brush_routing_and_render() {
         assert!(pane_uses_glass_brush(PANE_KIND_WECHAT, true));
         assert!(!pane_uses_glass_brush(PANE_KIND_WECHAT, false));
-        assert!(!pane_uses_glass_brush(PANE_KIND_QQ, true));
-        assert!(!pane_uses_glass_brush(PANE_KIND_QQ, false));
         assert!(!pane_uses_glass_brush(0, true));
 
         unsafe {
@@ -973,7 +947,7 @@ mod edge_tests {
                 p
             };
             let wx_pane = mk_pane(PANE_KIND_WECHAT);
-            let qq_pane = mk_pane(PANE_KIND_QQ);
+            let plain_pane = mk_pane(0);
 
             let dc = CreateCompatibleDC(null_mut());
             let bmi = BITMAPINFO {
@@ -1005,19 +979,19 @@ mod edge_tests {
             let prev_glass = PANE_GLASS.load(Ordering::Relaxed);
             let prev_dark = PANE_DARK.load(Ordering::Relaxed);
 
-            // 1) 玻璃宿主开启 + 浅色：微信 pane 刷纯黑(玻璃透明)，QQ pane 保持浅色实体刷
+            // 1) 玻璃宿主开启 + 浅色：微信 pane 刷纯黑(玻璃透明)，普通 pane 保持浅色实体刷
             set_pane_glass(true);
             set_pane_theme(false);
             fill_pane_bg(wx_pane, dc, &rc);
             assert_eq!(sample_rgb(), 0x000000);
-            fill_pane_bg(qq_pane, dc, &rc);
+            fill_pane_bg(plain_pane, dc, &rc);
             assert_eq!(sample_rgb(), 0xFAFAFA);
 
-            // 2) 玻璃宿主开启 + 深色：微信仍刷纯黑，QQ 保持深色实体刷
+            // 2) 玻璃宿主开启 + 深色：微信仍刷纯黑，普通 pane 保持深色实体刷
             set_pane_theme(true);
             fill_pane_bg(wx_pane, dc, &rc);
             assert_eq!(sample_rgb(), 0x000000);
-            fill_pane_bg(qq_pane, dc, &rc);
+            fill_pane_bg(plain_pane, dc, &rc);
             assert_eq!(sample_rgb(), 0x141414);
 
             // 3) 玻璃宿主关闭（无 DWM / 隔离桌面 / Win10 降级）：微信恢复实体刷
@@ -1032,38 +1006,28 @@ mod edge_tests {
             DeleteObject(dib as _);
             DeleteDC(dc);
             DestroyWindow(wx_pane);
-            DestroyWindow(qq_pane);
+            DestroyWindow(plain_pane);
             DestroyWindow(host);
         }
     }
 
     #[test]
-    fn qq_and_wechat_close_overlay_geometry() {
+    fn wechat_close_overlay_geometry_and_states() {
         assert_eq!(close_overlay_size_dip(Kind::WeChat), (44, 40));
-        assert_eq!(close_overlay_size_dip(Kind::Qq), (34, 38));
-        // QQ 最大化按钮右缘在 1168 - 40 = 1128 (距右 40 DIP)，34 DIP 宽度不遮挡最大化按钮。
-        assert!(close_overlay_size_dip(Kind::Qq).0 < 40);
+        let idle = CloseOverlayState::default();
+        assert_eq!(idle.alpha(), 1);
+        assert_eq!(idle.bg_rgb(), None);
+        let hovered = CloseOverlayState {
+            hover: true,
+            pressed: false,
+        };
+        assert_eq!(hovered.alpha(), 255);
+        assert_eq!(hovered.bg_rgb(), Some(0xC42B1C));
+        let pressed = CloseOverlayState {
+            hover: true,
+            pressed: true,
+        };
+        assert_eq!(pressed.alpha(), 255);
+        assert_eq!(pressed.bg_rgb(), Some(0xB22417));
     }
-
-}
-
-#[test]
-fn qq_curtain_covers_the_pane_and_protruding_top_level_window() {
-    let pane = RECT {
-        left: -100,
-        top: 20,
-        right: 200,
-        bottom: 500,
-    };
-    let top = RECT {
-        left: -104,
-        top: 21,
-        right: 204,
-        bottom: 504,
-    };
-    let cover = curtain_cover_rect(pane, top);
-    assert_eq!(
-        (cover.left, cover.top, cover.right, cover.bottom),
-        (-104, 20, 204, 504)
-    );
 }

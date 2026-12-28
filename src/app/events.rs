@@ -4,7 +4,7 @@ use super::*;
 
 impl App {
     unsafe fn client_event(&mut self, event: u32, hwnd: HWND) {
-        if hwnd.is_null() {
+        if hwnd.is_null() || self.native_dock_event(event, hwnd) {
             return;
         }
         let matched = self.clients.iter().position(|c| {
@@ -23,12 +23,6 @@ impl App {
             self.wake_badge_timer();
         }
         let c = &mut self.clients[i];
-        if matches!(
-            event,
-            EVENT_SYSTEM_MINIMIZEEND | EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW
-        ) {
-            c.hide_qq_tab(&mut self.taskbar_badge, true);
-        }
         if event == self.shell {
             if !c.flash {
                 c.flash = true;
@@ -242,7 +236,6 @@ impl App {
             hr.top = ny;
         }
 
-        self.clear_qq_curtain();
         let start_host = POINT { x: hr.left, y: hr.top };
         self.client_drag = Some(ClientDrag {
             hwnd,
@@ -325,9 +318,6 @@ impl App {
             .is_some_and(|c| c.embedded.as_ref().is_some_and(|e| e.pane == pane))
         {
             self.focus_current_client(false);
-            if self.current().is_some_and(|c| c.qq_tsf_dirty()) {
-                self.schedule_qq_tsf_pulse();
-            }
         }
     }
 
@@ -597,6 +587,7 @@ impl App {
 
     fn tab_stops(&self) -> Vec<ui::Hit> {
         let mut stops = Vec::new();
+        stops.push(ui::Hit::More);
         let vis = self.visible_indices();
         if !vis.is_empty() {
             let focus_vis = self
@@ -608,16 +599,14 @@ impl App {
             stops.push(ui::Hit::NoUnreadReset);
         }
         stops.push(ui::Hit::Add);
-        stops.push(ui::Hit::More);
-        if self.current().is_none_or(|c| c.embedded.is_none()) {
+        if self.current().is_none_or(|c| !c.is_docked()) {
             stops.push(ui::Hit::HeroPrimary);
             if self.current().is_none()
-                || (self.current().is_some_and(|c| c.kind.can_embed())
-                    && self.clients.iter().filter(|c| c.kind.can_embed() && c.embedded.is_none()).count() > 1)
+                || self.clients.iter().filter(|c| !c.is_docked()).count() > 1
             {
                 stops.push(ui::Hit::HeroSecondary);
             }
-            if self.current().is_some_and(|c| c.kind.can_embed()) {
+            if self.current().is_some() {
                 stops.push(ui::Hit::HeroLink);
             }
         }
@@ -994,6 +983,30 @@ pub(crate) unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isi
                     _ => 0,
                 };
                 Some(v)
+            }),
+            ui::QUERY_HIT_POINT => RENDER.with(|c| {
+                let s = c.try_borrow().ok()?;
+                let r = s.as_ref()?;
+                let hit = match wp {
+                    1 => ui::Hit::Account(lp as usize),
+                    2 => ui::Hit::Add,
+                    5 => ui::Hit::More,
+                    6 => ui::Hit::WinMin,
+                    7 => ui::Hit::WinMax,
+                    8 => ui::Hit::WinClose,
+                    9 => ui::Hit::HeroPrimary,
+                    10 => ui::Hit::HeroSecondary,
+                    11 => ui::Hit::HeroLink,
+                    _ => ui::Hit::None,
+                };
+                if let Some(rect) = r.layout.hit_rect(hit) {
+                    let px_r = ui::dip_to_px_rect(rect, r.layout.dpi);
+                    let cx = (px_r.left + px_r.right) / 2;
+                    let cy = (px_r.top + px_r.bottom) / 2;
+                    Some((((cy as u16) as isize) << 16) | ((cx as u16) as isize))
+                } else {
+                    Some(-1)
+                }
             }),
             ui::QUERY_ITEM_CHAR => RENDER.with(|c| {
                 let s = c.try_borrow().ok()?;

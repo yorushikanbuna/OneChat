@@ -1,5 +1,4 @@
 use super::*;
-use super::qq_pulse::{should_defer_qq_pulse, should_retry_qq_pulse};
 use super::tray_badge::{
     badge_timer_interval_ms, fast_badge_ms, input_quiet_ms, next_preview_probe_delay_secs,
     pick_unread_target, resolve_open_account_target, should_ignore_tray_click, should_skip_badge_sample,
@@ -69,6 +68,7 @@ pub(crate) fn test_client(number: usize) -> Client {
         pending: None,
         failed: None,
         embedded: None,
+        native_dock: None,
         unread_preview: None,
         preview_probe_at: None,
         preview_sig: None,
@@ -361,34 +361,6 @@ fn avatar_recheck_budget_and_convergence() {
     assert!(prepare_avatar_probe(&mut manual, t3));
     record_avatar_probe_sent(&mut manual, Some(t3 + Duration::from_secs(2)));
     assert_eq!(manual.avatar_rechecks_left, 0);
-}
-
-#[test]
-fn qq_pulse_defer_rules() {
-    assert!(!should_defer_qq_pulse(false, false, false, false, false));
-    assert!(should_defer_qq_pulse(true, false, false, false, false));
-    assert!(should_defer_qq_pulse(false, true, false, false, false));
-    assert!(should_defer_qq_pulse(false, false, true, false, false));
-    assert!(should_defer_qq_pulse(false, false, false, true, false));
-    assert!(should_defer_qq_pulse(false, false, false, false, true));
-}
-
-#[test]
-fn qq_pulse_retry_rules() {
-    // 宿主隐藏或最小化时不重试，保留 dirty 等下次显示。
-    assert!(!should_retry_qq_pulse(false, false, false, true, true, 0, 40));
-    assert!(!should_retry_qq_pulse(true, true, false, true, true, 0, 40));
-    // 托盘重开过渡瞬间尚未获得前台时重试。
-    assert!(should_retry_qq_pulse(true, false, false, false, false, 0, 40));
-    // 尚未解停靠时重试。
-    assert!(should_retry_qq_pulse(true, false, true, true, false, 0, 40));
-    // 鼠标按下、缩放、拖拽或弹窗延迟时重试。
-    assert!(should_retry_qq_pulse(true, false, true, false, true, 0, 40));
-    // 重试次数耗尽时停止。
-    assert!(!should_retry_qq_pulse(true, false, false, false, false, 40, 40));
-    assert!(!should_retry_qq_pulse(true, false, true, true, false, 40, 40));
-    // 全部就绪时不需要延迟重试。
-    assert!(!should_retry_qq_pulse(true, false, true, false, false, 0, 40));
 }
 
 #[test]

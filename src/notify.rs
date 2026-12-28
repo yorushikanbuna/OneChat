@@ -457,7 +457,7 @@ pub unsafe fn tray_owner(clients: &[Client], w: HWND) -> Option<usize> {
     });
     // 同线程还有独立 QQ 时也不能将公共托盘信号分配给已接入的账号。
     let (i, c) = matches.next()?;
-    (c.embedded.is_some() && matches.next().is_none()).then_some(i)
+    (c.is_docked() && matches.next().is_none()).then_some(i)
 }
 
 // 解析形如 "{F915B2DC-3F33-4112-8006-438F93D7A316}" 的 Windows GUID 字符串。
@@ -921,7 +921,7 @@ unsafe fn qq_thread_all_embedded(owner_thread: u32, clients: &[Client]) -> bool 
             && GetWindowThreadProcessId(other.hwnd, null_mut()) == owner_thread
         {
             found_any = true;
-            if other.embedded.is_none() || other.hidden_by_close() {
+            if !other.is_docked() || other.hidden_by_close() {
                 return false;
             }
         }
@@ -1058,7 +1058,7 @@ impl NativeTrayHider {
             };
             let keep = uid_alive
                 && clients.iter().find(|c| c.id == cid).is_some_and(|c| {
-                    if c.embedded.is_none() || c.hidden_by_close() || !c.valid() {
+                    if !c.is_docked() || c.hidden_by_close() || !c.valid() {
                         return false;
                     }
                     if c.kind == Kind::Qq {
@@ -1098,7 +1098,7 @@ impl NativeTrayHider {
 
         // Pass 3：为新接入且符合安全条件的客户端隐藏原生托盘图标。
         let need_new = clients.iter().any(|c| {
-            c.kind != Kind::WeCom && c.embedded.is_some()
+            c.kind != Kind::WeCom && c.is_docked()
                 && !c.hidden_by_close()
                 && c.valid()
                 && !self.hidden.iter().any(|&(id, _)| id == c.id)
@@ -1119,7 +1119,7 @@ impl NativeTrayHider {
             .all(|c| c.embedded.is_some() && !c.hidden_by_close());
 
         for c in clients {
-            if c.embedded.is_none()
+            if !c.is_docked()
                 || c.hidden_by_close()
                 || !c.valid()
                 || self.hidden.iter().any(|&(id, _)| id == c.id)
@@ -1567,7 +1567,7 @@ impl TrayFlash {
                 kind: c.kind,
                 hwnd: c.hwnd as usize,
                 pid: c.pid,
-                embedded: c.embedded.is_some(),
+                embedded: c.is_docked(),
             })
             .collect();
         let has_embedded = snap.iter().any(|c| c.embedded);
@@ -1662,7 +1662,7 @@ impl NativeClick {
         }
         clients
             .iter()
-            .position(|c| c.number == number && c.embedded.is_some() && c.valid())
+            .position(|c| c.number == number && c.is_docked() && c.valid())
     }
 }
 

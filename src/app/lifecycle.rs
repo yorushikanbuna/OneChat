@@ -91,7 +91,6 @@ impl App {
                         && GetForegroundWindow() == self.host
                     {
                         self.clients[i].activate();
-                        let need_pulse = self.clients[i].qq_tsf_dirty();
                         let c = &mut self.clients[i];
                         if (c.account.is_none() && c.avatar_probe_at.is_none())
                             || (c.badge_mode == desktop::BadgeMode::Account
@@ -99,24 +98,10 @@ impl App {
                         {
                             c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
                         }
-                        if need_pulse {
-                            self.schedule_qq_tsf_pulse();
-                        }
                     }
                 }
             }
-            DeferredWork::SyncOnly => {
-                if IsWindowVisible(self.host) != 0
-                    && IsIconic(self.host) == 0
-                    && !self.modal_open
-                    && self
-                        .current()
-                        .is_some_and(|c| !c.parked() && c.qq_tsf_dirty())
-                {
-                    self.schedule_qq_tsf_pulse();
-                }
-            }
-            DeferredWork::Switch { activate: false } => {}
+            DeferredWork::SyncOnly | DeferredWork::Switch { activate: false } => {}
         }
     }
 
@@ -140,6 +125,7 @@ impl App {
         }
         let area = ui::embed_area(self.host);
         self.position_clients(area, reorder);
+        self.fit_native_dock();
         self.sync_render();
         self.invalidate_host();
         sync.restored
@@ -203,18 +189,13 @@ impl App {
         }
     }
 
-    pub(super) unsafe fn sync_client_positions(&self) {
+    pub(super) unsafe fn sync_client_positions(&mut self) {
+        self.fit_native_dock();
         if IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
             return;
         }
         for c in &self.clients {
             c.sync_screen_pos();
-        }
-    }
-
-    pub(super) unsafe fn hide_qq_tabs(&mut self) {
-        for c in &self.clients {
-            c.hide_qq_tab(&mut self.taskbar_badge, true);
         }
     }
 
@@ -289,7 +270,7 @@ impl App {
     fn embedded_qq_pids(&self) -> Vec<u32> {
         self.clients
             .iter()
-            .filter(|c| c.kind == Kind::Qq && c.embedded.is_some())
+            .filter(|c| c.kind == Kind::Qq && c.is_docked())
             .map(|c| c.pid)
             .collect()
     }
@@ -299,10 +280,10 @@ impl App {
         let mut detached = 0usize;
         while i > 0 {
             i -= 1;
-            if self.clients[i].classic_mode_while_embedded() {
+            if self.clients[i].classic_mode_while_docked() {
                 let cid = self.clients[i].id;
                 self.native_tray.restore_for(cid);
-                if self.clients[i].detach_classic(&mut self.taskbar_badge) {
+                if self.detach_native_dock(i, true) {
                     let c = self.clients.remove(i);
                     self.tray_flash.forget(c.number);
                     self.native_click.forget(c.number);
@@ -506,7 +487,6 @@ impl App {
         if i >= self.clients.len() {
             return;
         }
-        self.clear_qq_curtain();
         if self.clients[i].hidden_by_close() {
             self.avoid_hidden_by_close(i);
             self.layout();
@@ -520,12 +500,12 @@ impl App {
             && self.current().is_some_and(|c| c.embedded.is_some())
             && self.clients[i].embedded.is_some()
             && IsIconic(self.host) == 0;
+        let target_is_native_dock = self.clients[i].native_dock.is_some();
         if !same_account || activate {
             client::cancel_focus_unread();
         }
         if !same_account {
             if let Some(old) = prev_idx.and_then(|p| self.clients.get(p)) {
-                // 切离旧账号（含 QQ 即将 park 离屏）前先将焦点归还宿主，对齐最小化/托盘隐藏语义。
                 self.deactivate_client_to_host(old);
             }
             KillTimer(self.host, FAST_BADGE_TIMER);
@@ -533,7 +513,7 @@ impl App {
         }
         self.active_id = Some(target_id);
         self.focused_id = Some(target_id);
-        if activate && self.clients[i].embedded.is_some() {
+        if activate && self.clients[i].is_docked() {
             self.clients[i].acknowledge();
             self.tray_flash.acknowledge(self.clients[i].number);
         }
@@ -543,6 +523,14 @@ impl App {
             }
         }
         self.update_badges_inner(!switching);
+        if target_is_native_dock {
+            self.deferred_work = None;
+            // 先显示目标顶层贴靠窗口并收起其他贴靠窗，再隐藏嵌入容器，避免露出底色闪帧。
+            self.show_native_dock(i, activate);
+            self.layout();
+            self.probe_accounts();
+            return;
+        }
         let already_laid_out = same_account
             && self.deferred_work.is_none()
             && self.clients[i]
@@ -568,7 +556,6 @@ impl App {
             self.deferred_work = None;
             let live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
             let area = ui::embed_area(self.host);
-            // 先迁回并贴合显示新窗盖住旧窗，再移走旧窗离屏，避免露出 DComp 主窗底色或触发右侧标脏。
             if self.clients[i].embedded.is_some()
                 && self.clients[i].valid()
                 && !self.clients[i].hidden_by_close()
@@ -622,6 +609,8 @@ impl App {
             self.deferred_work = None;
             self.layout();
         }
+        // 新界面已呈现后再停靠全部原生顶层贴靠窗口，零闪屏。
+        self.park_all_native_docks();
         if activate && self.clients[i].embedded.is_some() {
             if IsWindowVisible(self.host) != 0
                 && IsIconic(self.host) == 0
@@ -630,18 +619,13 @@ impl App {
                 SetForegroundWindow(self.host);
             }
             self.clients[i].activate();
-            // 仅当账号或有效头像缺失时才在切号后补采，已有账号与头像后切号不再重复全树 UIA ProbeAccount。
             let c = &mut self.clients[i];
             if (c.account.is_none() && c.avatar_probe_at.is_none())
                 || (c.badge_mode == desktop::BadgeMode::Account && c.account_avatar.is_none())
             {
                 c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
             }
-            self.schedule_qq_tsf_pulse();
             self.schedule_fit_retry(true);
-        } else if activate && !self.clients[i].kind.can_embed() {
-            self.clients[i].activate();
-            self.probe_accounts();
         }
     }
 
@@ -649,7 +633,7 @@ impl App {
         let should_focus = self
             .clients
             .get(i)
-            .is_some_and(|c| c.embedded.is_some() && (c.unread() || c.pending.is_some()));
+            .is_some_and(|c| c.is_docked() && (c.unread() || c.pending.is_some()));
         self.select(i, true);
         if should_focus {
             self.focus_unread(i, false);
@@ -663,6 +647,15 @@ impl App {
         self.detach_classic_clients();
         let before = self.current().map(|c| c.hwnd);
         let n = self.clients.len();
+        let mut stale_docks = Vec::new();
+        for (i, c) in self.clients.iter().enumerate() {
+            if !c.valid() && c.native_dock.is_some() {
+                stale_docks.push(i);
+            }
+        }
+        for i in stale_docks.into_iter().rev() {
+            let _ = self.detach_native_dock(i, false);
+        }
         self.clients.retain_mut(|c| {
             let keep = c.valid()
                 || if c.hidden_by_close() {
@@ -677,6 +670,7 @@ impl App {
             keep
         });
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
+        let mut startup_dock_ids = Vec::new();
         let mut changed = self.clients.len() != n;
         let mut added = 0usize;
         for mut c in client::discover() {
@@ -697,8 +691,12 @@ impl App {
             if let Some(name) = self.settings.note_for(&c) {
                 c.note = name;
             }
-            if startup_auto_attach && c.kind.can_embed() {
-                let _ = c.attach(self.host);
+            if startup_auto_attach {
+                if c.kind.can_embed() {
+                    let _ = c.attach(self.host);
+                } else {
+                    startup_dock_ids.push(c.id);
+                }
             }
             self.clients.push(c);
             changed = true;
@@ -714,6 +712,11 @@ impl App {
                 if self.clients[i].number == 0 {
                     let num = next_free_number(&self.clients);
                     self.clients[i].number = num;
+                }
+            }
+            for id in startup_dock_ids {
+                if let Some(idx) = self.index_of(id) {
+                    let _ = self.attach_native_dock(idx, true);
                 }
             }
             if self.settings.order.is_empty() && !self.clients.is_empty() {
@@ -759,7 +762,18 @@ impl App {
             let Some(i) = self.index_of(cid) else {
                 continue;
             };
-            if self.clients[i].embedded.is_some() || !self.clients[i].kind.can_embed() {
+            if self.clients[i].is_docked() {
+                continue;
+            }
+            if !self.clients[i].kind.can_embed() {
+                if self.attach_native_dock(i, true) {
+                    schedule_avatar_recheck_on_dock(&mut self.clients[i], Instant::now());
+                    ok_count += 1;
+                    first_new.get_or_insert(i);
+                } else {
+                    fail_count += 1;
+                    first_failed.get_or_insert(i);
+                }
                 continue;
             }
             match self.clients[i].attach(host) {
@@ -781,7 +795,7 @@ impl App {
         if let Some(first) = first_new {
             self.settings.remember(&self.clients);
             self.save();
-            let target = if self.current().is_some_and(|c| c.embedded.is_some()) {
+            let target = if self.current().is_some_and(Client::is_docked) {
                 self.active_index().unwrap_or(first)
             } else {
                 first
@@ -824,7 +838,7 @@ impl App {
         let ids: Vec<u64> = self
             .clients
             .iter()
-            .filter(|c| c.kind.can_embed() && c.embedded.is_none())
+            .filter(|c| !c.is_docked())
             .map(|c| c.id)
             .collect();
         self.dock_ids(&ids);
@@ -836,7 +850,19 @@ impl App {
             return false;
         };
         if !self.clients[idx].kind.can_embed() {
+            if !self.attach_native_dock(idx, true) {
+                let msg = self.clients[idx].failed.unwrap_or("接入失败");
+                self.refresh_list();
+                self.layout();
+                self.show_toast(msg);
+                return false;
+            }
+            schedule_avatar_recheck_on_dock(&mut self.clients[idx], Instant::now());
+            self.settings.remember(&self.clients);
+            self.save();
+            self.refresh_list();
             self.select(idx, true);
+            self.probe_accounts();
             return true;
         }
         if let Err(msg) = self.clients[idx].attach(host) {
@@ -859,6 +885,17 @@ impl App {
             return false;
         };
         client::cancel_focus_unread();
+        if self.clients[idx].native_dock.is_some() {
+            self.native_tray.restore_for(id);
+            let name = self.clients[idx].name();
+            let _ = self.detach_native_dock(idx, true);
+            self.settings.remember(&self.clients);
+            self.save();
+            self.refresh_list();
+            self.layout();
+            self.show_toast(format!("已弹出 {name}"));
+            return true;
+        }
         if self.clients[idx].hidden_by_close() {
             let ok = self.try_detach_closed_client(idx);
             self.layout();

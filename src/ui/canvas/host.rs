@@ -272,11 +272,10 @@ impl Canvas {
             if let Some(err) = item.failed {
                 self.text(err, [24.0, cy - 6.0, (l.w_dip - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
             } else {
-                let msg = if item.kind.can_embed() {
-                    format!("{} 正在独立运行。接入后，可以从顶部页签切换到这个窗口。", item.kind.label())
-                } else {
-                    format!("{} 使用原生窗口，点击页签即可打开。", item.kind.label())
-                };
+                let msg = format!(
+                    "{} 正在独立运行。接入后，可以从顶部页签切换到这个窗口。",
+                    item.kind.label()
+                );
                 self.text(&msg, [24.0, cy - 6.0, (l.w_dip - 48.0).max(0.0), 26.0], F_SUB_C, p.minor);
             }
             if let Some(btn) = l.hero_primary {
@@ -284,7 +283,7 @@ impl Canvas {
                 let bg = if v.hover == Hit::HeroPrimary { p.accent } else { btn_accent };
                 self.fill(btn, 6.0, bg);
                 self.text(
-                    if !item.kind.can_embed() { "打开原生窗口" } else if item.failed.is_some() { "重新接入" } else { "接入窗口" },
+                    if item.failed.is_some() { "重新接入" } else { "接入窗口" },
                     btn,
                     F_BTN,
                     0xFFFFFF,
@@ -303,7 +302,7 @@ impl Canvas {
                     self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 8.0, 2.0, p.focus);
                 }
             }
-            if let Some(btn) = l.hero_link.filter(|_| item.kind.can_embed()) {
+            if let Some(btn) = l.hero_link {
                 if v.hover == Hit::HeroLink {
                     self.fill(btn, 6.0, p.hover);
                 }
@@ -357,15 +356,25 @@ impl Canvas {
         self.fill([0.0, 0.0, l.w_dip, header], 0.0, background);
         self.fill_a([0.0, header - 1.0, l.w_dip, 1.0], 0.0, wash, 0.12);
 
+        // 左上角 Logo 作为「更多操作」菜单入口。
+        if v.pressed == Hit::More {
+            self.fill_a(l.more_btn, 0.0, wash, 0.14);
+        } else if v.hover == Hit::More {
+            self.fill_a(l.more_btn, 0.0, wash, 0.09);
+        }
         if let Some(icon) = self.app_icon_bitmap_for(22.0) {
             self.active_target().0.DrawBitmap(
                 &icon,
-                Some(&D2D_RECT_F { left: 10.0, top: 9.0, right: 32.0, bottom: 31.0 }),
+                Some(&D2D_RECT_F { left: 9.0, top: 9.0, right: 31.0, bottom: 31.0 }),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
         }
+        if v.keyboard_focus && v.focus == Hit::More {
+            self.stroke([2.0, 3.0, 36.0, header - 6.0], 3.0, 1.5, p.focus);
+        }
+        self.fill_a([39.5, 10.0, 1.0, 20.0], 0.0, wash, 0.10);
         self.draw_win_buttons(l, v, p);
 
         if l.account_clip[2] > 0.0 {
@@ -430,7 +439,7 @@ impl Canvas {
             self.active_target().0.PopAxisAlignedClip();
         }
 
-        for hit in [Hit::Add, Hit::More, Hit::ScrollBack, Hit::ScrollForward] {
+        for hit in [Hit::Add, Hit::ScrollBack, Hit::ScrollForward] {
             let Some(btn) = l.hit_rect(hit) else { continue };
             if v.hover == hit || v.pressed == hit {
                 self.fill_a(btn, 0.0, wash, 0.09);
@@ -439,11 +448,6 @@ impl Canvas {
             let cy = header / 2.0;
             match hit {
                 Hit::Add => self.draw_plus_icon(cx, cy, 5.0, ink),
-                Hit::More => {
-                    for dx in [-5.0, 0.0, 5.0] {
-                        self.dot(cx + dx, cy, 1.3, ink);
-                    }
-                }
                 _ => {
                     let dx = if hit == Hit::ScrollBack { -1.0 } else { 1.0 };
                     self.line(cx - dx * 2.0, cy - 4.0, cx + dx * 2.0, cy, 1.4, ink);

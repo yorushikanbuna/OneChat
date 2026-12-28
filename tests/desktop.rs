@@ -4516,15 +4516,28 @@ fn qq_ime_focus_activation_and_unpark_order() {
         // 模拟真实 Chromium/QQ NT：焦点停留在 Chrome_WidgetWin_1 本体，且仅顶层窗口处理 WM_ACTIVATE。
         send(q, MOCK_CHROMIUM_MODE, 1, 0);
 
+        let same_rc = |a: RECT, b: RECT| {
+            (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+        };
+        let host_below_rect = |host: HWND| -> RECT {
+            let mut cr = RECT::default();
+            GetClientRect(host, &mut cr);
+            let top = send(host, QUERY_STATE, 6, 0) as i32;
+            let mut tl = POINT { x: 0, y: top };
+            let mut br = POINT { x: cr.right, y: cr.bottom };
+            ClientToScreen(host, &mut tl);
+            ClientToScreen(host, &mut br);
+            RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+        };
+
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovered wx and qq", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
-        // 接入前让宿主处于前台，使 QQ 先作为顶层窗口失活（模拟用户切到 OneChat 点“接入”）。
         SetForegroundWindow(host);
-        wait_for("QQ deactivated as top-level before attach", || {
+        wait_for("QQ deactivated as top-level before dock", || {
             send(q, MOCK_IME_DIAG, 0, 0) == 0
         });
 
@@ -4536,54 +4549,49 @@ fn qq_ime_focus_activation_and_unpark_order() {
         let wx_idx = 1 - qq_idx;
         send(host, WM_APP + 4, qq_idx, 0);
         send(host, WM_COMMAND, 107, 0);
-        wait_for("QQ attached with top-level TSF activation and focus on hwnd", || {
-            GetAncestor(q, GA_ROOT) == host
-                && in_host(host, q)
-                && focus(q) == q
+        // NativeDock 架构下 QQ 始终保持真实顶层窗（无 SetParent），紧贴页签栏下方并原生持有 TSF 焦点。
+        wait_for("QQ native-docked below host header with top-level TSF active", || {
+            let want = host_below_rect(host);
+            let got = rect(q);
+            GetParent(q).is_null()
+                && GetAncestor(q, GA_ROOT) == q
+                && same_rc(got, want)
                 && send(q, MOCK_IME_DIAG, 0, 0) == 1
         });
         assert_eq!(
             send(q, MOCK_IME_DIAG, 1, 0),
             0,
-            "QQ must never receive WM_ACTIVATE(WA_ACTIVE) while unfocused"
+            "QQ must never receive spurious WM_ACTIVATE while unfocused"
         );
 
-        // 1) 接入微信后给 QQ 启用 D3D 子窗；宿主最小化 -> 超 220ms 离屏停靠 -> 还原，
-        // 须在 e.pane 先可见再发 WM_MOVE，并自动把焦点还给 QQ。
-        assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
+        // 1) 接入微信后最小化宿主 -> QQ 移至虚拟屏外停靠且保持 WS_VISIBLE；还原宿主后归位并恢复前台/TSF。
         send(host, WM_COMMAND, 109, 0);
         wait_for("wx also attached", || GetAncestor(wx, GA_ROOT) == host);
         send(host, WM_APP + 4, qq_idx, 0);
-        wait_for("qq active with focus before minimize", || {
-            in_host(host, q) && focus(q) == q
+        wait_for("qq active on-screen before minimize", || {
+            GetParent(q).is_null() && same_rc(rect(q), host_below_rect(host))
         });
 
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         ShowWindowAsync(host, SW_MINIMIZE);
-        wait_for("host minimized and QQ parked off-screen", || {
-            IsIconic(host) != 0 && GetAncestor(q, GA_ROOT) != host
+        wait_for("host minimized and QQ parked off-screen keeping WS_VISIBLE", || {
+            IsIconic(host) != 0 && rect(q).right <= vx && IsWindowVisible(q) != 0
         });
-        send(q, MOCK_MOVE_INFO, 3, 0);
         ShowWindowAsync(host, SW_RESTORE);
         SetForegroundWindow(host);
-        wait_for("host restored, QQ unparked with visible WM_MOVE and focus", || {
+        wait_for("host restored and QQ returned below header with TSF active", || {
             IsIconic(host) == 0
-                && GetAncestor(q, GA_ROOT) == host
-                && in_host(host, q)
-                && focus(q) == q
-                && send(q, MOCK_MOVE_INFO, 1, 0) > 0
+                && same_rc(rect(q), host_below_rect(host))
+                && send(q, MOCK_IME_DIAG, 0, 0) == 1
         });
-        assert_eq!(
-            send(q, MOCK_IME_DIAG, 2, 0),
-            0,
-            "unparked QQ must become visible before receiving WM_MOVE"
-        );
         assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
 
-        // 2) 宿主失活后恢复 WM_ACTIVATE(WA_CLICKACTIVE) 与 WM_SETFOCUS 时，焦点须归还给 QQ。
+        // 2) 宿主收到 WA_ACTIVE 时主动把焦点交给原生贴靠的 QQ。
         send(host, WM_ACTIVATE, WA_INACTIVE as usize, 0);
-        send(host, WM_ACTIVATE, WA_CLICKACTIVE as usize, 0);
-        wait_for("WA_CLICKACTIVE restores focus to QQ", || focus(q) == q);
-        assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
+        send(host, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+        wait_for("WA_ACTIVE activates native-docked QQ", || {
+            send(q, MOCK_IME_DIAG, 0, 0) == 1
+        });
 
         // 3) 关闭设置弹窗后，焦点须自动归还给 QQ。
         PostMessageW(host, WM_COMMAND, 104, 0);
@@ -4593,79 +4601,32 @@ fn qq_ime_focus_activation_and_unpark_order() {
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
-        wait_for("settings dialog closed and focus returned to QQ", || {
-            IsWindow(set_dlg) == 0 && focus(q) == q
+        wait_for("settings dialog closed and QQ re-activated", || {
+            IsWindow(set_dlg) == 0 && send(q, MOCK_IME_DIAG, 0, 0) == 1
         });
 
-        // 4) 焦点在 host 且处于键盘导航态时不抢焦点；按 Esc 或点击 QQ pane（左/右键）立刻归还焦点给 QQ；
-        // 非键盘导航态下 host 收到 WM_SETFOCUS 时自动归还焦点给 QQ。
-        let pane = GetParent(q);
-        let host_tid = GetWindowThreadProcessId(host, null_mut());
-        let focus_host = || {
-            let cur_tid = GetCurrentThreadId();
-            let attached = AttachThreadInput(cur_tid, host_tid, 1) != 0;
-            SetFocus(host);
-            if attached {
-                AttachThreadInput(cur_tid, host_tid, 0);
-            }
-        };
-        send(host, WM_KEYDOWN, VK_TAB as usize, 0);
-        focus_host();
-        wait_for("keyboard_focus preserves focus on host", || {
-            focus(host) == host
-        });
-        let dpi = GetDpiForWindow(pane).max(96) as i32;
-        let px = |n: i32| (n * dpi + 48) / 96;
-        let body_lp = (((px(180) as u16) as isize) << 16) | ((px(180) as u16) as isize);
-        send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
-        wait_for("left pane click returns focus from host to QQ", || {
-            focus(q) == q
-        });
-        send(host, WM_KEYDOWN, VK_TAB as usize, 0);
-        focus_host();
-        wait_for("keyboard_focus preserves focus on host before right click", || {
-            focus(host) == host
-        });
-        send(pane, WM_PARENTNOTIFY, WM_RBUTTONDOWN as usize, body_lp);
-        wait_for("right pane click returns focus from host to QQ", || {
-            focus(q) == q
-        });
-        send(host, WM_KEYDOWN, VK_TAB as usize, 0);
-        focus_host();
-        wait_for("keyboard_focus preserves focus on host before Esc", || {
-            focus(host) == host
-        });
-        send(host, WM_KEYDOWN, VK_ESCAPE as usize, 0);
-        wait_for("Esc exits keyboard_focus and returns focus to QQ", || {
-            focus(q) == q
-        });
-        focus_host();
-        wait_for("WM_SETFOCUS on host returns focus to QQ when not in keyboard_focus", || {
-            focus(q) == q
-        });
-
-        // 普通切号只调整窗体层级，保留 QQ 的容器及已初始化的 TSF。
-        let qq_pane = GetParent(q);
+        // 4) 微信 <-> QQ 切号：切到微信时 QQ 屏外停靠（不销毁/不换父），切回即时归位且 TSF 有效。
         send(host, WM_APP + 4, wx_idx, 0);
-        wait_for("switched to wx without reparenting QQ", || {
-            in_host(host, wx) && GetParent(qq_pane) == host && GetParent(q) == qq_pane
+        wait_for("switched to wx and QQ parked off-screen", || {
+            in_host(host, wx) && GetParent(q).is_null() && rect(q).right <= vx
         });
         send(host, WM_APP + 4, qq_idx, 0);
-        wait_for("switch back preserves QQ pane, TSF and focus", || {
-            in_host(host, q) && GetParent(q) == qq_pane && focus(q) == q
+        wait_for("switch back restores QQ below header with TSF active", || {
+            GetParent(q).is_null()
+                && same_rc(rect(q), host_below_rect(host))
                 && send(q, MOCK_IME_DIAG, 0, 0) == 1
         });
-        assert_eq!(send(q, MOCK_IME_DIAG, 2, 0), 0);
         assert_eq!(send(q, MOCK_IME_DIAG, 1, 0), 0);
 
-        send(q, MOCK_SUB_RENDER, 0, 0);
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert!(GetParent(wx).is_null() && GetParent(q).is_null());
+        assert!(rect(q).right > vx, "QQ must return on-screen after OneChat exit");
         drop(qq_proc);
         drop(wx_proc);
         fs::remove_file(qq).unwrap();
         let _ = fs::remove_file(exe.with_extension("json"));
-        println!("PASS: QQ Chromium TSF top-level activation, focus restore on minimize/activate/modal/pane click, and visible-before-WM_MOVE unpark");
+        println!("PASS: QQ NativeDock keeps top-level TSF active, parks off-screen on minimize/switch, and restores cleanly");
     });
 }
 
@@ -4739,30 +4700,35 @@ fn startup_auto_attach_policy_and_boundaries() {
         let config = exe.with_extension("json");
         let _ = fs::remove_file(&config);
 
-        // 1) 无配置（默认开启）手动打开：已有微信 + QQ 一次性自动接入，且 QQ 顶层 TSF 激活生效；
-        //    之后运行中再新开独立微信 + 手动弹出已接入微信，超过一个扫描周期仍保持独立不被吸回。
+        // 1) 无配置（默认开启）手动打开：微信嵌入 host，QQ 保持顶层走 NativeDock（active 在下方，非 active 屏外停靠）。
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let app = spawn(exe, "", label);
         let host = find(&app, w!("OneChat.Host"));
         wait_for("default auto-attach docks existing wx1 and qq", || {
             IsWindowVisible(host) != 0
                 && list_count(host) == 2
                 && GetAncestor(wx1, GA_ROOT) == host
-                && GetAncestor(q, GA_ROOT) == host
+                && GetParent(q).is_null()
+                && (rect(q).right <= vx || rect(q).top == send(host, QUERY_STATE, 6, 0) as i32 + {
+                    let mut tl = POINT { x: 0, y: 0 };
+                    ClientToScreen(host, &mut tl);
+                    tl.y
+                })
         });
-        assert_eq!(
-            send(q, MOCK_IME_DIAG, 0, 0),
-            1,
-            "startup auto-attach after ShowWindow must activate QQ top-level TSF"
-        );
+        let qq_idx = (0..2)
+            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == q as usize)
+            .unwrap();
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("selecting auto-docked QQ activates native top-level TSF", || {
+            send(q, MOCK_IME_DIAG, 0, 0) == 1
+        });
         assert_eq!(
             send(q, MOCK_IME_DIAG, 1, 0),
             0,
             "QQ must never receive bad WM_ACTIVATE while unfocused"
         );
 
-        let wx1_idx = (0..2)
-            .find(|&i| send(host, QUERY_STATE, 7, i as isize) == wx1 as usize)
-            .unwrap();
+        let wx1_idx = 1 - qq_idx;
         send(host, WM_APP + 4, wx1_idx, 0);
         send(host, WM_COMMAND, 108, 0);
         wait_for("wx1 manually detached", || GetParent(wx1).is_null());
@@ -4781,10 +4747,9 @@ fn startup_auto_attach_policy_and_boundaries() {
             GetParent(wx2).is_null(),
             "newly opened wx2 must stay independent after startup"
         );
-        assert_eq!(
-            GetAncestor(q, GA_ROOT),
-            host,
-            "QQ should stay attached"
+        assert!(
+            GetParent(q).is_null(),
+            "QQ must stay top-level under NativeDock"
         );
 
         // 2) 设置弹窗点击开关 22 直接关闭（无二次确认弹窗）并持久化 auto_attach_authorized: false。
@@ -9112,5 +9077,164 @@ fn isolated_desktop_disables_glass_and_switches_wechat_qq_cleanly() {
         let _ = fs::remove_file(&config);
         let _ = fs::remove_file(&qq);
         println!("PASS: isolated desktop disables glass host and cleanly handles WeChat/QQ/collapse/theme transitions");
+    });
+}
+
+#[test]
+fn mock_wecom() {
+    if std::env::current_exe().unwrap().file_name().unwrap() != "WXWork.exe" {
+        return;
+    }
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let inst = GetModuleHandleW(null());
+        let class = w!("WeWorkWindow");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(mock_proc),
+            hInstance: inst,
+            lpszClassName: class,
+            hbrBackground: GetStockObject(WHITE_BRUSH),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&wc), 0);
+        let dpi = GetDpiForSystem() as i32;
+        let hwnd = CreateWindowExW(
+            0,
+            class,
+            w!("企业微信"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            90,
+            90,
+            780 * dpi / 96,
+            520 * dpi / 96,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[test]
+fn native_dock_wecom_and_header_logo_add_layout() {
+    test_desktop("wecom-header-dock", |exe, mock, label| unsafe {
+        let qq = exe.with_file_name("QQ.exe");
+        let wecom = exe.with_file_name("WXWork.exe");
+        fs::copy(mock, &qq).unwrap();
+        fs::copy(mock, &wecom).unwrap();
+
+        let wx_proc = spawn(mock, "--exact mock_window", label);
+        let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
+        let qq_proc = spawn(&qq, "--exact mock_qq_single", label);
+        let mut q = null_mut();
+        wait_for("mock qq ready", || {
+            q = FindWindowW(w!("Chrome_WidgetWin_1"), w!("QQ"));
+            !q.is_null()
+        });
+        let wc_proc = spawn(&wecom, "--exact mock_wecom", label);
+        let mut wc = null_mut();
+        wait_for("mock wecom ready", || {
+            wc = FindWindowW(w!("WeWorkWindow"), w!("企业微信"));
+            !wc.is_null() && IsWindowVisible(wc) != 0
+        });
+        let orig_wc_rect = rect(wc);
+
+        let config = exe.with_file_name("OneChat.json");
+        fs::write(&config, r#"{"auto_attach_authorized":false}"#).unwrap();
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("OneChat.Host"));
+        wait_for("host discovers wx, qq, and wecom", || {
+            IsWindowVisible(host) != 0 && list_count(host) == 3
+        });
+
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let more_pt = hit_pt(host, 5, 0);
+        assert!(more_pt >= 0, "Logo Hit::More must exist");
+        let more_x = (more_pt & 0xffff) as i16 as i32;
+        assert!(more_x > 0 && more_x < px(40), "Hit::More must sit on top-left logo, got {more_x}");
+        let add_pt = hit_pt(host, 2, 0);
+        assert!(add_pt >= 0, "Hit::Add must exist");
+        let add_x = (add_pt & 0xffff) as i16 as i32;
+        let expected_add_cx = px(40 + 3 * 136 + 18);
+        assert!(
+            (add_x - expected_add_cx).abs() <= px(3),
+            "Hit::Add ({add_x}) must sit right after 3 tabs ({expected_add_cx})"
+        );
+
+        let same_rc = |a: RECT, b: RECT| {
+            (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+        };
+        let host_below_rect = |h: HWND| -> RECT {
+            let mut cr = RECT::default();
+            GetClientRect(h, &mut cr);
+            let top = send(h, QUERY_STATE, 6, 0) as i32;
+            let mut tl = POINT { x: 0, y: top };
+            let mut br = POINT { x: cr.right, y: cr.bottom };
+            ClientToScreen(h, &mut tl);
+            ClientToScreen(h, &mut br);
+            RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y }
+        };
+        let idx_of = |w: HWND| -> usize {
+            (0..3usize)
+                .find(|&i| send(host, QUERY_STATE, 7, i as isize) as HWND == w)
+                .unwrap()
+        };
+        let (wx_idx, qq_idx, wc_idx) = (idx_of(wx), idx_of(q), idx_of(wc));
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+
+        // 批量接入三端：企微与 QQ 均保持顶层无 SetParent，微信走容器嵌入。
+        send(host, WM_COMMAND, 109, 0);
+        wait_for("all three docked", || {
+            GetAncestor(wx, GA_ROOT) == host && GetParent(q).is_null() && GetParent(wc).is_null()
+        });
+
+        send(host, WM_APP + 4, wc_idx, 0);
+        wait_for("wecom aligned below header, qq parked offscreen", || {
+            IsWindowVisible(wc) != 0
+                && same_rc(rect(wc), host_below_rect(host))
+                && rect(q).right <= vx
+                && IsWindowVisible(GetParent(wx)) == 0
+        });
+
+        // 拖动宿主：企微实时同步跟随。
+        let hr = rect(host);
+        SetWindowPos(host, null_mut(), hr.left + 40, hr.top + 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        wait_for("wecom follows host move", || same_rc(rect(wc), host_below_rect(host)));
+
+        // 切到 QQ：企微隐藏停靠（不跳回原桌面位置），QQ 归位到宿主下方。
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("qq visible below header, wecom hidden-parked", || {
+            IsWindowVisible(wc) == 0 && same_rc(rect(q), host_below_rect(host))
+        });
+
+        // 切到微信：QQ 移至屏外停靠，企微保持隐藏停靠，微信可见。
+        send(host, WM_APP + 4, wx_idx, 0);
+        wait_for("wx visible, qq offscreen-parked, wecom hidden-parked", || {
+            in_host(host, wx) && IsWindowVisible(wc) == 0 && rect(q).right <= vx
+        });
+
+        // 退出恢复：三端全部无损恢复可见并回到原位置。
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        wait_for("wecom restored visible to original rect", || {
+            IsWindowVisible(wc) != 0 && same_rc(rect(wc), orig_wc_rect)
+        });
+        assert!(GetParent(wx).is_null() && GetParent(q).is_null() && GetParent(wc).is_null());
+        assert!(rect(q).right > vx);
+
+        drop(wc_proc);
+        drop(qq_proc);
+        drop(wx_proc);
+        let _ = fs::remove_file(&config);
+        let _ = fs::remove_file(&qq);
+        let _ = fs::remove_file(&wecom);
+        println!("PASS: WeCom+QQ NativeDock, header Logo/Add layout, host drag sync, clean switching, and exit restore");
     });
 }

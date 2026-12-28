@@ -384,7 +384,7 @@ impl App {
             }
             WM_TIMER if wp == FIT_TIMER => {
                 self.refit_embedded();
-                self.hide_qq_tabs();
+                self.hide_native_dock_tabs();
             }
             WM_TIMER if wp == notify::PULSE => {
                 self.pulse.tick();
@@ -401,7 +401,7 @@ impl App {
             WM_TIMER if wp == notify::TRAY_INPUT => {
                 if let Some(i) = self.native_click.poll(&self.clients, &self.tray_flash) {
                     let had_pending = self.clients[i].pending.is_some();
-                    self.clients[i].hide_qq_tab(&mut self.taskbar_badge, true);
+                    self.hide_native_dock_tabs();
                     self.show(Some(i));
                     if had_pending {
                         self.focus_unread(i, false);
@@ -426,17 +426,25 @@ impl App {
             notify::PULSE_STATE => {
                 return Some(self.pulse.state_bits() | ((self.total_unread() as isize) << 8));
             }
-            WM_TIMER if wp == QQ_PULSE_TIMER => self.run_qq_tsf_pulse(),
-            WM_TIMER if wp == QQ_CURTAIN_TIMER => self.clear_qq_curtain(),
-            QQ_TSF_PULSE => self.run_qq_tsf_pulse(),
-            WM_ACTIVATE if self.in_qq_pulse => return Some(0),
+            ui::SYNC_NATIVE_ZORDER => {
+                self.sync_native_dock_zorder();
+            }
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
-                self.clear_qq_curtain();
                 self.hover_card.hide();
                 self.deactivate_all();
                 return None;
             }
             WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE && (wp >> 16) == 0 => {
+                let kind = (wp & 0xffff) as u32;
+                if let Some(idx) = self.active_native_dock_index() {
+                    let activate = kind == WA_ACTIVE
+                        && !self.modal_open
+                        && !self.keyboard_focus
+                        && !primary_mouse_down();
+                    self.show_native_dock(idx, activate);
+                    self.redraw_host();
+                    return None;
+                }
                 if self.current().is_some_and(|c| c.parked())
                     && IsWindowVisible(w) != 0
                     && IsIconic(w) == 0
@@ -444,17 +452,12 @@ impl App {
                     self.layout_inner(false);
                 }
                 if self.focus_current_client(true) {
-                    self.schedule_qq_tsf_pulse();
                     return Some(0);
                 }
                 return None;
             }
-            WM_SETFOCUS if self.in_qq_pulse => return Some(0),
             WM_SETFOCUS => {
                 if self.focus_current_client(false) {
-                    if self.current().is_some_and(|c| c.qq_tsf_dirty()) {
-                        self.schedule_qq_tsf_pulse();
-                    }
                     return Some(0);
                 }
                 return None;
@@ -467,7 +470,11 @@ impl App {
                             && c.hwnd as usize == res.hwnd
                             && c.pid == res.pid
                             && c.generation == res.generation
-                            && c.embedded.as_ref().is_some_and(|e| e.pane as usize == res.pane)
+                            && (c
+                                .embedded
+                                .as_ref()
+                                .is_some_and(|e| e.pane as usize == res.pane)
+                                || (res.pane == 0 && c.native_dock.is_some()))
                             && c.valid()
                     }) {
                         let (c_changed, _) = c.set_badge(res.badge);
@@ -520,21 +527,29 @@ impl App {
             WM_SYSCOMMAND if (wp & 0xfff0) == SC_RESTORE as usize && IsIconic(w) != 0 => {
                 KillTimer(w, PARK_TIMER);
                 self.sync_surfaces_for_restore();
-                self.mark_host_reveal();
                 return None;
             }
-            CLIENT_EVENT if self.in_qq_pulse => return Some(0),
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
-                self.clear_qq_curtain();
                 self.resizing = true;
                 badge::set_paused(true);
                 KillTimer(w, FIT_TIMER);
             }
+            WM_WINDOWPOSCHANGED => {
+                let wp_info = &*(lp as *const WINDOWPOS);
+                if !self.syncing_from_native_dock {
+                    if (wp_info.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) {
+                        self.fit_native_dock();
+                    }
+                    if (wp_info.flags & SWP_NOZORDER) == 0 {
+                        self.sync_native_dock_zorder();
+                    }
+                }
+                return None;
+            }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                self.park_all_native_docks();
                 self.sync_badge_timer(IsWindowVisible(w) != 0, true, false);
-                self.clear_host_reveal();
-                self.clear_qq_curtain();
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
                 self.hover_card.hide();
@@ -542,13 +557,12 @@ impl App {
                     SetFocus(w);
                 }
                 self.deactivate_all();
-                // 延迟 220ms 离屏停靠，避免最小化动画首帧就抽走 QQ/微信画面造成白壳闪烁。
+                // 延迟 220ms 离屏停靠，避免最小化动画首帧就抽走微信画面造成白壳闪烁。
                 SetTimer(w, PARK_TIMER, 220, None);
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
                 self.sync_badge_timer(IsWindowVisible(w) != 0, false, false);
-                self.clear_qq_curtain();
                 KillTimer(w, PARK_TIMER);
                 self.expire_toast_if_due();
                 let restored = self.layout_inner(false);
@@ -556,19 +570,16 @@ impl App {
                     self.save_window_rect();
                     if (restored || GetFocus() == w) && (GetActiveWindow() == w || GetFocus() == w) {
                         self.focus_current_client(true);
-                        self.schedule_qq_tsf_pulse();
                     }
                 }
             }
             WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
-                self.clear_qq_curtain();
                 self.sync_client_positions();
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
+                self.park_all_native_docks();
                 self.sync_badge_timer(false, IsIconic(w) != 0, false);
-                self.clear_host_reveal();
-                self.clear_qq_curtain();
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.hover_card.hide();
@@ -598,6 +609,8 @@ impl App {
                 badge::set_paused(false);
                 self.save_window_rect();
                 self.layout_inner(false);
+                self.fit_native_dock();
+                self.sync_native_dock_zorder();
                 if let Some(c) = self.current() {
                     c.force_sync_screen_pos();
                 }
@@ -606,7 +619,6 @@ impl App {
                 self.layout_inner(false);
             }
             WM_DPICHANGED => {
-                self.clear_qq_curtain();
                 let r = *(lp as *const RECT);
                 SetWindowPos(
                     w,
@@ -629,8 +641,6 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE => {
-                self.clear_host_reveal();
-                self.clear_qq_curtain();
                 KillTimer(w, FAST_BADGE_TIMER);
                 KillTimer(w, FIT_TIMER);
                 self.save_window_rect();
@@ -793,7 +803,7 @@ impl App {
                     self.tray = added;
                     self.tray_v4 = v4;
                 }
-                self.hide_qq_tabs();
+                self.hide_native_dock_tabs();
                 self.native_tray.force_refresh();
                 self.native_tray.sync(
                     &self.clients,
@@ -808,8 +818,12 @@ impl App {
                 }
             }
             _ if m == self.shell && m != 0 && wp as u32 == HSHELL_WINDOWCREATED => {
-                if let Some(c) = self.clients.iter().find(|c| c.hwnd == lp as HWND) {
-                    c.hide_qq_tab(&mut self.taskbar_badge, true);
+                if self
+                    .clients
+                    .iter()
+                    .any(|c| c.native_dock.is_some() && c.hwnd == lp as HWND)
+                {
+                    self.taskbar_badge.set_tab(lp as HWND, false);
                 }
             }
             _ if m == self.shell && m != 0 && wp as u32 == (HSHELL_REDRAW | HSHELL_HIGHBIT) => {

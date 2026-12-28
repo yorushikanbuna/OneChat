@@ -12,16 +12,15 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use self::embed::PostAttachSync;
-
 pub use avatar::Avatar;
 pub(crate) use avatar::{detect_wechat_rail_avatar_rect, extract_avatar};
 pub use discover::{discover, discover_qq_classic_count, parse_account_name};
+pub(crate) use embed::restore_placement;
 pub use embed::nc_insets;
 pub(crate) use ocr::parse_wechat_ocr_row;
 pub use overlays::{
     disable_window_ime_tsf, set_pane_client_drag, set_pane_glass, set_pane_modal_open,
-    set_pane_theme, ScreenCurtain,
+    set_pane_theme,
 };
 pub use uia::account_worker;
 pub(crate) use uia::{format_qq_preview_parts, parse_wechat_cell_preview};
@@ -37,14 +36,6 @@ pub fn cancel_focus_unread() -> u64 {
 
 fn focus_gen_active(expected: u64) -> bool {
     FOCUS_CANCEL_GEN.load(Ordering::SeqCst) == expected
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QqPulseOutcome {
-    NotNeeded,
-    Busy,
-    Pulsed,
-    Skipped,
 }
 
 pub fn next_client_id() -> u64 {
@@ -77,7 +68,7 @@ pub enum SurfaceSync {
 
 impl Kind {
     pub fn can_embed(self) -> bool {
-        self != Self::WeCom
+        self == Self::WeChat
     }
 
     pub fn label(self) -> &'static str {
@@ -148,11 +139,23 @@ pub struct Client {
     pub pending: Option<Instant>,
     pub failed: Option<&'static str>,
     pub embedded: Option<Embedded>,
+    pub native_dock: Option<NativeDock>,
     pub unread_preview: Option<UnreadPreview>,
     pub preview_probe_at: Option<Instant>,
     pub preview_sig: Option<(u32, u32, bool, bool)>,
     pub preview_empty_retries: u8,
     pub last_notified_preview: Option<(String, String)>,
+}
+
+pub struct NativeDock {
+    pub placement: WINDOWPLACEMENT,
+    pub orig_exstyle: u32,
+    pub was_visible: bool,
+    pub parked: bool,
+    pub hidden_by_close: bool,
+    pub last_badge_sample: Option<Instant>,
+    pub self_move_until: Option<Instant>,
+    pub self_hide_until: Option<Instant>,
 }
 
 pub struct Embedded {
@@ -163,7 +166,6 @@ pub struct Embedded {
     pub parked: bool,
     pub hidden_by_close: bool,
     pub last_badge_sample: Option<Instant>,
-    gpu_child_missing_since: Option<(Instant, u8)>,
     pub attached_at: u64,
     orig_parent: HWND,
     was_visible: bool,
@@ -171,11 +173,6 @@ pub struct Embedded {
     style: u32,
     exstyle: u32,
     last_screen_pos: Cell<Option<(i32, i32)>>,
-    // 首次接入后同步状态机：同尺寸再接入时通过真实异步 1px 宽扰动再恢复，
-    // 迫使 Chromium/Electron 产生真实不同宽度的 resize 并重建跨进程 DComp/Viz 表面，避免白屏。
-    post_attach_sync: Cell<PostAttachSync>,
-    qq_tsf_dirty: Cell<bool>,
-    qq_has_been_selected: Cell<bool>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -194,15 +191,41 @@ impl Client {
             self.note.clone()
         }
     }
+    pub fn is_docked(&self) -> bool {
+        self.embedded.is_some() || self.native_dock.is_some()
+    }
+    pub fn parked(&self) -> bool {
+        self.embedded
+            .as_ref()
+            .is_some_and(|e| e.parked)
+            || self.native_dock.as_ref().is_some_and(|d| d.parked)
+    }
+    pub fn hidden_by_close(&self) -> bool {
+        self.embedded
+            .as_ref()
+            .is_some_and(|e| e.hidden_by_close)
+            || self.native_dock.as_ref().is_some_and(|d| d.hidden_by_close)
+    }
+    pub fn set_hidden_by_close(&mut self, hidden: bool) {
+        if let Some(e) = &mut self.embedded {
+            e.hidden_by_close = hidden;
+            if hidden {
+                e.last_screen_pos.set(None);
+            }
+        }
+        if let Some(d) = &mut self.native_dock {
+            d.hidden_by_close = hidden;
+        }
+    }
     pub fn unread_count(&self) -> u32 {
-        if self.embedded.is_some() {
+        if self.is_docked() {
             self.count.max(self.badge_count)
         } else {
             0
         }
     }
     pub fn unread(&self) -> bool {
-        self.embedded.is_some()
+        self.is_docked()
             && (self.unread_count() > 0 || self.flash || self.badge || self.tray_flash)
     }
     pub fn effective_unread_count(&self) -> u32 {
@@ -217,7 +240,7 @@ impl Client {
         }
     }
     pub fn notify(&mut self) {
-        if self.embedded.is_some() {
+        if self.is_docked() {
             self.pending = Some(Instant::now());
             if self.kind == Kind::Qq {
                 self.preview_probe_at = None;

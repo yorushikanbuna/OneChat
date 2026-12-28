@@ -102,6 +102,14 @@ unsafe fn client_has_active_popup_or_menu(client_hwnd: HWND, client_pid: u32) ->
         if pid != p.pid {
             return 1;
         }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32);
+        if n > 0 {
+            let cls = String::from_utf16_lossy(&class[..n as usize]);
+            if matches!(cls.as_str(), "TitleBarWindow" | "PerryShadowWnd") {
+                return 1;
+            }
+        }
         let style = GetWindowLongW(w, GWL_STYLE) as u32;
         let has_owner = !GetWindow(w, GW_OWNER).is_null();
         if !has_owner && (style & WS_POPUP) == 0 {
@@ -193,12 +201,13 @@ unsafe extern "system" fn keyboard_guard_hook(code: i32, wp: usize, lp: isize) -
         let action = APP.with(|cell| {
             let state = cell.try_borrow().ok()?;
             let app = state.as_ref()?;
-            let fg_is_host = GetForegroundWindow() == app.host;
-            if !fg_is_host || app.modal_open {
+            let fg = GetForegroundWindow();
+            let fg_is_onechat = fg == app.host || app.is_active_native_dock_window(fg);
+            if !fg_is_onechat || app.modal_open {
                 return None;
             }
             let active_client = app.current().filter(|c| {
-                c.embedded.is_some()
+                c.is_docked()
                     && c.valid()
                     && !c.parked()
                     && !c.hidden_by_close()
@@ -212,27 +221,30 @@ unsafe extern "system" fn keyboard_guard_hook(code: i32, wp: usize, lp: isize) -
                     ctrl,
                     other_mod,
                     injected,
-                    fg_is_host,
+                    fg_is_onechat,
                     app.modal_open,
                     active_client.is_some(),
                     app.visible_indices().len(),
                 )?;
                 return Some((app.host, QUICK_SWITCH_ACCOUNT, idx));
             }
+            let c = active_client?;
+            if c.kind == Kind::WeCom {
+                return None;
+            }
             if !should_intercept_esc(
                 kb.vkCode,
                 true,
                 injected,
                 ctrl || other_mod,
-                fg_is_host,
+                fg_is_onechat,
                 app.modal_open,
                 app.keyboard_focus,
-                active_client.is_some(),
+                true,
                 false,
             ) {
                 return None;
             }
-            let c = active_client?;
             if client_has_active_popup_or_menu(c.hwnd, c.pid) {
                 return None;
             }
@@ -287,6 +299,22 @@ unsafe extern "system" fn client_win_event(
             | EVENT_OBJECT_LOCATIONCHANGE
     ) && (object != OBJID_WINDOW || child != 0)
     {
+        return;
+    }
+    if APP.with(|cell| {
+        let Ok(state) = cell.try_borrow() else { return false };
+        if let Some(app) = state.as_ref().filter(|app| app.has_native_dock_window(w)) {
+            if event == EVENT_OBJECT_LOCATIONCHANGE
+                && !primary_mouse_down()
+                && IsZoomed(w) == 0
+            {
+                return true;
+            }
+            PostMessageW(app.host, CLIENT_EVENT, event as _, w as _);
+            return true;
+        }
+        false
+    }) {
         return;
     }
     if event == EVENT_OBJECT_LOCATIONCHANGE
@@ -501,6 +529,7 @@ unsafe fn run() {
         EVENT_SYSTEM_MINIMIZEEND,
         EVENT_SYSTEM_MINIMIZESTART,
         EVENT_SYSTEM_MOVESIZESTART,
+        EVENT_SYSTEM_MOVESIZEEND,
         EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_OBJECT_NAMECHANGE,
         EVENT_OBJECT_HIDE,
@@ -528,7 +557,7 @@ unsafe fn run() {
                         let ids: Vec<u64> = app
                             .clients
                             .iter()
-                            .filter(|c| c.kind.can_embed() && c.embedded.is_none())
+                            .filter(|c| !c.is_docked())
                             .map(|c| c.id)
                             .collect();
                         if !ids.is_empty() {

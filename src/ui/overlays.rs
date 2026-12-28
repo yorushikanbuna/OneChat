@@ -16,6 +16,10 @@ thread_local! {
     static ACTIVE_SCRIM: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+pub(crate) fn active_scrim_hwnd() -> HWND {
+    ACTIVE_SCRIM.with(|c| c.get() as HWND)
+}
+
 fn scrim_alpha(dark: bool) -> u8 {
     if dark { 0x7A } else { 0x47 }
 }
@@ -136,7 +140,7 @@ impl Scrim {
             pressed: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut *state as *mut ScrimState) as isize);
-        ACTIVE_SCRIM.with(|c| c.set(1));
+        ACTIVE_SCRIM.with(|c| c.set(hwnd as usize));
         Self {
             hwnd,
             state: Some(state),
@@ -157,6 +161,10 @@ impl Scrim {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
         ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        let owner = GetWindow(self.hwnd, GW_OWNER);
+        if !owner.is_null() {
+            PostMessageW(owner, SYNC_NATIVE_ZORDER, 0, 0);
+        }
     }
 
     pub(crate) unsafe fn set_dark(&mut self, dark: bool) {
@@ -504,7 +512,31 @@ pub unsafe fn show_popover_sized(
         if side_anchor {
             (br.right + gap, br.top, POINT { x: br.right, y: br.top })
         } else {
-            (br.left, br.top - ph - gap, POINT { x: br.left, y: br.top })
+            let mon = MonitorFromRect(&br, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let work = if GetMonitorInfoW(mon, &mut info) != 0 {
+                info.rcWork
+            } else {
+                RECT {
+                    left: i32::MIN / 2,
+                    top: i32::MIN / 2,
+                    right: i32::MAX / 2,
+                    bottom: i32::MAX / 2,
+                }
+            };
+            let above_y = br.top - ph - gap;
+            let below_y = br.bottom + scale(4, dpi);
+            let y = if above_y < work.top && below_y + ph <= work.bottom {
+                below_y
+            } else if above_y < work.top {
+                below_y
+            } else {
+                above_y
+            };
+            (br.left, y, POINT { x: br.left, y: br.top })
         }
     } else {
         let mut pt = POINT::default();
@@ -540,6 +572,7 @@ pub unsafe fn show_popover_sized(
     SetWindowLongPtrW(pop, GWLP_USERDATA, (&mut state as *mut PopoverState) as isize);
     apply_rounded_window(pop, dark, palette(dark));
     ShowWindow(pop, SW_SHOW);
+    PostMessageW(host, SYNC_NATIVE_ZORDER, 0, 0);
     SetForegroundWindow(pop);
     SetFocus(pop);
     let mut msg = MSG::default();

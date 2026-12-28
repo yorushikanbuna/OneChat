@@ -1,5 +1,5 @@
 use super::*;
-use super::super::embed::{pack_screen_point, should_unpark_on_missing_gpu_child, GPU_MISSING_DEBOUNCE_MS};
+use super::super::embed::pack_screen_point;
 use super::super::overlays::{
     should_focus_on_pane_click, take_matching_synth_click_at, SYNTH_CLICK, SYNTH_CLICK_TTL_MS,
 };
@@ -158,7 +158,7 @@ fn unread_preview_parsers() {
 static CLICK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
-fn pane_focus_gpu_debounce_and_post_click_release_guards() {
+fn pane_focus_and_post_click_release_guards() {
     let _serial = CLICK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 焦点已在子窗、等于 child、模态打开或拖动期间均不抢焦；正常点击首次获焦仍放行。
     assert!(should_focus_on_pane_click(false, false, false, false));
@@ -166,25 +166,6 @@ fn pane_focus_gpu_debounce_and_post_click_release_guards() {
     assert!(!should_focus_on_pane_click(false, false, false, true));
     assert!(!should_focus_on_pane_click(true, false, false, false));
     assert!(!should_focus_on_pane_click(false, true, false, false));
-
-    // GPU 子窗短暂消失防抖：连续 3 次或 >=1.5s 才允许解除 park。
-    let t0 = Instant::now();
-    let mut state = None;
-    assert!(!should_unpark_on_missing_gpu_child(&mut state, t0));
-    assert!(!should_unpark_on_missing_gpu_child(
-        &mut state,
-        t0 + Duration::from_millis(450)
-    ));
-    assert!(should_unpark_on_missing_gpu_child(
-        &mut state,
-        t0 + Duration::from_millis(900)
-    ));
-    let mut state2 = None;
-    assert!(!should_unpark_on_missing_gpu_child(&mut state2, t0));
-    assert!(should_unpark_on_missing_gpu_child(
-        &mut state2,
-        t0 + Duration::from_millis(GPU_MISSING_DEBOUNCE_MS)
-    ));
 
     // post_client_click 投递 WM_LBUTTONUP 前五项复查及 DOWN 后配对释放决策。
     assert!(allow_post_click_release(true, true, true, true, true));
