@@ -30,7 +30,7 @@ const GITHUB_EXPANDED_ASSETS_BASE: &str =
     "https://github.com/Oct1AtJoe/FocusWindow/releases/expanded_assets";
 pub const UPDATE_EVENT: u32 = WM_APP + 21;
 
-const ASSET_NAME: &str = "FocusWindow.exe";
+const ASSET_NAME: &str = "OneChat.exe";
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const PROGRESS_STEP_BYTES: u64 = 64 * 1024;
 const PROGRESS_INTERVAL_MS: u64 = 80;
@@ -178,7 +178,7 @@ impl fmt::Display for UpdateError {
             Self::Network(msg) => write!(f, "网络请求失败：{msg}"),
             Self::Timeout => write!(f, "连接超时，请检查网络或代理设置"),
             Self::RateLimited => write!(f, "GitHub API 访问受限，请稍后再试或前往发布页"),
-            Self::NoWindowsAsset => write!(f, "未在最新版本中找到 FocusWindow.exe"),
+            Self::NoWindowsAsset => write!(f, "未在最新版本中找到 OneChat.exe"),
             Self::InvalidResponse(msg) => write!(f, "版本信息解析失败：{msg}"),
             Self::ReadOnlyDir(msg) => write!(f, "{msg}"),
             Self::Cancelled => write!(f, "已取消下载"),
@@ -509,7 +509,7 @@ pub fn validate_pe64(path: &Path) -> Result<(), UpdateError> {
 pub fn check_dir_writable(dir: &Path) -> Result<(), UpdateError> {
     let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let probe = dir.join(format!(".focuswindow_write_test_{pid}_{seq}.tmp"));
+    let probe = dir.join(format!(".onechat_write_test_{pid}_{seq}.tmp"));
     let write_res = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -613,7 +613,7 @@ unsafe fn open_winhttp_request(
     follow_redirects: bool,
 ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u32), UpdateError> {
     let parsed = crack_url(url)?;
-    let agent = wide(&format!("FocusWindow/{CURRENT_VERSION}"));
+    let agent = wide(&format!("OneChat/{CURRENT_VERSION}"));
     let session = WinHttpHandle(WinHttpOpen(
         agent.as_ptr(),
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -793,7 +793,7 @@ fn find_sha256_in_fragment(fragment: &str) -> Option<String> {
     None
 }
 
-/// 从 GitHub `releases/expanded_assets/<tag>` HTML 片段中精准匹配 `FocusWindow.exe`
+/// 从 GitHub `releases/expanded_assets/<tag>` HTML 片段中精准匹配 `OneChat.exe`
 /// 下载链接，并在同一资产项范围内提取对应的 `sha256:<64 hex>`（防止多资产串用）。
 fn parse_expanded_assets_html(
     html: &str,
@@ -993,7 +993,7 @@ where
     F: FnMut(u64, u64),
 {
     check_dir_writable(exe_dir)?;
-    let staged = exe_dir.join("FocusWindow.exe.new");
+    let staged = exe_dir.join("OneChat.exe.new");
     let _ = fs::remove_file(&staged);
     let res = download_to_path(info, &staged, cancel, &mut on_progress);
     if res.is_err() {
@@ -1108,7 +1108,7 @@ pub fn old_exe_path(current_exe: &Path) -> PathBuf {
     let mut name = current_exe
         .file_name()
         .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "FocusWindow.exe".into());
+        .unwrap_or_else(|| "OneChat.exe".into());
     name.push(".old");
     current_exe.with_file_name(name)
 }
@@ -1137,7 +1137,7 @@ pub fn replace_exe_files(current_exe: &Path, new_exe: &Path) -> Result<PathBuf, 
             let suffix = if rollback.is_ok() {
                 "已自动恢复原程序"
             } else {
-                "原程序恢复失败，请手动将 .old 改回 FocusWindow.exe"
+                "原程序恢复失败，请手动将 .old 改回 OneChat.exe"
             };
             return Err(UpdateError::ReplaceFailed(format!(
                 "替换新版本失败 (错误码 {code})，{suffix}"
@@ -1293,7 +1293,7 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let seq = WRITE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "focuswindow_updater_{tag}_{}_{seq}",
+            "onechat_updater_{tag}_{}_{seq}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -1343,7 +1343,7 @@ mod tests {
                 "body": "notes",
                 "assets": [
                     {{"name": "FocusWindow-macOS.dmg", "browser_download_url": "https://example.com/mac.dmg", "size": 100}},
-                    {{"name": "FocusWindow.exe", "browser_download_url": "https://example.com/FocusWindow.exe", "size": 4096, "digest": "sha256:{valid_hash}"}}
+                    {{"name": "OneChat.exe", "browser_download_url": "https://example.com/OneChat.exe", "size": 4096, "digest": "sha256:{valid_hash}"}}
                 ]
             }}"#
         );
@@ -1365,7 +1365,7 @@ mod tests {
             CheckOutcome::UpToDate { .. }
         ));
 
-        // 缺少 FocusWindow.exe -> NoWindowsAsset
+        // 缺少 OneChat.exe -> NoWindowsAsset
         let no_win = r#"{"tag_name":"v1.4.0","assets":[{"name":"mac.dmg","browser_download_url":"https://x","size":1}]}"#;
         assert_eq!(
             parse_release_json(no_win.as_bytes(), "1.2.0", None),
@@ -1420,7 +1420,7 @@ mod tests {
         ];
         let encoded = format_reattach_arg(&targets);
         let parsed = parse_startup_args(vec![
-            "FocusWindow.exe".into(),
+            "OneChat.exe".into(),
             "--updated-from".into(),
             "777".into(),
             "--reattach".into(),
@@ -1458,11 +1458,11 @@ mod tests {
     #[test]
     fn replace_exe_files_replaces_and_rolls_back_on_second_step_failure() {
         let dir = temp_dir("replace");
-        let cur = dir.join("FocusWindow.exe");
-        let new_file = dir.join("FocusWindow.exe.new");
+        let cur = dir.join("OneChat.exe");
+        let new_file = dir.join("OneChat.exe.new");
         let old_file = old_exe_path(&cur);
 
-        // 1) Step 2 失败（.new 缺失）时必须把 .old 回滚回 FocusWindow.exe
+        // 1) Step 2 失败（.new 缺失）时必须把 .old 回滚回 OneChat.exe
         fs::write(&cur, b"ORIGINAL-V1").unwrap();
         let err = replace_exe_files(&cur, &new_file).unwrap_err();
         assert!(matches!(err, UpdateError::ReplaceFailed(_)));
@@ -1491,7 +1491,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let expected_ua = format!("FocusWindow/{CURRENT_VERSION}");
+        let expected_ua = format!("OneChat/{CURRENT_VERSION}");
 
         let server_payload = payload.clone();
         let server_hash = good_hash.clone();
@@ -1534,7 +1534,7 @@ mod tests {
                         let _ = stream.write_all(resp.as_bytes());
                     } else {
                         let json = format!(
-                            r#"{{"tag_name":"v1.3.0","html_url":"https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.0","body":"ok","assets":[{{"name":"FocusWindow.exe","browser_download_url":"http://127.0.0.1:{port}/download/FocusWindow.exe","size":{payload_len},"digest":"sha256:{server_hash}"}}]}}"#
+                            r#"{{"tag_name":"v1.3.0","html_url":"https://github.com/Oct1AtJoe/FocusWindow/releases/tag/v1.3.0","body":"ok","assets":[{{"name":"OneChat.exe","browser_download_url":"http://127.0.0.1:{port}/download/OneChat.exe","size":{payload_len},"digest":"sha256:{server_hash}"}}]}}"#
                         );
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nETag: \"v130-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1546,7 +1546,7 @@ mod tests {
                 } else if path == "/rate-limit" {
                     let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = stream.write_all(resp.as_bytes());
-                } else if path == "/download/FocusWindow.exe" {
+                } else if path == "/download/OneChat.exe" {
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         server_payload.len()
@@ -1607,14 +1607,14 @@ mod tests {
         bad_info.sha256 = Some("0".repeat(64));
         let err = download_and_verify(&bad_info, &dir, &cancel, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdateError::HashMismatch { .. }));
-        assert!(!dir.join("FocusWindow.exe.new").exists());
+        assert!(!dir.join("OneChat.exe.new").exists());
 
         // 6) 文件大小不匹配必须拒绝并清理 .new
         let mut bad_size = info.clone();
         bad_size.asset_size = payload_len as u64 + 10;
         let err = download_and_verify(&bad_size, &dir, &cancel, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdateError::SizeMismatch { .. }));
-        assert!(!dir.join("FocusWindow.exe.new").exists());
+        assert!(!dir.join("OneChat.exe.new").exists());
 
         // 7) 下载过程中通过 AtomicBool 取消必须清理 .new
         let cancel_mid = AtomicBool::new(false);
@@ -1625,7 +1625,7 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, UpdateError::Cancelled);
-        assert!(!dir.join("FocusWindow.exe.new").exists());
+        assert!(!dir.join("OneChat.exe.new").exists());
 
         // 8) 非 PE64 响应即使大小/哈希匹配也必须被拒绝并清理 .new
         let bogus_hash = sha256_bytes(&vec![b'X'; 128]).unwrap();
@@ -1637,7 +1637,7 @@ mod tests {
         };
         let err = download_and_verify(&bad_pe, &dir, &cancel, |_, _| {}).unwrap_err();
         assert!(matches!(err, UpdateError::InvalidPe64(_)));
-        assert!(!dir.join("FocusWindow.exe.new").exists());
+        assert!(!dir.join("OneChat.exe.new").exists());
 
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);
@@ -1661,7 +1661,7 @@ mod tests {
         let mac_hash = "1".repeat(64);
         let win_hash = "a".repeat(64);
 
-        // 多资产：macOS 在前、FocusWindow.exe 在后（含绝对 URL），精准取 FocusWindow.exe 摘要
+        // 多资产：macOS 在前、OneChat.exe 在后（含绝对 URL），精准取 OneChat.exe 摘要
         let html = format!(
             r#"<ul>
                 <li class="Box-row">
@@ -1669,23 +1669,23 @@ mod tests {
                     <clipboard-copy value="sha256:{mac_hash}" aria-label="Copy to clipboard digest for FocusWindow-macOS.zip"></clipboard-copy>
                 </li>
                 <li class="Box-row">
-                    <a href="https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe">win</a>
-                    <clipboard-copy value="sha256:{win_hash}" aria-label="Copy to clipboard digest for FocusWindow.exe"></clipboard-copy>
+                    <a href="https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe">win</a>
+                    <clipboard-copy value="sha256:{win_hash}" aria-label="Copy to clipboard digest for OneChat.exe"></clipboard-copy>
                 </li>
             </ul>"#
         );
         let (url, sha) = parse_expanded_assets_html(&html, "v1.3.0", "https://github.com").unwrap();
         assert_eq!(
             url,
-            "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe"
+            "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe"
         );
         assert_eq!(sha.as_deref(), Some(win_hash.as_str()));
 
-        // FocusWindow.exe 无 sha256 但紧随其后的 macOS 资产有 sha256：绝不串用
+        // OneChat.exe 无 sha256 但紧随其后的 macOS 资产有 sha256：绝不串用
         let html_no_win_hash = format!(
             r#"<ul>
                 <li class="Box-row">
-                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe">win</a>
+                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe">win</a>
                 </li>
                 <li class="Box-row">
                     <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow-macOS.zip">mac</a>
@@ -1697,12 +1697,12 @@ mod tests {
             parse_expanded_assets_html(&html_no_win_hash, "v1.3.0", "https://github.com").unwrap();
         assert_eq!(
             url,
-            "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe"
+            "https://github.com/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe"
         );
         assert_eq!(sha, None);
 
-        // 仅含 .sha256 后缀文件时不得误判为 FocusWindow.exe
-        let html_only_sig = r#"<ul><li><a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe.sha256">sig</a></li></ul>"#;
+        // 仅含 .sha256 后缀文件时不得误判为 OneChat.exe
+        let html_only_sig = r#"<ul><li><a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe.sha256">sig</a></li></ul>"#;
         assert_eq!(
             parse_expanded_assets_html(html_only_sig, "v1.3.0", "https://github.com"),
             Err(UpdateError::NoWindowsAsset)
@@ -1720,7 +1720,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let expected_ua = format!("FocusWindow/{CURRENT_VERSION}");
+        let expected_ua = format!("OneChat/{CURRENT_VERSION}");
 
         let api_hits = Arc::new(AtomicUsize::new(0));
         let expanded_hits = Arc::new(AtomicUsize::new(0));
@@ -1798,8 +1798,8 @@ mod tests {
                                     <clipboard-copy value="sha256:{server_mac_hash}" aria-label="Copy to clipboard digest for FocusWindow-macOS.zip"></clipboard-copy>
                                 </li>
                                 <li class="Box-row">
-                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe">FocusWindow.exe</a>
-                                    <clipboard-copy value="sha256:{server_win_hash}" aria-label="Copy to clipboard digest for FocusWindow.exe"></clipboard-copy>
+                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe">OneChat.exe</a>
+                                    <clipboard-copy value="sha256:{server_win_hash}" aria-label="Copy to clipboard digest for OneChat.exe"></clipboard-copy>
                                 </li>
                             </ul>"#
                         );
@@ -1815,7 +1815,7 @@ mod tests {
                         let html = format!(
                             r#"<ul>
                                 <li class="Box-row">
-                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow.exe">FocusWindow.exe</a>
+                                    <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/OneChat.exe">OneChat.exe</a>
                                 </li>
                                 <li class="Box-row">
                                     <a href="/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow-macOS.zip">FocusWindow-macOS.zip</a>
@@ -1830,8 +1830,8 @@ mod tests {
                         )
                         .into_bytes()
                     }
-                    "/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe"
-                    | "/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow.exe" => {
+                    "/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe"
+                    | "/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/OneChat.exe" => {
                         let mut out = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             server_payload.len()
@@ -1889,7 +1889,7 @@ mod tests {
         assert_eq!(api_hits.load(Ordering::SeqCst), 0);
         assert_eq!(expanded_hits.load(Ordering::SeqCst), 0);
 
-        // 3) 新版本 v1.3.0 + API 403 -> 自动降级 expanded_assets，精准提取 FocusWindow.exe 的 URL 与 sha256
+        // 3) 新版本 v1.3.0 + API 403 -> 自动降级 expanded_assets，精准提取 OneChat.exe 的 URL 与 sha256
         let info_v130 = match check_release_via_redirect(
             &format!("{origin}/latest-v130"),
             &api_base,
@@ -1912,7 +1912,7 @@ mod tests {
         );
         assert_eq!(
             info_v130.download_url,
-            format!("{origin}/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/FocusWindow.exe")
+            format!("{origin}/Oct1AtJoe/FocusWindow/releases/download/v1.3.0/OneChat.exe")
         );
         assert_eq!(info_v130.asset_size, 0);
         assert_eq!(info_v130.sha256.as_deref(), Some(win_hash.as_str()));
@@ -1922,7 +1922,7 @@ mod tests {
         let staged = download_and_verify(&info_v130, &dir, &cancel, |_, _| {}).unwrap();
         assert_eq!(fs::read(&staged).unwrap(), payload);
 
-        // 4) expanded_assets 不含 FocusWindow.exe sha256 但含下载链接 -> 仍可用（sha256: None, size: 0），且不串用另一资产 sha256
+        // 4) expanded_assets 不含 OneChat.exe sha256 但含下载链接 -> 仍可用（sha256: None, size: 0），且不串用另一资产 sha256
         let info_v140 = match check_release_via_redirect(
             &format!("{origin}/latest-v140"),
             &api_base,
@@ -1942,7 +1942,7 @@ mod tests {
         assert_eq!(info_v140.sha256, None);
         assert_eq!(
             info_v140.download_url,
-            format!("{origin}/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/FocusWindow.exe")
+            format!("{origin}/Oct1AtJoe/FocusWindow/releases/download/v1.4.0/OneChat.exe")
         );
 
         let staged_v140 = download_and_verify(&info_v140, &dir, &cancel, |_, _| {}).unwrap();

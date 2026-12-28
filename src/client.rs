@@ -199,7 +199,7 @@ pub enum QqPulseOutcome {
     Skipped,
 }
 
-const CURTAIN_CLASS: *const u16 = w!("FocusWindow.Curtain");
+const CURTAIN_CLASS: *const u16 = w!("OneChat.Curtain");
 
 struct CurtainPaint {
     dc: HDC,
@@ -337,10 +337,10 @@ impl Drop for ScreenCurtain {
         }
     }
 }
-const OVERLAY_CLASS: *const u16 = w!("FocusWindow.CloseOverlay");
-const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
-const OVERLAY_LAYERED_PROP: *const u16 = w!("FocusWindow.CloseOverlayLayered");
-const EDGE_OVERLAY_CLASS: *const u16 = w!("FocusWindow.EdgeOverlay");
+const OVERLAY_CLASS: *const u16 = w!("OneChat.CloseOverlay");
+const OVERLAY_HOST_PROP: *const u16 = w!("OneChat.CloseOverlayHost");
+const OVERLAY_LAYERED_PROP: *const u16 = w!("OneChat.CloseOverlayLayered");
+const EDGE_OVERLAY_CLASS: *const u16 = w!("OneChat.EdgeOverlay");
 const EDGE_BORDER_DIP: i32 = 6;
 const EDGE_CORNER_DIP: i32 = 12;
 
@@ -492,7 +492,7 @@ unsafe extern "system" fn close_overlay_proc(w: HWND, m: u32, wp: usize, lp: isi
             DefWindowProcW(w, m, wp, lp)
         }
         WM_LBUTTONUP => {
-            // 命中微信自带 × 区域：仅通知宿主自身收至 Focus 托盘，绝不把点击透传给微信。
+            // 命中微信自带 × 区域：仅通知宿主自身收至 OneChat 托盘，绝不把点击透传给微信。
             let host = GetPropW(w, OVERLAY_HOST_PROP) as HWND;
             if !host.is_null() && IsWindow(host) != 0 {
                 PostMessageW(host, WM_CLOSE, 0, 0);
@@ -667,11 +667,11 @@ unsafe fn find_child_class(pane: HWND, wanted: &str) -> HWND {
 }
 
 unsafe fn find_close_overlay(pane: HWND) -> HWND {
-    find_child_class(pane, "FocusWindow.CloseOverlay")
+    find_child_class(pane, "OneChat.CloseOverlay")
 }
 
 unsafe fn find_edge_overlay(pane: HWND) -> HWND {
-    find_child_class(pane, "FocusWindow.EdgeOverlay")
+    find_child_class(pane, "OneChat.EdgeOverlay")
 }
 
 // 取 pane 下真正的客户端子窗（跳过关闭覆盖窗），供点击聚焦判断使用。
@@ -682,7 +682,7 @@ unsafe fn pane_client_child(pane: HWND) -> HWND {
         let n = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32);
         if n > 0 {
             let name = String::from_utf16_lossy(&class[..n as usize]);
-            if name != "FocusWindow.CloseOverlay" && name != "FocusWindow.EdgeOverlay" {
+            if name != "OneChat.CloseOverlay" && name != "OneChat.EdgeOverlay" {
                 return child;
             }
         }
@@ -806,7 +806,7 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
 
 unsafe fn ensure_pane_class() -> *const u16 {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
-    let cls = w!("FocusWindow.Pane");
+    let cls = w!("OneChat.Pane");
     REGISTERED.call_once(|| {
         let wc = WNDCLASSW {
             hInstance: GetModuleHandleW(null()),
@@ -1713,7 +1713,7 @@ impl Client {
         // Chromium (QQ NT) 仅对顶层窗口处理 WM_ACTIVATE；接入加上 WS_CHILD 后再发会被忽略。
         // 趁 QQ 仍是顶层窗口且宿主（或其弹窗）持有前台时，借助临时 AttachThreadInput + SetActiveWindow
         // 同步完成一次真实顶层激活（此时 GetActiveWindow() == w），使 InputMethodWinTSF::OnFocus 恢复。
-        let mut already_active_before_attach = false;
+        let mut top_activated = false;
         let prev_fg = if self.kind == Kind::Qq
             && IsWindowVisible(host) != 0
             && IsIconic(host) == 0
@@ -1725,7 +1725,7 @@ impl Client {
                 ..Default::default()
             };
             let already_active = GetGUIThreadInfo(tid, &mut info) != 0 && info.hwndActive == w;
-            already_active_before_attach = already_active;
+            top_activated = already_active;
             let fg = GetForegroundWindow();
             let active = GetActiveWindow();
             let host_owns_fg = fg.is_null()
@@ -1737,7 +1737,8 @@ impl Client {
                 let attached = tid != 0 && tid != cur_tid && AttachThreadInput(cur_tid, tid, 1) != 0;
                 if attached || tid == cur_tid {
                     SetActiveWindow(w);
-                    if GetFocus() != w {
+                    top_activated = GetActiveWindow() == w;
+                    if top_activated && GetFocus() != w {
                         SetFocus(w);
                     }
                     if attached {
@@ -1799,8 +1800,7 @@ impl Client {
                 saved.attached_at = GetTickCount64();
                 saved.edge_overlay = create_edge_overlay(pane);
                 saved.overlay = create_close_overlay(pane, host);
-                let activated_top_level = prev_fg.is_some() || already_active_before_attach;
-                saved.qq_tsf_dirty.set(self.kind == Kind::Qq && !activated_top_level);
+                saved.qq_tsf_dirty.set(self.kind == Kind::Qq && !top_activated);
                 self.generation = next_generation();
                 self.failed = None;
                 self.embedded = Some(saved);
@@ -2695,7 +2695,6 @@ impl Client {
         if e.parked
             || e.hidden_by_close
             || !self.valid()
-            || IsHungAppWindow(w) != 0
             || IsWindowVisible(w) == 0
             || IsWindowVisible(host) == 0
             || IsIconic(host) != 0
@@ -2704,20 +2703,21 @@ impl Client {
         {
             return QqPulseOutcome::Skipped;
         }
+        if IsHungAppWindow(w) != 0 {
+            return QqPulseOutcome::Busy;
+        }
         let pause = badge::pause_guard_for(w as usize, Duration::from_millis(80));
         if !pause.is_drained() {
             return QqPulseOutcome::Busy;
         }
-        let (mut pane_r, mut wr) = (RECT::default(), RECT::default());
-        if GetWindowRect(e.pane, &mut pane_r) == 0
-            || GetWindowRect(w, &mut wr) == 0
-            || pane_r.right <= pane_r.left
-            || pane_r.bottom <= pane_r.top
-            || wr.right <= wr.left
-            || wr.bottom <= wr.top
-        {
+        let mut pane_r = RECT::default();
+        if GetWindowRect(e.pane, &mut pane_r) == 0 {
             return QqPulseOutcome::Skipped;
         }
+        if pane_r.right - pane_r.left <= 1 || pane_r.bottom - pane_r.top <= 1 {
+            return QqPulseOutcome::Busy;
+        }
+        UpdateWindow(host);
         let _curtain = ScreenCurtain::capture_rect(pane_r);
         let cur_style = GetWindowLongW(w, GWL_STYLE) as u32;
         let cur_ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
@@ -2725,18 +2725,27 @@ impl Client {
         let pad = self.frame_padding();
         let top_ex = (cur_ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
         let top_style = (cur_style & !WS_CHILD) | WS_POPUP | WS_VISIBLE;
+        let top_x = pane_r.left - ins.left - pad;
+        let top_y = pane_r.top - ins.top;
+        let top_w = (pane_r.right - pane_r.left) + ins.left + ins.right + 2 * pad;
+        let top_h = (pane_r.bottom - pane_r.top) + ins.top + ins.bottom + pad;
 
-        // 瞬时恢复为无任务栏按钮的顶层 popup，触发 Chromium 真实顶层激活重建 InputMethodWinTSF。
+        // 先清除 WS_CHILD 恢复为无任务栏按钮的顶层 popup 再脱离父容器，避免子窗被错误销毁或错序失焦。
         set_style(w, GWL_EXSTYLE, top_ex);
-        SetParent(w, null_mut());
         set_style(w, GWL_STYLE, top_style);
+        SetParent(w, null_mut());
+        if GetParent(w) == e.pane {
+            set_style(w, GWL_STYLE, cur_style);
+            set_style(w, GWL_EXSTYLE, cur_ex);
+            return QqPulseOutcome::Busy;
+        }
         SetWindowPos(
             w,
             HWND_TOP,
-            wr.left,
-            wr.top,
-            wr.right - wr.left,
-            wr.bottom - wr.top,
+            top_x,
+            top_y,
+            top_w,
+            top_h,
             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOREDRAW,
         );
 
@@ -2744,15 +2753,38 @@ impl Client {
         let cur_tid = GetCurrentThreadId();
         let attached =
             qq_tid != 0 && qq_tid != cur_tid && AttachThreadInput(cur_tid, qq_tid, 1) != 0;
-        SetActiveWindow(w);
-        SetFocus(w);
-        if attached {
-            AttachThreadInput(cur_tid, qq_tid, 0);
+        let mut activated_ok = false;
+        if attached || qq_tid == cur_tid {
+            // 确保先在顶层态完成一次真实 WA_INACTIVE（触发 Chromium StoreFocusedView +
+            // DetachTextInputClient + InputMethodWinTSF::OnBlur），并保证当前活动窗不是 w，
+            // 随后的 SetActiveWindow(w) 才能触发 RestoreFocusedView -> TSFBridge::SetFocusedClient -> SetFocus(text_doc_mgr)。
+            if GetActiveWindow() == w {
+                SetActiveWindow(host);
+            } else {
+                let mut res = 0usize;
+                SendMessageTimeoutW(
+                    w,
+                    WM_ACTIVATE,
+                    WA_INACTIVE as usize,
+                    0,
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    150,
+                    &mut res,
+                );
+            }
+            SetActiveWindow(w);
+            activated_ok = GetActiveWindow() == w;
+            if activated_ok {
+                SetFocus(w);
+            }
+            if attached {
+                AttachThreadInput(cur_tid, qq_tid, 0);
+            }
         }
 
-        // 在重新激活 host 之前立刻迁回 pane，防止系统向 QQ 回发 WA_INACTIVE 再次注销 TSF。
-        SetParent(w, e.pane);
+        // 先恢复 WS_CHILD 再迁回 pane（与 attach 一致），避免顶层窗 SetParent 触发额外 WA_INACTIVE。
         set_style(w, GWL_STYLE, cur_style);
+        SetParent(w, e.pane);
         let mut pane_cr = RECT::default();
         GetClientRect(e.pane, &mut pane_cr);
         let target_w = pane_cr.right + ins.left + ins.right + 2 * pad;
@@ -2774,8 +2806,12 @@ impl Client {
         self.sync_edge_overlay(true, true);
         self.sync_close_overlay(true);
         self.force_sync_screen_pos();
-        e.qq_tsf_dirty.set(false);
-        QqPulseOutcome::Pulsed
+        if activated_ok {
+            e.qq_tsf_dirty.set(false);
+            QqPulseOutcome::Pulsed
+        } else {
+            QqPulseOutcome::Busy
+        }
     }
     pub unsafe fn focus_embedded(&self) -> bool {
         let Some(e) = &self.embedded else {
@@ -2824,7 +2860,9 @@ impl Client {
             // Win32 不会给 WS_CHILD 窗口发送 WM_ACTIVATE：异步通知微信/QQ 主窗口失活，
             // 避免客户端误以为自身仍在活跃前台而吞掉新消息红点、托盘闪烁或通知提示音。
             PostMessageW(self.hwnd, WM_NCACTIVATE, 0, 0);
-            PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+            if self.kind != Kind::Qq {
+                PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
+            }
         }
     }
     pub unsafe fn activate(&mut self) {
@@ -4467,13 +4505,25 @@ fn is_timestamp_like(s: &str) -> bool {
     if t.is_empty() {
         return false;
     }
-    if t == "刚刚"
-        || t.starts_with("昨天")
-        || t.starts_with("前天")
-        || t.starts_with("星期")
-        || t.starts_with("周")
-    {
+    if t == "刚刚" {
         return true;
+    }
+    for prefix in [
+        "昨天", "前天", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日",
+        "星期天", "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天",
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            if rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+                || rest.starts_with("上午")
+                || rest.starts_with("下午")
+                || rest.starts_with("晚上")
+                || rest.starts_with("凌晨")
+            {
+                return true;
+            }
+        }
     }
     if let Some((h, m)) = t.split_once(':') {
         if (1..=2).contains(&h.len())
@@ -5420,6 +5470,30 @@ fn unread_preview_parsers() {
         }
         .summary(),
         "张三：收到"
+    );
+    // 防止“周报发你了”“周杰伦”等正文被时间戳过滤误伤，同时仍过滤真实星期/日期前缀。
+    assert!(!is_timestamp_like("周报发你了"));
+    assert!(!is_timestamp_like("周杰伦"));
+    assert!(is_timestamp_like("周三"));
+    assert!(is_timestamp_like("周一 09:30"));
+    assert!(is_timestamp_like("昨天 15:34"));
+    assert_eq!(
+        parse_wechat_cell_preview("李四\n1条未读\n周报发你了\n周三"),
+        Some(UnreadPreview {
+            sender: "李四".into(),
+            snippet: "周报发你了".into(),
+        })
+    );
+    let qq_zhou: Vec<String> = ["王五", "1条未读", "周一 09:30", "周杰伦", "1"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        format_qq_preview_parts(&qq_zhou),
+        Some(UnreadPreview {
+            sender: "王五".into(),
+            snippet: "周杰伦".into(),
+        })
     );
 }
 

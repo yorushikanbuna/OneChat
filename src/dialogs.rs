@@ -225,7 +225,7 @@ pub unsafe fn show_confirm(
 ) -> bool {
     let Ok(canvas) = Canvas::new() else { return false };
     let module = GetModuleHandleW(null());
-    let cls = w!("FocusWindow.Confirm");
+    let cls = w!("OneChat.Confirm");
     let wc = WNDCLASSW {
         hInstance: module,
         lpfnWndProc: Some(confirm_proc),
@@ -462,7 +462,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
     }
 
     for (hit, y, title, desc, on) in [
-        (21, 168.0, "开机自动启动", "登录 Windows 时在后台启动 Focus Window", st.snap.autostart),
+        (21, 168.0, "开机自动启动", "登录 Windows 时在后台启动 OneChat", st.snap.autostart),
         (
             22,
             226.0,
@@ -498,7 +498,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             p.divider,
         );
     }
-    let ver_title = format!("Focus Window v{}", st.snap.current_version);
+    let ver_title = format!("OneChat v{}", st.snap.current_version);
     st.canvas.text(&ver_title, [36.0, 361.0, 198.0, 22.0], F_MENU, p.ink);
 
     match &st.snap.update {
@@ -613,7 +613,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         st.canvas.text(msg, [24.0, 476.0, cw - 48.0, 20.0], F_SUB, p.danger);
     } else {
         st.canvas.text(
-            "配置保存于 %APPDATA%\\FocusWindow\\FocusWindow.json，不含聊天内容。",
+            "配置保存于 %APPDATA%\\OneChat\\OneChat.json，不含聊天内容。",
             [24.0, 476.0, cw - 48.0, 20.0],
             F_SUB,
             p.minor,
@@ -789,7 +789,7 @@ pub unsafe fn show_settings(
 ) -> Option<SettingsAction> {
     let Ok(canvas) = Canvas::new() else { return None };
     let module = GetModuleHandleW(null());
-    let cls = w!("FocusWindow.Settings");
+    let cls = w!("OneChat.Settings");
     let wc = WNDCLASSW {
         hInstance: module,
         lpfnWndProc: Some(settings_proc),
@@ -1240,7 +1240,7 @@ pub unsafe fn show_manage(
 ) -> Option<ManageAction> {
     let Ok(canvas) = Canvas::new() else { return None };
     let module = GetModuleHandleW(null());
-    let cls = w!("FocusWindow.Manage");
+    let cls = w!("OneChat.Manage");
     let wc = WNDCLASSW {
         hInstance: module,
         lpfnWndProc: Some(manage_proc),
@@ -1677,7 +1677,7 @@ pub unsafe fn show_add(
 ) {
     let Ok(canvas) = Canvas::new() else { return };
     let module = GetModuleHandleW(null());
-    let cls = w!("FocusWindow.Add");
+    let cls = w!("OneChat.Add");
     let wc = WNDCLASSW {
         hInstance: module,
         lpfnWndProc: Some(add_proc),
@@ -1896,7 +1896,7 @@ unsafe extern "system" fn shortcuts_proc(w: HWND, m: u32, wp: usize, lp: isize) 
 pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     let Ok(canvas) = Canvas::new() else { return false };
     let module = GetModuleHandleW(null());
-    let cls = w!("FocusWindow.Shortcuts");
+    let cls = w!("OneChat.Shortcuts");
     let wc = WNDCLASSW {
         hInstance: module,
         lpfnWndProc: Some(shortcuts_proc),

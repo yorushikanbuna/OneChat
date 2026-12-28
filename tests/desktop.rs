@@ -61,7 +61,7 @@ unsafe fn maybe_block_print(root: HWND) {
     }
     RemovePropW(root, w!("MOW_BLOCK_PRINT"));
     // 进入阻塞时通知测试（可选命名事件），用于确认 PrintWindow 确实在途。
-    let entered_name = utf(&format!("Local\\FocusWindowPrintEntered_{:x}", root as usize));
+    let entered_name = utf(&format!("Local\\OneChatPrintEntered_{:x}", root as usize));
     let entered = OpenEventW(0x0002 /* EVENT_MODIFY_STATE */, 0, entered_name.as_ptr());
     if !entered.is_null() {
         SetEvent(entered);
@@ -72,7 +72,7 @@ unsafe fn maybe_block_print(root: HWND) {
         ShowWindow(root, SW_HIDE);
         NotifyWinEvent(EVENT_OBJECT_HIDE, root, OBJID_WINDOW, 0);
     }
-    let name = utf(&format!("Local\\FocusWindowPrintHold_{:x}", root as usize));
+    let name = utf(&format!("Local\\OneChatPrintHold_{:x}", root as usize));
     let ev = OpenEventW(0x0010_0000 /* SYNCHRONIZE */, 0, name.as_ptr());
     if !ev.is_null() {
         WaitForSingleObject(ev, 5000);
@@ -1453,7 +1453,7 @@ unsafe fn find(process: &Process, cls: *const u16) -> HWND {
         while *cls.add(len) != 0 {
             len += 1;
         }
-        String::from_utf16_lossy(std::slice::from_raw_parts(cls, len)) == "FocusWindow.Host"
+        String::from_utf16_lossy(std::slice::from_raw_parts(cls, len)) == "OneChat.Host"
     };
     wait_for("test window", || {
         w = null_mut();
@@ -1664,7 +1664,7 @@ unsafe fn render_and_control_checks(host: HWND, active: HWND) {
     PostMessageW(host, WM_COMMAND, 104, 0);
     let mut set_wnd = null_mut();
     wait_for("settings dialog", || {
-        set_wnd = FindWindowW(w!("FocusWindow.Settings"), null());
+        set_wnd = FindWindowW(w!("OneChat.Settings"), null());
         !set_wnd.is_null() && IsWindowVisible(set_wnd) != 0
     });
     let sr = rect(set_wnd);
@@ -1920,7 +1920,7 @@ fn write_auto_attach_disabled(exe: &Path) {
 
 fn test_desktop(tag: &str, test: impl FnOnce(&Path, &Path, &str)) {
     unsafe {
-        let label = format!("FocusWindowTest-{tag}-{}", std::process::id());
+        let label = format!("OneChatTest-{tag}-{}", std::process::id());
         let desktop = CreateDesktopW(utf(&label).as_ptr(), null(), null(), 0, GENERIC_ALL, null());
         assert!(
             !desktop.is_null(),
@@ -1933,9 +1933,9 @@ fn test_desktop(tag: &str, test: impl FnOnce(&Path, &Path, &str)) {
         let dir = PathBuf::from("work").join(&label);
         fs::create_dir_all(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let exe = dir.join("FocusWindow.exe");
+        let exe = dir.join("OneChat.exe");
         let mock = dir.join("Weixin.exe");
-        fs::copy(env!("CARGO_BIN_EXE_FocusWindow"), &exe).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_OneChat"), &exe).unwrap();
         fs::copy(std::env::current_exe().unwrap(), &mock).unwrap();
         test(&exe, &mock, &label);
         fs::remove_file(exe).unwrap();
@@ -1980,7 +1980,7 @@ fn qq_native_restore() {
         let independent = style(other);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("QQ only", || list_count(host) == 2);
         let index = usize::from(q > other);
         send(host, WM_APP + 4, index, 0);
@@ -2041,7 +2041,7 @@ fn first_dock_qq_notification() {
         assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         let pulse = || send(host, WM_APP + 7, 0, 0);
         wait_for("QQ + WeChat ready", || {
             IsWindowVisible(host) != 0 && list_count(host) == 3
@@ -2144,7 +2144,7 @@ fn mixed_desktop() {
         let exstyle = GetWindowLongW(a, GWL_EXSTYLE);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         let action = |id| send(host, WM_COMMAND, id, 0);
         let select = |i| send(host, WM_APP + 4, i, 0);
         let pulse = || send(host, WM_APP + 7, 0, 0);
@@ -2157,7 +2157,7 @@ fn mixed_desktop() {
         PostMessageW(host, WM_COMMAND, 102, 0);
         let mut pop = null_mut();
         wait_for("add account dialog", || {
-            pop = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            pop = FindWindowW(w!("OneChat.Add"), w!("添加窗口"));
             !pop.is_null() && IsWindowVisible(pop) != 0 && GetWindow(pop, GW_OWNER) == host
         });
         frame(pop, "add_dialog");
@@ -2313,7 +2313,7 @@ fn mixed_desktop() {
         PostMessageW(host, WM_COMMAND, 105, 0);
         let mut dlg = null_mut();
         wait_for("QQ rename", || {
-            dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            dlg = FindWindowW(w!("OneChat.Rename"), w!("修改备注"));
             !dlg.is_null() && GetWindow(dlg, GW_OWNER) == host && !GetDlgItem(dlg, 103).is_null()
         });
         send(GetDlgItem(dlg, 103), WM_SETTEXT, 0, w!("工作") as _);
@@ -2361,7 +2361,7 @@ fn mixed_desktop() {
         cfg_val["auto_attach_authorized"] = serde_json::Value::Bool(true);
         fs::write(&config, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
         let again = spawn(exe, "--startup", label);
-        let other = find(&again, w!("FocusWindow.Host"));
+        let other = find(&again, w!("OneChat.Host"));
         wait_for("mixed startup", || {
             [a, b, wechat]
                 .iter()
@@ -2386,7 +2386,7 @@ fn isolated_desktop() {
     test_desktop("wechat", |exe, mock, label| {
         unsafe {
             let app = spawn(exe, "", label);
-            let host = find(&app, w!("FocusWindow.Host"));
+            let host = find(&app, w!("OneChat.Host"));
             let action = |id| send(host, WM_COMMAND, id, 0);
             wait_for("host visible", || IsWindowVisible(host) != 0);
             assert_eq!(list_count(host), 0);
@@ -2594,7 +2594,7 @@ fn isolated_desktop() {
             PostMessageW(host, WM_COMMAND, 105, 0);
             let mut dlg = null_mut();
             wait_for("rename dialog", || {
-                dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+                dlg = FindWindowW(w!("OneChat.Rename"), w!("修改备注"));
                 !dlg.is_null() && GetWindow(dlg, GW_OWNER) == host
             });
             thread::sleep(Duration::from_millis(60));
@@ -2686,7 +2686,7 @@ fn isolated_desktop() {
             cfg_val["auto_attach_authorized"] = serde_json::Value::Bool(true);
             fs::write(&config, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
             let again = spawn(exe, "--startup", label);
-            let other = find(&again, w!("FocusWindow.Host"));
+            let other = find(&again, w!("OneChat.Host"));
             wait_for("startup attach", || {
                 GetAncestor(first, GA_ROOT) == other && GetAncestor(second, GA_ROOT) == other
             });
@@ -2709,7 +2709,7 @@ fn isolated_desktop() {
             assert_eq!(WaitForSingleObject(again.0.hProcess, 4000), WAIT_OBJECT_0);
             assert!(GetParent(second).is_null());
             let tray_app = spawn(exe, "", label);
-            let tray_host = find(&tray_app, w!("FocusWindow.Host"));
+            let tray_host = find(&tray_app, w!("OneChat.Host"));
             wait_for("tray test host", || IsWindowVisible(tray_host) != 0);
             send(tray_host, WM_COMMAND, 103, 0);
             wait_for("tray test discovers second", || list_count(tray_host) == 1);
@@ -2786,7 +2786,7 @@ fn wechat_avatars_follow_their_own_windows() {
         send(qq, MOCK_SUB_RENDER, 4, 1);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("three clients", || list_count(host) == 3);
         if send(host, QUERY_STATE, 4, 0) & 1 == 0 {
             send(host, WM_COMMAND, 111, 0);
@@ -2914,7 +2914,7 @@ fn account_note_and_number_reuse() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("three clients discovered", || list_count(host) == 3);
         assert_eq!(item_name(host, 2), "QQ 3");
 
@@ -2924,7 +2924,7 @@ fn account_note_and_number_reuse() {
         PostMessageW(host, WM_COMMAND, 105, 0);
         let mut dlg = null_mut();
         wait_for("rename dialog", || {
-            dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            dlg = FindWindowW(w!("OneChat.Rename"), w!("修改备注"));
             !dlg.is_null() && !GetDlgItem(dlg, 103).is_null()
         });
         send(GetDlgItem(dlg, 103), WM_SETTEXT, 0, w!("主力QQ") as _);
@@ -3004,7 +3004,7 @@ fn tray_click_focuses_unread_session() {
         send(qq_w, MOCK_SESSIONS, 2, 0);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("two clients discovered", || list_count(host) == 2);
         send(host, WM_COMMAND, 109, 0);
         wait_for("both attached", || {
@@ -3019,7 +3019,7 @@ fn tray_click_focuses_unread_session() {
         assert_eq!(send(wx, MOCK_LAST_SESSION, 0, 0), 0);
         assert_eq!(send(qq_w, MOCK_LAST_SESSION, 0, 0), 0);
 
-        // 2) 微信来新消息，点击 Focus Window 托盘图标后跳过免打扰(101)并切到首个普通未读(102)。
+        // 2) 微信来新消息，点击 OneChat 托盘图标后跳过免打扰(101)并切到首个普通未读(102)。
         send(wx, WM_SETTEXT, 0, w!("微信 (1)") as _);
         wait_for("wechat pending unread", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
@@ -3036,7 +3036,7 @@ fn tray_click_focuses_unread_session() {
             send(host, WM_APP + 7, 0, 0) == 0
         });
 
-        // 3) QQ 来新消息，点击 Focus Window 托盘图标后跳过灰角标(201)并切到红角标普通未读(202)。
+        // 3) QQ 来新消息，点击 OneChat 托盘图标后跳过灰角标(201)并切到红角标普通未读(202)。
         send(qq_w, WM_SETTEXT, 0, w!("QQ (2)") as _);
         wait_for("qq pending unread", || {
             send(host, WM_APP + 7, 0, 0) & 1 != 0
@@ -3171,7 +3171,7 @@ fn stage1_three_windows_rollback_and_exit() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("4 windows discovered (2 wx + 1 qq + 1 incompatible wx)", || {
             IsWindowVisible(host) != 0 && list_count(host) == 4
         });
@@ -3290,7 +3290,7 @@ fn stage1_three_windows_rollback_and_exit() {
 fn stage2_frameless_layout_hittest_and_controls() {
     test_desktop("stage2-frame", |exe, mock, label| unsafe {
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("stage2 host visible", || IsWindowVisible(host) != 0);
         let dpi = GetDpiForWindow(host).max(96) as i32;
         let px = |n: i32| (n * dpi + 48) / 96;
@@ -3452,7 +3452,7 @@ fn stage2_frameless_layout_hittest_and_controls() {
         PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
         let mut menu = null_mut();
         wait_for("account context menu", || {
-            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            menu = FindWindowW(w!("OneChat.Popover"), w!("账号菜单"));
             !menu.is_null() && IsWindowVisible(menu) != 0
         });
         let mr = rect(menu);
@@ -3480,7 +3480,7 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("stage3 2 accounts discovered", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -3499,13 +3499,13 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         send(host, WM_KEYDOWN, VK_SPACE as usize, 0);
         assert_eq!(active_idx(host), 0, "Space confirms switching back");
 
-        // 2) 收起态悬停账号弹出无焦点身份提示卡（FocusWindow.HoverCard），绝不夺焦点
+        // 2) 收起态悬停账号弹出无焦点身份提示卡（OneChat.HoverCard），绝不夺焦点
         send(host, WM_COMMAND, 111, 0); // 收起
         let acc0 = hit_pt(host, 1, 0);
         send(host, WM_MOUSEMOVE, 0, acc0);
         let mut tip = null_mut();
         wait_for("collapsed hover card visible", || {
-            tip = FindWindowW(w!("FocusWindow.HoverCard"), null());
+            tip = FindWindowW(w!("OneChat.HoverCard"), null());
             !tip.is_null() && IsWindowVisible(tip) != 0
         });
         assert_ne!(GetForegroundWindow(), tip, "hover card must never steal focus");
@@ -3518,7 +3518,7 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         PostMessageW(host, WM_COMMAND, 105, 0);
         let mut dlg = null_mut();
         wait_for("edit account dialog", || {
-            dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            dlg = FindWindowW(w!("OneChat.Rename"), w!("修改备注"));
             !dlg.is_null() && IsWindowVisible(dlg) != 0
         });
         let dpi = GetDpiForWindow(host).max(96) as i32;
@@ -3549,7 +3549,7 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         // 显式恢复默认编号
         PostMessageW(host, WM_COMMAND, 105, 0);
         wait_for("edit dialog reopened", || {
-            dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            dlg = FindWindowW(w!("OneChat.Rename"), w!("修改备注"));
             !dlg.is_null() && IsWindowVisible(dlg) != 0
         });
         send(dlg, WM_COMMAND, 104, 0);
@@ -3562,7 +3562,7 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
         let mut menu = null_mut();
         wait_for("account menu with icons", || {
-            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            menu = FindWindowW(w!("OneChat.Popover"), w!("账号菜单"));
             !menu.is_null() && IsWindowVisible(menu) != 0
         });
         frame(menu, "stage3_account_menu_icons");
@@ -3589,7 +3589,7 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
 
         let app2 = spawn(exe, "", label);
-        let host2 = find(&app2, w!("FocusWindow.Host"));
+        let host2 = find(&app2, w!("OneChat.Host"));
         wait_for("restarted host visible", || IsWindowVisible(host2) != 0);
         let flags = send(host2, QUERY_STATE, 4, 0);
         assert_eq!(flags & 1, 0, "expanded state persisted");
@@ -3621,7 +3621,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         )
         .unwrap();
         let startup_app = spawn(exe, "--startup", label);
-        let startup_host = find(&startup_app, w!("FocusWindow.Host"));
+        let startup_host = find(&startup_app, w!("OneChat.Host"));
         wait_for("startup with auto_attach disabled discovers candidates only", || {
             list_count(startup_host) == 2
         });
@@ -3635,7 +3635,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
 
         // 2) 正常启动并接入 2 个微信
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("stage4 host ready", || IsWindowVisible(host) != 0 && list_count(host) == 2);
         send(host, WM_COMMAND, 109, 0);
         wait_for("both attached", || {
@@ -3647,7 +3647,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         PostMessageW(host, WM_COMMAND, 114, 0);
         let mut manage_dlg = null_mut();
         wait_for("manage dialog open", || {
-            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            manage_dlg = FindWindowW(w!("OneChat.Manage"), w!("窗口管理"));
             !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
         });
         let dpi = GetDpiForWindow(host).max(96) as i32;
@@ -3677,7 +3677,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         PostMessageW(host, WM_COMMAND, 115, 0);
         let mut keys_dlg = null_mut();
         wait_for("shortcuts dialog", || {
-            keys_dlg = FindWindowW(w!("FocusWindow.Shortcuts"), w!("快捷键"));
+            keys_dlg = FindWindowW(w!("OneChat.Shortcuts"), w!("快捷键"));
             !keys_dlg.is_null() && IsWindowVisible(keys_dlg) != 0
         });
         assert_eq!(rect(keys_dlg).right - rect(keys_dlg).left, px(400));
@@ -3689,7 +3689,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         PostMessageW(host, WM_COMMAND, 104, 0);
         let mut set_dlg = null_mut();
         wait_for("settings dialog for exit confirm", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         frame(set_dlg, "stage4_settings_dark");
@@ -3697,7 +3697,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
         PostMessageW(set_dlg, WM_LBUTTONUP, 0, exit_lp);
         let mut confirm_dlg = null_mut();
         wait_for("exit confirm dialog", || {
-            confirm_dlg = FindWindowW(w!("FocusWindow.Confirm"), w!("退出 Focus Window？"));
+            confirm_dlg = FindWindowW(w!("OneChat.Confirm"), w!("退出 OneChat？"));
             !confirm_dlg.is_null() && IsWindowVisible(confirm_dlg) != 0
         });
         frame(confirm_dlg, "stage4_exit_confirm_dark");
@@ -3736,7 +3736,7 @@ fn stage5_unread_filter_next_unread_and_tray_routing() {
         send(q1, MOCK_SESSIONS, 2, 0);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("3 accounts ready", || IsWindowVisible(host) != 0 && list_count(host) == 3);
         send(host, WM_COMMAND, 206, 0); // 深色
         send(host, WM_COMMAND, 109, 0); // 全部接入
@@ -3856,7 +3856,7 @@ fn stage6_prototype_parity_gallery() {
         )
         .unwrap();
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("stage6 empty host visible", || IsWindowVisible(host) != 0);
         let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -3927,7 +3927,7 @@ fn stage6_prototype_parity_gallery() {
         send(host, WM_MOUSEMOVE, 0, acc0);
         let mut tip = null_mut();
         wait_for("stage6 hover card", || {
-            tip = FindWindowW(w!("FocusWindow.HoverCard"), null());
+            tip = FindWindowW(w!("OneChat.HoverCard"), null());
             !tip.is_null() && IsWindowVisible(tip) != 0
         });
         thread::sleep(Duration::from_millis(80));
@@ -3949,7 +3949,7 @@ fn stage6_prototype_parity_gallery() {
         PostMessageW(host, WM_RBUTTONUP, 0, hit_pt(host, 1, 0));
         let mut menu = null_mut();
         wait_for("stage6 light menu", || {
-            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            menu = FindWindowW(w!("OneChat.Popover"), w!("账号菜单"));
             !menu.is_null() && IsWindowVisible(menu) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -3960,7 +3960,7 @@ fn stage6_prototype_parity_gallery() {
         PostMessageW(host, WM_COMMAND, 104, 0);
         let mut set_dlg = null_mut();
         wait_for("stage6 light settings", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -3975,7 +3975,7 @@ fn stage6_prototype_parity_gallery() {
 
         PostMessageW(host, WM_RBUTTONUP, 0, hit_pt(host, 1, 0));
         wait_for("stage6 dark menu", || {
-            menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+            menu = FindWindowW(w!("OneChat.Popover"), w!("账号菜单"));
             !menu.is_null() && IsWindowVisible(menu) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -3987,7 +3987,7 @@ fn stage6_prototype_parity_gallery() {
         PostMessageW(host, WM_APP + 1, 1, WM_RBUTTONUP as _);
         let mut tray_menu = null_mut();
         wait_for("stage6 tray menu", || {
-            tray_menu = FindWindowW(w!("FocusWindow.Popover"), null());
+            tray_menu = FindWindowW(w!("OneChat.Popover"), null());
             !tray_menu.is_null() && IsWindowVisible(tray_menu) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -3998,7 +3998,7 @@ fn stage6_prototype_parity_gallery() {
         // 深色设置 + 深色备注编辑 + 深色窗口管理
         PostMessageW(host, WM_COMMAND, 104, 0);
         wait_for("stage6 dark settings", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -4009,7 +4009,7 @@ fn stage6_prototype_parity_gallery() {
         PostMessageW(host, WM_COMMAND, 105, 0);
         let mut edit_dlg = null_mut();
         wait_for("stage6 edit dialog", || {
-            edit_dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+            edit_dlg = FindWindowW(w!("OneChat.Rename"), w!("修改备注"));
             !edit_dlg.is_null() && IsWindowVisible(edit_dlg) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -4020,7 +4020,7 @@ fn stage6_prototype_parity_gallery() {
         PostMessageW(host, WM_COMMAND, 114, 0);
         let mut manage_dlg = null_mut();
         wait_for("stage6 manage dialog", || {
-            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            manage_dlg = FindWindowW(w!("OneChat.Manage"), w!("窗口管理"));
             !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -4077,7 +4077,7 @@ fn wechat_non_chat_pages_return_on_unread_wake() {
         let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("two wechat discovered", || list_count(host) == 2);
         send(host, WM_COMMAND, 109, 0);
         wait_for("both attached", || {
@@ -4179,7 +4179,7 @@ fn reactivate_keeps_active_wechat_with_background_unread() {
         let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("two wechat discovered", || list_count(host) == 2);
         send(host, WM_COMMAND, 109, 0);
         wait_for("both attached", || {
@@ -4279,7 +4279,7 @@ fn embedded_syncs_wm_move_across_moves_sidebar_and_park() {
         wait_for("QQ extra hidden for move test", || IsWindowVisible(qq_extra) == 0);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("both discovered for move test", || list_count(host) == 2);
         send(host, WM_COMMAND, 109, 0);
         wait_for("both attached for move test", || {
@@ -4394,7 +4394,7 @@ fn pane_click_gates_nchittest_and_cancels_focus_unread() {
         send(wx1, MOCK_SESSIONS, 1, 0);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("two wechat discovered", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -4521,11 +4521,11 @@ fn qq_ime_focus_activation_and_unpark_order() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovered wx and qq", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
-        // 接入前让宿主处于前台，使 QQ 先作为顶层窗口失活（模拟用户切到 FocusWindow 点“接入”）。
+        // 接入前让宿主处于前台，使 QQ 先作为顶层窗口失活（模拟用户切到 OneChat 点“接入”）。
         SetForegroundWindow(host);
         wait_for("QQ deactivated as top-level before attach", || {
             send(q, MOCK_IME_DIAG, 0, 0) == 0
@@ -4592,7 +4592,7 @@ fn qq_ime_focus_activation_and_unpark_order() {
         PostMessageW(host, WM_COMMAND, 104, 0);
         let mut set_dlg = null_mut();
         wait_for("settings dialog open", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
@@ -4696,7 +4696,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         let wx1_start = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
         let wx1_pid = wx1_proc.0.dwProcessId;
 
-        // 1) 模拟旧版 FocusWindow 正在退出，同目录残留 FocusWindow.exe.old，验证新版等待旧进程并仅重接 wx1。
+        // 1) 模拟旧版 OneChat 正在退出，同目录残留 OneChat.exe.old，验证新版等待旧进程并仅重接 wx1。
         let config = exe.with_extension("json");
         let _ = fs::remove_file(&config);
         let old_exe = {
@@ -4707,7 +4707,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         fs::write(&old_exe, b"stale-old-exe").unwrap();
 
         let prev_app = spawn(exe, "", label);
-        let prev_host = find(&prev_app, w!("FocusWindow.Host"));
+        let prev_host = find(&prev_app, w!("OneChat.Host"));
         wait_for("prev host ready", || IsWindowVisible(prev_host) != 0);
         let prev_pid = prev_app.0.dwProcessId;
 
@@ -4719,7 +4719,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         );
         let new_app = spawn(exe, &args, label);
         assert_eq!(WaitForSingleObject(prev_app.0.hProcess, 5000), WAIT_OBJECT_0);
-        let host = find(&new_app, w!("FocusWindow.Host"));
+        let host = find(&new_app, w!("OneChat.Host"));
         wait_for("new host ready with both clients", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -4735,7 +4735,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         PostMessageW(host, WM_COMMAND, 104, 0);
         let mut set_dlg = null_mut();
         wait_for("stage7 settings dialog", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         let dpi = GetDpiForWindow(host).max(96) as i32;
@@ -4800,7 +4800,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         // 1) 无配置（默认开启）手动打开：已有微信 + QQ 一次性自动接入，且 QQ 顶层 TSF 激活生效；
         //    之后运行中再新开独立微信 + 手动弹出已接入微信，超过一个扫描周期仍保持独立不被吸回。
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("default auto-attach docks existing wx1 and qq", || {
             IsWindowVisible(host) != 0
                 && list_count(host) == 2
@@ -4849,7 +4849,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         PostMessageW(host, WM_COMMAND, 104, 0);
         let mut set_dlg = null_mut();
         wait_for("settings dialog opened", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         let dpi = GetDpiForWindow(host).max(96) as i32;
@@ -4857,7 +4857,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         let toggle_lp = (((px(313) as u16) as isize) << 16) | ((px(380) as u16) as isize);
         send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
         assert!(
-            FindWindowW(w!("FocusWindow.Confirm"), null()).is_null(),
+            FindWindowW(w!("OneChat.Confirm"), null()).is_null(),
             "ToggleAutoAttach must not show confirm dialog"
         );
         wait_for("auto_attach_authorized persisted false", || {
@@ -4874,7 +4874,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         // 3) 显式 auto_attach_authorized: false：手动打开与 --startup 均仅发现不接入。
         for (tag, args) in [("manual-off", ""), ("startup-off", "--startup")] {
             let p = spawn(exe, args, label);
-            let h = find(&p, w!("FocusWindow.Host"));
+            let h = find(&p, w!("OneChat.Host"));
             wait_for(tag, || list_count(h) == 3);
             thread::sleep(Duration::from_millis(350));
             assert!(
@@ -4901,7 +4901,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         let wx1_start = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
         let wx1_pid = wx1_proc.0.dwProcessId;
         let prev_app = spawn(exe, "", label);
-        let prev_host = find(&prev_app, w!("FocusWindow.Host"));
+        let prev_host = find(&prev_app, w!("OneChat.Host"));
         wait_for("prev host visible before simulated update", || {
             IsWindowVisible(prev_host) != 0 && GetAncestor(wx1, GA_ROOT) == prev_host
         });
@@ -4913,7 +4913,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         );
         let upd_app = spawn(exe, &upd_args, label);
         assert_eq!(WaitForSingleObject(prev_app.0.hProcess, 5000), WAIT_OBJECT_0);
-        let upd_host = find(&upd_app, w!("FocusWindow.Host"));
+        let upd_host = find(&upd_app, w!("OneChat.Host"));
         wait_for("updated host reattaches wx1 only", || {
             IsWindowVisible(upd_host) != 0
                 && list_count(upd_host) == 3
@@ -4959,7 +4959,7 @@ fn startup_auto_attach_toast_auto_hides_and_never_resurrects() {
         send(q, MOCK_CHROMIUM_MODE, 1, 0);
 
         let toast_visible = || {
-            let t = FindWindowW(w!("FocusWindow.Toast"), null());
+            let t = FindWindowW(w!("OneChat.Toast"), null());
             !t.is_null() && IsWindowVisible(t) != 0
         };
         let toast_active = |host: HWND| (send(host, QUERY_STATE, 4, 0) & 8) != 0;
@@ -4973,7 +4973,7 @@ fn startup_auto_attach_toast_auto_hides_and_never_resurrects() {
             fs::write(&config, cfg_json).unwrap();
             SetForegroundWindow(wx1);
             let app = spawn(exe, "", label);
-            let host = find(&app, w!("FocusWindow.Host"));
+            let host = find(&app, w!("OneChat.Host"));
             wait_for(tag, || {
                 IsWindowVisible(host) != 0
                     && list_count(host) == 3
@@ -4985,10 +4985,10 @@ fn startup_auto_attach_toast_auto_hides_and_never_resurrects() {
             wait_for("startup toast auto-hidden", || {
                 !toast_visible() && !toast_active(host)
             });
-            let toast = FindWindowW(w!("FocusWindow.Toast"), null());
+            let toast = FindWindowW(w!("OneChat.Toast"), null());
             assert!(
                 toast.is_null() || IsWindowVisible(toast) == 0,
-                "{tag}: FocusWindow.Toast must be invisible after timeout"
+                "{tag}: OneChat.Toast must be invisible after timeout"
             );
             assert!(
                 !toast_active(host),
@@ -5002,7 +5002,7 @@ fn startup_auto_attach_toast_auto_hides_and_never_resurrects() {
         fs::write(&config, r#"{"maximized":false}"#).unwrap();
         SetForegroundWindow(wx1);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("3 attached for minimize test", || {
             IsWindowVisible(host) != 0
                 && list_count(host) == 3
@@ -5025,7 +5025,7 @@ fn startup_auto_attach_toast_auto_hides_and_never_resurrects() {
         thread::sleep(Duration::from_millis(400));
         assert!(
             !toast_visible() && !toast_active(host),
-            "FocusWindow.Toast must never resurrect after host restore"
+            "OneChat.Toast must never resurrect after host restore"
         );
 
         // 验证销毁后再次触发 Toast（未读筛选切换）可正常重建显示并再次超时隐藏。
@@ -5069,7 +5069,7 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovered wx and qq", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -5118,7 +5118,7 @@ fn issue1_3_stage1_defensive_lifecycle_and_focus() {
         PostMessageW(host, WM_COMMAND, 104, 0);
         let mut set_dlg = null_mut();
         wait_for("settings dialog visible", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         send(pane, WM_PARENTNOTIFY, WM_LBUTTONDOWN as usize, body_lp);
@@ -5231,7 +5231,7 @@ fn delayed_async_fit_retries_and_emits_real_wm_move() {
         let wx_proc = spawn(mock, "--exact mock_window", label);
         let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovered mock wx", || {
             IsWindowVisible(host) != 0 && list_count(host) == 1
         });
@@ -5321,7 +5321,7 @@ fn batch_dock_skips_1x1_placeholder_fit() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovered two wechat windows", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -5453,7 +5453,7 @@ fn wm_close_hide_guards_transient_focus_bounce_and_allows_later_wake() {
         let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovered and attached both wechat windows", || {
             IsWindowVisible(host) != 0
                 && list_count(host) == 2
@@ -5578,7 +5578,7 @@ fn grayscale_placeholder_avatar_refreshes_automatically() {
         send(wa, MOCK_ACCOUNT, 1, 0x808080);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("first wechat discovered", || list_count(host) == 1);
         if send(host, QUERY_STATE, 4, 0) & 1 == 0 {
             send(host, WM_COMMAND, 111, 0);
@@ -5654,7 +5654,7 @@ fn tray_double_click_debounce_and_detach_refresh() {
         send(wx2, MOCK_SESSIONS, 1, 0);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("two wechat discovered", || list_count(host) == 2);
         send(host, WM_COMMAND, 109, 0);
         wait_for("both attached", || {
@@ -5760,7 +5760,7 @@ fn wechat_fast_badge_clear_and_quiet_window() {
         assert_eq!(send(wx, MOCK_SUB_RENDER, 1, 0), 0);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("wechat discovered", || {
             IsWindowVisible(host) != 0 && list_count(host) == 1
         });
@@ -5871,7 +5871,7 @@ fn qq_pop_out_reveals_minimized_and_preserves_normal_state() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("WeChat + 2 QQ discovered", || {
             IsWindowVisible(host) != 0 && list_count(host) == 3
         });
@@ -5931,7 +5931,7 @@ fn qq_pop_out_reveals_minimized_and_preserves_normal_state() {
         PostMessageW(host, WM_COMMAND, 114, 0);
         let mut manage_dlg = null_mut();
         wait_for("manage dialog open", || {
-            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            manage_dlg = FindWindowW(w!("OneChat.Manage"), w!("窗口管理"));
             !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
         });
         let dpi = GetDpiForWindow(host).max(96) as i32;
@@ -5964,7 +5964,7 @@ fn qq_pop_out_reveals_minimized_and_preserves_normal_state() {
             PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
             let mut menu = null_mut();
             wait_for("account menu open", || {
-                menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+                menu = FindWindowW(w!("OneChat.Popover"), w!("账号菜单"));
                 !menu.is_null() && IsWindowVisible(menu) != 0
             });
             let mr = rect(menu);
@@ -6062,7 +6062,7 @@ fn qq_fast_badge_clear_respects_quiet_and_switch_cooldown() {
         assert_eq!(send(q, MOCK_SUB_RENDER, 4, 0), 0);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("two QQ discovered", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -6241,7 +6241,7 @@ fn tray_unread_popup_and_per_account_context_menu() {
         wait_for("tray popup extra QQ hidden", || IsWindowVisible(q_extra) == 0);
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("tray popup attached 3 accounts", || {
             IsWindowVisible(host) != 0
                 && list_count(host) == 3
@@ -6283,7 +6283,7 @@ fn tray_unread_popup_and_per_account_context_menu() {
         PostMessageW(host, WM_APP + 1, anchor_wp, nin_popupopen_lp);
         let mut popup = null_mut();
         wait_for("light tray unread popup visible", || {
-            popup = FindWindowW(w!("FocusWindow.TrayUnreadPopup"), null());
+            popup = FindWindowW(w!("OneChat.TrayUnreadPopup"), null());
             !popup.is_null() && IsWindowVisible(popup) != 0
         });
         PostMessageW(popup, WM_MOUSEMOVE, 0, 0);
@@ -6338,7 +6338,7 @@ fn tray_unread_popup_and_per_account_context_menu() {
         PostMessageW(host, WM_APP + 1, anchor_wp, ctx_lp);
         let mut tray_menu = null_mut();
         wait_for("light tray menu with unread accounts", || {
-            tray_menu = FindWindowW(w!("FocusWindow.Popover"), null());
+            tray_menu = FindWindowW(w!("OneChat.Popover"), null());
             !tray_menu.is_null() && IsWindowVisible(tray_menu) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -6349,7 +6349,7 @@ fn tray_unread_popup_and_per_account_context_menu() {
         send(host, WM_COMMAND, 206, 0);
         PostMessageW(host, WM_APP + 1, anchor_wp, ctx_lp);
         wait_for("dark tray menu with unread accounts", || {
-            tray_menu = FindWindowW(w!("FocusWindow.Popover"), null());
+            tray_menu = FindWindowW(w!("OneChat.Popover"), null());
             !tray_menu.is_null() && IsWindowVisible(tray_menu) != 0
         });
         thread::sleep(Duration::from_millis(60));
@@ -6456,7 +6456,7 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
 
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("two wechat discovered", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -6484,7 +6484,7 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
             PostMessageW(host, WM_RBUTTONUP, 0, acc_pt);
             let mut menu = null_mut();
             wait_for("account menu open", || {
-                menu = FindWindowW(w!("FocusWindow.Popover"), w!("账号菜单"));
+                menu = FindWindowW(w!("OneChat.Popover"), w!("账号菜单"));
                 !menu.is_null() && IsWindowVisible(menu) != 0
             });
             let mr = rect(menu);
@@ -6498,7 +6498,7 @@ fn wechat_dual_parked_pop_out_preserves_and_reveals_state() {
             PostMessageW(host, WM_COMMAND, 114, 0);
             let mut manage_dlg = null_mut();
             wait_for("manage dialog open", || {
-                manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+                manage_dlg = FindWindowW(w!("OneChat.Manage"), w!("窗口管理"));
                 !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
             });
             let pop_y = 117 + (idx as i32) * 60;
@@ -6785,7 +6785,7 @@ unsafe fn spawn_mock_tray(desk: HDESK) -> (HWND, thread::JoinHandle<()>) {
 }
 
 unsafe fn find_overlay(pane: HWND) -> HWND {
-    FindWindowExW(pane, null_mut(), w!("FocusWindow.CloseOverlay"), null())
+    FindWindowExW(pane, null_mut(), w!("OneChat.CloseOverlay"), null())
 }
 
 #[test]
@@ -6807,7 +6807,7 @@ fn wechat_close_overlay_hides_host_to_tray_keeps_embedded() {
             !root.is_null() && root != host && !GetParent(w).is_null()
         };
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host attaches both HW wechat windows", || {
             IsWindowVisible(host) != 0
                 && list_count(host) == 2
@@ -6976,12 +6976,12 @@ fn wechat_close_overlay_print_block_keeps_siblings_unblocked() {
         send(wx1, MOCK_TRAY_HIDE_MODE, 1, 0);
         send(wx2, MOCK_TRAY_HIDE_MODE, 1, 0);
 
-        let ev_name = utf(&format!("Local\\FocusWindowPrintHold_{:x}", wx1 as usize));
+        let ev_name = utf(&format!("Local\\OneChatPrintHold_{:x}", wx1 as usize));
         let hold_ev = CreateEventW(null(), 1, 0, ev_name.as_ptr());
         assert!(!hold_ev.is_null());
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host attaches both wechat windows", || {
             IsWindowVisible(host) != 0
                 && list_count(host) == 2
@@ -7105,7 +7105,7 @@ unsafe fn class_of(w: HWND) -> String {
 }
 
 unsafe fn edge_overlay_of(pane: HWND) -> HWND {
-    FindWindowExW(pane, null_mut(), w!("FocusWindow.EdgeOverlay"), null())
+    FindWindowExW(pane, null_mut(), w!("OneChat.EdgeOverlay"), null())
 }
 
 unsafe fn screen_hit(x: i32, y: i32) -> (HWND, usize, String) {
@@ -7226,7 +7226,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("edge test discovered wx", || {
             IsWindowVisible(host) != 0 && list_count(host) == 1
         });
@@ -7255,7 +7255,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
             "edge overlay must be WS_EX_LAYERED"
         );
         assert_ne!(
-            GetPropW(close_ov, w!("FocusWindow.CloseOverlayLayered")) as usize,
+            GetPropW(close_ov, w!("OneChat.CloseOverlayLayered")) as usize,
             0,
             "close overlay must pass SetLayeredWindowAttributes"
         );
@@ -7286,7 +7286,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         wait_for("layout restores edge overlay above client after client raises", || {
             let hr = rect(host);
             let (_, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
-            cls == "FocusWindow.EdgeOverlay"
+            cls == "OneChat.EdgeOverlay"
                 && ht == HTRIGHT as usize
                 && GetWindow(pane, GW_CHILD) == close_ov
                 && GetWindow(close_ov, GW_HWNDNEXT) == edge
@@ -7302,11 +7302,11 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         let bottom_right = (hr.right - 2, hr.bottom - 2);
         let top_right = (hr.right - 2, hr.top + 2);
         for (name, (x, y), cls, ht) in [
-            ("right", right_mid, "FocusWindow.EdgeOverlay", HTRIGHT),
-            ("top", top_mid, "FocusWindow.EdgeOverlay", HTTOP),
-            ("bottom", bottom_mid, "FocusWindow.EdgeOverlay", HTBOTTOM),
-            ("bottom_right", bottom_right, "FocusWindow.EdgeOverlay", HTBOTTOMRIGHT),
-            ("top_right", top_right, "FocusWindow.CloseOverlay", HTTOPRIGHT),
+            ("right", right_mid, "OneChat.EdgeOverlay", HTRIGHT),
+            ("top", top_mid, "OneChat.EdgeOverlay", HTTOP),
+            ("bottom", bottom_mid, "OneChat.EdgeOverlay", HTBOTTOM),
+            ("bottom_right", bottom_right, "OneChat.EdgeOverlay", HTBOTTOMRIGHT),
+            ("top_right", top_right, "OneChat.CloseOverlay", HTTOPRIGHT),
         ] {
             let (_, got, got_cls) = screen_hit(x, y);
             assert_eq!(got_cls, cls, "{name}: unexpected hit window class");
@@ -7314,14 +7314,14 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         }
         // 右上角覆盖窗左外侧顶部条带仍是 EdgeOverlay HTTOP；嵌入区左上角只是宿主顶部中间，返回 HTTOP 而非 HTTOPLEFT。
         let (_, ht, cls) = screen_hit(hr.right - px(44) - 2, hr.top + 2);
-        assert_eq!(cls, "FocusWindow.EdgeOverlay");
+        assert_eq!(cls, "OneChat.EdgeOverlay");
         assert_eq!(ht, HTTOP as usize);
         let (_, ht, cls) = screen_hit(hr.left + side + 2, hr.top + 2);
-        assert_eq!(cls, "FocusWindow.EdgeOverlay");
+        assert_eq!(cls, "OneChat.EdgeOverlay");
         assert_eq!(ht, HTTOP as usize, "embed top-left must map to host HTTOP, not HTTOPLEFT");
         // 左侧边栏仍由宿主自身处理 HTLEFT。
         let (_, ht, cls) = screen_hit(hr.left + 1, mid_y);
-        assert_eq!(cls, "FocusWindow.Host");
+        assert_eq!(cls, "OneChat.Host");
         assert_eq!(ht, HTLEFT as usize);
         // 嵌入区左侧边界与正文中心不得被边缘覆盖层拦截。
         let (_, _, cls) = screen_hit(hr.left + side + 2, mid_y);
@@ -7332,21 +7332,21 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         let border = px(6);
         let corner = px(12);
         let (_, ht, cls) = screen_hit(hr.right - border, mid_y);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTRIGHT as usize));
         let (_, _, cls) = screen_hit(hr.right - border - 1, mid_y);
         assert_eq!(cls, "Qt51514QWindowIcon");
         let (_, ht, cls) = screen_hit(embed_mid_x, hr.top + border - 1);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTTOP as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTTOP as usize));
         let (_, _, cls) = screen_hit(embed_mid_x, hr.top + border);
         assert_eq!(cls, "Qt51514QWindowIcon");
         let (_, ht, cls) = screen_hit(hr.right - corner, hr.top + 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.CloseOverlay", HTTOPRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.CloseOverlay", HTTOPRIGHT as usize));
         let (_, ht, cls) = screen_hit(hr.right - corner - 1, hr.top + 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.CloseOverlay", HTTOP as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.CloseOverlay", HTTOP as usize));
         let (_, ht, cls) = screen_hit(hr.right - corner, hr.bottom - 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOMRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTBOTTOMRIGHT as usize));
         let (_, ht, cls) = screen_hit(hr.right - corner - 1, hr.bottom - 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTBOTTOM as usize));
 
         // 2) 经真实命中窗口投递 WM_NCLBUTTONDOWN，走宿主原生 sizing loop 改变整个宿主并让内嵌窗贴合。
         let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
@@ -7412,7 +7412,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
             POINT { x: r.right - 102, y: (r.top + r.bottom) / 2 },
             &|b, a| a.right != b.right,
         );
-        assert_eq!(cls, "FocusWindow.EdgeOverlay");
+        assert_eq!(cls, "OneChat.EdgeOverlay");
         assert_ne!(after.right, before.right, "right edge drag must resize host");
         wait_fit();
         // 底部
@@ -7461,7 +7461,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
             POINT { x: r.right - 102, y: r.top + 82 },
             &|b, a| a.right != b.right && (a.top != b.top || a.bottom != b.bottom),
         );
-        assert_eq!(cls, "FocusWindow.CloseOverlay");
+        assert_eq!(cls, "OneChat.CloseOverlay");
         assert_ne!(after.right, before.right, "top-right close overlay edge must resize host");
         wait_fit();
         // 左侧边栏（宿主自身）
@@ -7472,7 +7472,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
             POINT { x: r.left + 101, y: (r.top + r.bottom) / 2 },
             &|b, a| a.left != b.left,
         );
-        assert_eq!(cls, "FocusWindow.Host");
+        assert_eq!(cls, "OneChat.Host");
         assert_ne!(after.left, before.left, "left sidebar edge drag must still resize host");
         wait_fit();
 
@@ -7517,7 +7517,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         );
         let r_mid = rect(host);
         let (_, ht, cls) = screen_hit((r_mid.left + side + r_mid.right) / 2, r_mid.bottom - 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTBOTTOM as usize));
         send(host, WM_EXITSIZEMOVE, 0, 0);
         thread::sleep(Duration::from_millis(200));
         wait_fit();
@@ -7540,7 +7540,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         let max_right = morigin.x + mcr.right;
         let max_mid_y = morigin.y + mcr.bottom / 2;
         let (_, ht, cls) = screen_hit(max_right - 2, max_mid_y);
-        assert_ne!(cls, "FocusWindow.EdgeOverlay");
+        assert_ne!(cls, "OneChat.EdgeOverlay");
         assert!(
             !matches!(
                 ht as u32,
@@ -7557,7 +7557,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         assert_edge_ring_shows_client_white(host, wx, side, "restored nc");
         let r = rect(host);
         let (_, ht, cls) = screen_hit(r.right - 2, (r.top + r.bottom) / 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTRIGHT as usize));
 
         // 5) 贴靠工作区右/下边缘时，嵌入区外边缘仍可命中并缩放整个宿主。
         let flush_w = base_w.min(work.right - work.left);
@@ -7567,9 +7567,9 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         assert_eq!(r.right, work.right, "host should sit flush to work area right edge");
         assert_eq!(r.bottom, work.bottom, "host should sit flush to work area bottom edge");
         let (_, ht, cls) = screen_hit(r.right - 2, (r.top + r.bottom) / 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTRIGHT as usize));
         let (_, ht, cls) = screen_hit((r.left + side + r.right) / 2, r.bottom - 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTBOTTOM as usize));
         let (before, after, _) = do_edge_drag(
             POINT { x: r.right - 2, y: (r.top + r.bottom) / 2 },
             POINT { x: r.right - 102, y: (r.top + r.bottom) / 2 },
@@ -7605,7 +7605,7 @@ fn embedded_edge_resize_drag_fit_maximize_snap_and_tray() {
         assert_edge_ring_shows_client_white(host, wx, side, "tray restored nc");
         let r = rect(host);
         let (_, ht, cls) = screen_hit(r.right - 2, (r.top + r.bottom) / 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTRIGHT as usize));
         let (before, after, _) = do_edge_drag(
             POINT { x: r.right - 2, y: (r.top + r.bottom) / 2 },
             POINT { x: r.right - 102, y: (r.top + r.bottom) / 2 },
@@ -7632,7 +7632,7 @@ fn embedded_edge_resize_during_blocked_printwindow_stays_nonblocking() {
         send(wx, MOCK_SUB_RENDER, 1, 0);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("print-block test discovered wx", || {
             IsWindowVisible(host) != 0 && list_count(host) == 1
         });
@@ -7675,8 +7675,8 @@ fn embedded_edge_resize_during_blocked_printwindow_stays_nonblocking() {
 
         // 等接入保护窗结束，令角标采样线程进入 mock 子窗的 PrintWindow 阻塞点（静默模式不隐藏窗口）。
         thread::sleep(Duration::from_millis(360));
-        let hold_name = utf(&format!("Local\\FocusWindowPrintHold_{:x}", wx as usize));
-        let entered_name = utf(&format!("Local\\FocusWindowPrintEntered_{:x}", wx as usize));
+        let hold_name = utf(&format!("Local\\OneChatPrintHold_{:x}", wx as usize));
+        let entered_name = utf(&format!("Local\\OneChatPrintEntered_{:x}", wx as usize));
         let hold_ev = CreateEventW(null(), 1, 0, hold_name.as_ptr());
         let entered_ev = CreateEventW(null(), 1, 0, entered_name.as_ptr());
         assert!(!hold_ev.is_null() && !entered_ev.is_null());
@@ -7696,7 +7696,7 @@ fn embedded_edge_resize_during_blocked_printwindow_stays_nonblocking() {
         let (hitw, ht, cls) = screen_hit(start.x, start.y);
         assert_eq!(
             (cls.as_str(), ht),
-            ("FocusWindow.EdgeOverlay", HTRIGHT as usize)
+            ("OneChat.EdgeOverlay", HTRIGHT as usize)
         );
         let lp = (((start.y as u16) as isize) << 16) | ((start.x as u16) as isize);
         let mut move_to = POINT {
@@ -7736,7 +7736,7 @@ fn embedded_edge_resize_during_blocked_printwindow_stays_nonblocking() {
         let (hitw, ht, cls) = screen_hit((hr2.left + side + hr2.right) / 2, hr2.bottom - 2);
         assert_eq!(
             (cls.as_str(), ht),
-            ("FocusWindow.EdgeOverlay", HTBOTTOM as usize)
+            ("OneChat.EdgeOverlay", HTBOTTOM as usize)
         );
         let lp = ((((hr2.bottom - 2) as u16) as isize) << 16)
             | ((((hr2.left + side + hr2.right) / 2) as u16) as isize);
@@ -7783,7 +7783,7 @@ fn embedded_edge_resize_switches_between_wechat_and_qq() {
         wait_for("extra QQ hidden", || IsWindowVisible(q_extra) == 0);
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovered wx and qq", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -7846,7 +7846,7 @@ fn embedded_edge_resize_switches_between_wechat_and_qq() {
         // 当前微信活动：边缘命中微信覆盖层。
         let hr = rect(host);
         let (hitw, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTRIGHT as usize));
         assert_eq!(GetParent(hitw), wx_pane);
 
         // 切到 QQ：旧覆盖层隐藏，QQ 覆盖层显示并接管边缘（QQ 无关闭覆盖窗，右上角也是缩放）。
@@ -7863,10 +7863,10 @@ fn embedded_edge_resize_switches_between_wechat_and_qq() {
         });
         let hr = rect(host);
         let (hitw, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTRIGHT as usize));
         assert_eq!(GetParent(hitw), qq_pane);
         let (hitw, ht, cls) = screen_hit(hr.right - 2, hr.top + 2);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTTOPRIGHT as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTTOPRIGHT as usize));
         assert_eq!(GetParent(hitw), qq_pane);
         // QQ 客户窗自行 HWND_TOP 后重新布局，边缘层须恢复为 pane 顶层。
         SetWindowPos(
@@ -7882,7 +7882,7 @@ fn embedded_edge_resize_switches_between_wechat_and_qq() {
         wait_for("layout restores QQ edge overlay above client", || {
             let hr = rect(host);
             let (hitw, ht, cls) = screen_hit(hr.right - 2, (hr.top + hr.bottom) / 2);
-            cls == "FocusWindow.EdgeOverlay"
+            cls == "OneChat.EdgeOverlay"
                 && ht == HTRIGHT as usize
                 && GetParent(hitw) == qq_pane
                 && GetWindow(qq_pane, GW_CHILD) == qq_edge
@@ -7922,7 +7922,7 @@ fn embedded_edge_resize_switches_between_wechat_and_qq() {
         let mv = (((move_to.y as u16) as isize) << 16) | ((move_to.x as u16) as isize);
         let lp = (((start.y as u16) as isize) << 16) | ((start.x as u16) as isize);
         let (hitw, ht, cls) = screen_hit(start.x, start.y);
-        assert_eq!((cls.as_str(), ht), ("FocusWindow.EdgeOverlay", HTBOTTOM as usize));
+        assert_eq!((cls.as_str(), ht), ("OneChat.EdgeOverlay", HTBOTTOM as usize));
         post_synthetic_edge_drag(host, hitw, ht, lp, mv);
         wait_for("wx bottom edge drag resizes host", || {
             rect(host).bottom != hr.bottom
@@ -7994,7 +7994,7 @@ fn embedded_resize_sidebar_has_no_black_flash() {
         let wx = find(&wx_proc, w!("Qt51514QWindowIcon"));
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("flash test discovered wx", || {
             IsWindowVisible(host) != 0 && list_count(host) == 1
         });
@@ -8162,7 +8162,7 @@ fn dcomp_disable_env_keeps_dcrendertarget_and_printclient_consistent() {
             0
         );
         let app = Process(pi);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("dcomp-disable host visible", || IsWindowVisible(host) != 0);
         assert_eq!(send(host, QUERY_STATE, 8, 0), 0);
         let (cw, ch, full) = capture_client(host);
@@ -8198,7 +8198,7 @@ fn dual_wechat_switch_has_no_empty_gap_or_dirty_right() {
         );
         write_auto_attach_disabled(exe);
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("switch gap test discovered both wx", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -8368,7 +8368,7 @@ fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
         )
         .unwrap();
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("scrim host ready", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });
@@ -8383,7 +8383,7 @@ fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
             while !w.is_null() {
                 let mut cls = [0u16; 64];
                 let n = GetClassNameW(w, cls.as_mut_ptr(), 64);
-                if String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "FocusWindow.Scrim" {
+                if String::from_utf16_lossy(&cls[..n.max(0) as usize]) == "OneChat.Scrim" {
                     list.push(w);
                 }
                 w = GetWindow(w, GW_HWNDNEXT);
@@ -8418,7 +8418,7 @@ fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
         let mut set_dlg = null_mut();
         let mut scrim = null_mut();
         wait_for("settings dialog with scrim", || {
-            set_dlg = FindWindowW(w!("FocusWindow.Settings"), w!("设置"));
+            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
             let list = find_scrim();
             if !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0 && list.len() == 1 {
                 scrim = list[0];
@@ -8469,7 +8469,7 @@ fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
         PostMessageW(set_dlg, WM_LBUTTONUP, 0, set_lp(300, 255) as isize);
         let mut confirm = null_mut();
         wait_for("nested autostart confirm", || {
-            confirm = FindWindowW(w!("FocusWindow.Confirm"), w!("启用开机自动启动？"));
+            confirm = FindWindowW(w!("OneChat.Confirm"), w!("启用开机自动启动？"));
             !confirm.is_null() && IsWindowVisible(confirm) != 0
         });
         assert_eq!(GetWindow(confirm, GW_OWNER), set_dlg);
@@ -8512,7 +8512,7 @@ fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
         let mut manage = null_mut();
         let mut m_scrim = null_mut();
         wait_for("manage with scrim", || {
-            manage = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            manage = FindWindowW(w!("OneChat.Manage"), w!("窗口管理"));
             let list = find_scrim();
             if !manage.is_null() && IsWindowVisible(manage) != 0 && list.len() == 1 {
                 m_scrim = list[0];
@@ -8535,8 +8535,8 @@ fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
         });
 
         for (cmd, cls, title) in [
-            (102u32, w!("FocusWindow.Add"), w!("添加窗口")),
-            (115u32, w!("FocusWindow.Shortcuts"), w!("快捷键")),
+            (102u32, w!("OneChat.Add"), w!("添加窗口")),
+            (115u32, w!("OneChat.Shortcuts"), w!("快捷键")),
         ] {
             PostMessageW(host, WM_COMMAND, cmd as usize, 0);
             let mut dlg = null_mut();
@@ -8573,7 +8573,7 @@ fn rename_dialog_backfills_display_name_without_fixating() {
         )
         .unwrap();
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("rename host ready", || {
             IsWindowVisible(host) != 0 && list_count(host) == 1
         });
@@ -8585,7 +8585,7 @@ fn rename_dialog_backfills_display_name_without_fixating() {
             let mut dlg = null_mut();
             let mut edit = null_mut();
             wait_for("rename dialog", || {
-                dlg = FindWindowW(w!("FocusWindow.Rename"), w!("修改备注"));
+                dlg = FindWindowW(w!("OneChat.Rename"), w!("修改备注"));
                 if !dlg.is_null() && IsWindowVisible(dlg) != 0 {
                     edit = GetDlgItem(dlg, 103);
                 }
@@ -8606,7 +8606,7 @@ fn rename_dialog_backfills_display_name_without_fixating() {
         let sel = send(edit, 0x00B0 /* EM_GETSEL */, 0, 0);
         assert_eq!(sel & 0xffff, 0);
         assert_eq!(sel >> 16, "微信 1".encode_utf16().count());
-        let scrim = FindWindowW(w!("FocusWindow.Scrim"), null());
+        let scrim = FindWindowW(w!("OneChat.Scrim"), null());
         assert!(!scrim.is_null() && IsWindowVisible(scrim) != 0);
         assert_eq!(GetWindow(scrim, GW_OWNER), host);
         assert_eq!(IsWindowEnabled(host), 0);
@@ -8627,7 +8627,7 @@ fn rename_dialog_backfills_display_name_without_fixating() {
         send(dlg, WM_LBUTTONUP, 0, lp(330, 333)); // 保存
         wait_for("rename closed without fixating note", || {
             IsWindow(dlg) == 0
-                && FindWindowW(w!("FocusWindow.Scrim"), null()).is_null()
+                && FindWindowW(w!("OneChat.Scrim"), null()).is_null()
                 && IsWindowEnabled(host) != 0
         });
         let saved: serde_json::Value =
@@ -8654,18 +8654,18 @@ fn rename_dialog_backfills_display_name_without_fixating() {
                     .unwrap_or_default()
                     .contains("工作微信")
         });
-        assert!(FindWindowW(w!("FocusWindow.Scrim"), null()).is_null());
+        assert!(FindWindowW(w!("OneChat.Scrim"), null()).is_null());
 
         // 4) 已有自定义备注打开后确为当前备注；点击遮罩关闭不改动备注。
         let (dlg, edit) = open_rename();
         assert_eq!(text_of(edit), "工作微信");
-        let scrim = FindWindowW(w!("FocusWindow.Scrim"), null());
+        let scrim = FindWindowW(w!("OneChat.Scrim"), null());
         assert!(!scrim.is_null() && IsWindowVisible(scrim) != 0);
         send(scrim, WM_LBUTTONDOWN, 1, lp(10, 10));
         send(scrim, WM_LBUTTONUP, 0, lp(10, 10));
         wait_for("rename closed via scrim click", || {
             IsWindow(dlg) == 0
-                && FindWindowW(w!("FocusWindow.Scrim"), null()).is_null()
+                && FindWindowW(w!("OneChat.Scrim"), null()).is_null()
                 && IsWindowEnabled(host) != 0
         });
         assert_eq!(item_name(host, 0), "工作微信");
@@ -8683,7 +8683,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
     test_desktop("qq-classic", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("FocusWindow.json");
+        let config = exe.with_file_name("OneChat.json");
         fs::write(&config, r#"{"theme":205}"#).unwrap();
 
         let qq_proc = spawn(&qq, "--exact mock_qq_classic", label);
@@ -8710,7 +8710,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
         });
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("classic QQ detected without entering clients", || {
             IsWindowVisible(host) != 0 && send(host, QUERY_STATE, 9, 0) == 1
         });
@@ -8729,7 +8729,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
         send(host, WM_KEYDOWN, VK_F5 as usize, 0);
         let mut toast = null_mut();
         wait_for("manual F5 scan shows classic QQ toast", || {
-            toast = FindWindowW(w!("FocusWindow.Toast"), w!("提示"));
+            toast = FindWindowW(w!("OneChat.Toast"), w!("提示"));
             (send(host, QUERY_STATE, 4, 0) & 8) != 0
                 && !toast.is_null()
                 && IsWindowVisible(toast) != 0
@@ -8740,7 +8740,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
         PostMessageW(host, WM_COMMAND, 102, 0);
         let mut add_dlg = null_mut();
         wait_for("add dialog light with classic banner", || {
-            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            add_dlg = FindWindowW(w!("OneChat.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
         let ar = rect(add_dlg);
@@ -8761,7 +8761,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
         });
         PostMessageW(host, WM_COMMAND, 102, 0);
         wait_for("add dialog opens with hidden classic banner", || {
-            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            add_dlg = FindWindowW(w!("OneChat.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
         assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
@@ -8775,7 +8775,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
         PostMessageW(host, WM_COMMAND, 114, 0);
         let mut manage_dlg = null_mut();
         wait_for("manage dialog light with classic banner", || {
-            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            manage_dlg = FindWindowW(w!("OneChat.Manage"), w!("窗口管理"));
             !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
         });
         let mr = rect(manage_dlg);
@@ -8806,7 +8806,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
 
         PostMessageW(host, WM_COMMAND, 102, 0);
         wait_for("add dialog dark with 3 rows + classic banner", || {
-            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            add_dlg = FindWindowW(w!("OneChat.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
         assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
@@ -8816,7 +8816,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
 
         PostMessageW(host, WM_COMMAND, 114, 0);
         wait_for("manage dialog dark with 3 rows + classic banner", || {
-            manage_dlg = FindWindowW(w!("FocusWindow.Manage"), w!("窗口管理"));
+            manage_dlg = FindWindowW(w!("OneChat.Manage"), w!("窗口管理"));
             !manage_dlg.is_null() && IsWindowVisible(manage_dlg) != 0
         });
         assert_eq!(rect(manage_dlg).bottom - rect(manage_dlg).top, px(520));
@@ -8829,7 +8829,7 @@ fn qq_classic_mode_ignored_and_guides_user() {
 
         PostMessageW(host, WM_COMMAND, 102, 0);
         wait_for("add dialog light with 3 rows + classic banner", || {
-            add_dlg = FindWindowW(w!("FocusWindow.Add"), w!("添加窗口"));
+            add_dlg = FindWindowW(w!("OneChat.Add"), w!("添加窗口"));
             !add_dlg.is_null() && IsWindowVisible(add_dlg) != 0
         });
         assert_eq!(rect(add_dlg).bottom - rect(add_dlg).top, px(540));
@@ -8848,11 +8848,11 @@ fn qq_classic_mode_ignored_and_guides_user() {
         send(add_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("add dialog closed after shrink", || IsWindow(add_dlg) == 0);
 
-        // 确认 FocusWindow.json 未被经典模式 QQ 污染
+        // 确认 OneChat.json 未被经典模式 QQ 污染
         let saved_txt = fs::read_to_string(&config).unwrap_or_default();
         assert!(
             !saved_txt.contains("qq-"),
-            "FocusWindow.json must not store classic QQ: {saved_txt}"
+            "OneChat.json must not store classic QQ: {saved_txt}"
         );
 
         send(host, WM_COMMAND, 202, 0);
@@ -8920,8 +8920,8 @@ fn qq_reattach_with_retained_config_triggers_post_attach_repaint() {
     test_desktop("qq-reattach", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("FocusWindow.json");
-        // 模拟用户自定义窗口位置/尺寸被保存在 FocusWindow.json 中（而非默认居中 1160x770）。
+        let config = exe.with_file_name("OneChat.json");
+        // 模拟用户自定义窗口位置/尺寸被保存在 OneChat.json 中（而非默认居中 1160x770）。
         fs::write(
             &config,
             r#"{"theme":205,"window":[120,140,1120,790],"auto_attach_authorized":false}"#,
@@ -8936,7 +8936,7 @@ fn qq_reattach_with_retained_config_triggers_post_attach_repaint() {
             !q1.is_null()
         });
         let app1 = spawn(exe, "", label);
-        let host1 = find(&app1, w!("FocusWindow.Host"));
+        let host1 = find(&app1, w!("OneChat.Host"));
         wait_for("qq #1 discovered", || IsWindowVisible(host1) != 0 && list_count(host1) == 1);
         let host1_rect = rect(host1);
         send(host1, WM_COMMAND, 109, 0);
@@ -8972,7 +8972,7 @@ fn qq_reattach_with_retained_config_triggers_post_attach_repaint() {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
         let app2 = spawn(exe, "", label);
-        let host2 = find(&app2, w!("FocusWindow.Host"));
+        let host2 = find(&app2, w!("OneChat.Host"));
         wait_for("qq #2 discovered", || IsWindowVisible(host2) != 0 && list_count(host2) == 1);
         let hr = rect(host2);
         assert_eq!(
@@ -9030,7 +9030,7 @@ fn qq_switch_to_classic_while_embedded_detaches_then_reattaches() {
     test_desktop("qq-mode-switch", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("FocusWindow.json");
+        let config = exe.with_file_name("OneChat.json");
         fs::write(&config, r#"{"theme":205,"auto_attach_authorized":false}"#).unwrap();
         let qq_proc = spawn(&qq, "--exact mock_qq_single", label);
         let mut q = null_mut();
@@ -9039,7 +9039,7 @@ fn qq_switch_to_classic_while_embedded_detaches_then_reattaches() {
             !q.is_null()
         });
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("qq discovered", || IsWindowVisible(host) != 0 && list_count(host) == 1);
         send(host, WM_COMMAND, 109, 0);
         wait_for("qq embedded", || in_host(host, q) && qq_fills_pane(q));
@@ -9062,7 +9062,7 @@ fn qq_switch_to_classic_while_embedded_detaches_then_reattaches() {
         assert_eq!(IsWindow(pane), 0, "embedded pane must be destroyed after detach");
         let mut toast = null_mut();
         wait_for("classic detach toast", || {
-            toast = FindWindowW(w!("FocusWindow.Toast"), w!("提示"));
+            toast = FindWindowW(w!("OneChat.Toast"), w!("提示"));
             !toast.is_null() && IsWindowVisible(toast) != 0
         });
         let _ = send(q, MOCK_SIZE_INFO, 1, 0);
@@ -9140,7 +9140,7 @@ fn isolated_desktop_disables_glass_and_switches_wechat_qq_cleanly() {
     test_desktop("mica-glass-fallback", |exe, mock, label| unsafe {
         let qq = exe.with_file_name("QQ.exe");
         fs::copy(mock, &qq).unwrap();
-        let config = exe.with_file_name("FocusWindow.json");
+        let config = exe.with_file_name("OneChat.json");
         fs::write(&config, r#"{"theme":205,"auto_attach_authorized":false}"#).unwrap();
 
         let wx_proc = spawn(mock, "--exact mock_window", label);
@@ -9153,7 +9153,7 @@ fn isolated_desktop_disables_glass_and_switches_wechat_qq_cleanly() {
         });
 
         let app = spawn(exe, "", label);
-        let host = find(&app, w!("FocusWindow.Host"));
+        let host = find(&app, w!("OneChat.Host"));
         wait_for("host discovers both clients", || {
             IsWindowVisible(host) != 0 && list_count(host) == 2
         });

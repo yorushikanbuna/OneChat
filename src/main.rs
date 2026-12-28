@@ -38,7 +38,7 @@ fn wide(text: &str) -> Vec<u16> {
 use client::{Client, Kind};
 use desktop::Settings;
 
-const CLASS: *const u16 = w!("FocusWindow.Host");
+const CLASS: *const u16 = w!("OneChat.Host");
 const CLIENT_EVENT: u32 = WM_APP + 5;
 const RESIZE: u32 = WM_APP + 6;
 const MODAL_TRIGGER: u32 = WM_APP + 13;
@@ -316,6 +316,21 @@ fn should_defer_qq_pulse(
     primary_mouse_down || resizing || client_dragging || modal_open
 }
 
+fn should_retry_qq_pulse(
+    host_visible: bool,
+    host_iconic: bool,
+    host_foreground: bool,
+    current_parked: bool,
+    defer_input: bool,
+    retries: u8,
+    max_retries: u8,
+) -> bool {
+    if !host_visible || host_iconic || retries >= max_retries {
+        return false;
+    }
+    !host_foreground || current_parked || defer_input
+}
+
 unsafe fn primary_mouse_down() -> bool {
     let btn = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
         VK_RBUTTON
@@ -492,7 +507,7 @@ thread_local! {
 }
 
 unsafe fn alert(w: HWND, s: &str) {
-    MessageBoxW(w, wide(s).as_ptr(), w!("Focus Window"), MB_ICONWARNING);
+    MessageBoxW(w, wide(s).as_ptr(), w!("OneChat"), MB_ICONWARNING);
 }
 
 impl App {
@@ -1383,7 +1398,6 @@ impl App {
             c.kind == Kind::Qq
                 && c.embedded.is_some()
                 && c.valid()
-                && !c.parked()
                 && !c.hidden_by_close()
                 && c.qq_tsf_dirty()
         });
@@ -1398,20 +1412,7 @@ impl App {
         if self.in_qq_pulse
             || IsWindowVisible(self.host) == 0
             || IsIconic(self.host) != 0
-            || GetForegroundWindow() != self.host
         {
-            return;
-        }
-        if should_defer_qq_pulse(
-            primary_mouse_down(),
-            self.resizing,
-            self.client_drag.is_some(),
-            self.modal_open,
-        ) {
-            if self.qq_pulse_retries < QQ_PULSE_MAX_RETRIES {
-                self.qq_pulse_retries += 1;
-                SetTimer(self.host, QQ_PULSE_TIMER, QQ_PULSE_RETRY_MS, None);
-            }
             return;
         }
         let Some(i) = self.active_index() else {
@@ -1420,6 +1421,29 @@ impl App {
         };
         if !self.clients[i].qq_tsf_dirty() {
             self.qq_pulse_retries = 0;
+            return;
+        }
+        let host_fg = GetForegroundWindow() == self.host;
+        let parked = self.clients[i].parked();
+        let defer = should_defer_qq_pulse(
+            primary_mouse_down(),
+            self.resizing,
+            self.client_drag.is_some(),
+            self.modal_open,
+        );
+        if !host_fg || parked || defer {
+            if should_retry_qq_pulse(
+                true,
+                false,
+                host_fg,
+                parked,
+                defer,
+                self.qq_pulse_retries,
+                QQ_PULSE_MAX_RETRIES,
+            ) {
+                self.qq_pulse_retries += 1;
+                SetTimer(self.host, QQ_PULSE_TIMER, QQ_PULSE_RETRY_MS, None);
+            }
             return;
         }
         self.in_qq_pulse = true;
@@ -1522,10 +1546,7 @@ impl App {
                 c.unread_preview = None;
                 c.preview_probe_at = None;
                 c.last_notified_preview = None;
-            } else if c.preview_probe_at.is_none()
-                || (c.unread_preview.is_none()
-                    && c.preview_probe_at.is_some_and(|due| now >= due))
-            {
+            } else if c.preview_probe_at.is_none_or(|due| now >= due) {
                 if self
                     .account_tx
                     .try_send(client::UiaRequest::ProbePreview {
@@ -1536,7 +1557,8 @@ impl App {
                     })
                     .is_ok()
                 {
-                    c.preview_probe_at = Some(now + Duration::from_secs(2));
+                    let interval = if c.unread_preview.is_none() { 2 } else { 6 };
+                    c.preview_probe_at = Some(now + Duration::from_secs(interval));
                 }
             }
         }
@@ -1544,9 +1566,9 @@ impl App {
         self.sync_render();
         let unread = self.unread();
         let title = if unread > 0 {
-            format!("Focus Window · {unread} 个窗口有未读消息")
+            format!("OneChat · {unread} 个窗口有未读消息")
         } else {
-            "Focus Window".into()
+            "OneChat".into()
         };
         let wanted = wide(&title);
         let mut cur = [0u16; 128];
@@ -1652,28 +1674,43 @@ impl App {
             }
             return;
         }
-        if let DeferredWork::Switch { activate: true } = work {
-            if let Some(i) = self.active_index() {
-                if self.clients[i].embedded.is_some()
-                    && !self.clients[i].parked()
-                    && IsWindowVisible(self.host) != 0
-                    && IsIconic(self.host) == 0
-                    && !self.modal_open
-                    && GetForegroundWindow() == self.host
-                {
-                    self.clients[i].activate();
-                    let need_pulse = self.clients[i].qq_tsf_dirty();
-                    let c = &mut self.clients[i];
-                    if (c.account.is_none() && c.avatar_probe_at.is_none())
-                        || (c.badge_mode == desktop::BadgeMode::Account && c.account_avatar.is_none())
+        match work {
+            DeferredWork::Switch { activate: true } => {
+                if let Some(i) = self.active_index() {
+                    if self.clients[i].embedded.is_some()
+                        && !self.clients[i].parked()
+                        && IsWindowVisible(self.host) != 0
+                        && IsIconic(self.host) == 0
+                        && !self.modal_open
+                        && GetForegroundWindow() == self.host
                     {
-                        c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
-                    }
-                    if need_pulse {
-                        self.schedule_qq_tsf_pulse();
+                        self.clients[i].activate();
+                        let need_pulse = self.clients[i].qq_tsf_dirty();
+                        let c = &mut self.clients[i];
+                        if (c.account.is_none() && c.avatar_probe_at.is_none())
+                            || (c.badge_mode == desktop::BadgeMode::Account
+                                && c.account_avatar.is_none())
+                        {
+                            c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
+                        }
+                        if need_pulse {
+                            self.schedule_qq_tsf_pulse();
+                        }
                     }
                 }
             }
+            DeferredWork::SyncOnly => {
+                if IsWindowVisible(self.host) != 0
+                    && IsIconic(self.host) == 0
+                    && !self.modal_open
+                    && self
+                        .current()
+                        .is_some_and(|c| !c.parked() && c.qq_tsf_dirty())
+                {
+                    self.schedule_qq_tsf_pulse();
+                }
+            }
+            DeferredWork::Switch { activate: false } => {}
         }
     }
 
@@ -3097,6 +3134,9 @@ impl App {
             .is_some_and(|c| c.embedded.as_ref().is_some_and(|e| e.pane == pane))
         {
             self.focus_current_client(false);
+            if self.current().is_some_and(|c| c.qq_tsf_dirty()) {
+                self.schedule_qq_tsf_pulse();
+            }
         }
     }
 
@@ -4269,6 +4309,9 @@ impl App {
             WM_SETFOCUS if self.in_qq_pulse => return Some(0),
             WM_SETFOCUS => {
                 if self.focus_current_client(false) {
+                    if self.current().is_some_and(|c| c.qq_tsf_dirty()) {
+                        self.schedule_qq_tsf_pulse();
+                    }
                     return Some(0);
                 }
                 return None;
@@ -4738,7 +4781,7 @@ unsafe fn run_pending_modal(host: HWND) {
                                     dlg,
                                     cur_dark,
                                     "启用开机自动启动？",
-                                    "将在当前用户登录项添加 Focus Window。\n不会自动登录微信或 QQ 账号。",
+                                    "将在当前用户登录项添加 OneChat。\n不会自动登录微信或 QQ 账号。",
                                     "启用",
                                     false,
                                 )
@@ -4849,7 +4892,7 @@ unsafe fn run_pending_modal(host: HWND) {
                     if dialogs::show_confirm(
                         host,
                         cur_dark,
-                        "退出 Focus Window？",
+                        "退出 OneChat？",
                         "已接入的窗口将恢复独立运行。\n微信和 QQ 会保持登录，不会被关闭。",
                         "退出",
                         true,
@@ -5696,7 +5739,7 @@ unsafe fn run() {
     let host = CreateWindowExW(
         0,
         CLASS,
-        w!("Focus Window"),
+        w!("OneChat"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         x,
         y,
@@ -6297,4 +6340,22 @@ fn qq_pulse_defer_rules() {
     assert!(should_defer_qq_pulse(false, true, false, false));
     assert!(should_defer_qq_pulse(false, false, true, false));
     assert!(should_defer_qq_pulse(false, false, false, true));
+}
+
+#[test]
+fn qq_pulse_retry_rules() {
+    // 宿主隐藏或最小化时不重试，保留 dirty 等下次显示。
+    assert!(!should_retry_qq_pulse(false, false, false, true, true, 0, 40));
+    assert!(!should_retry_qq_pulse(true, true, false, true, true, 0, 40));
+    // 托盘重开过渡瞬间尚未获得前台时重试。
+    assert!(should_retry_qq_pulse(true, false, false, false, false, 0, 40));
+    // 尚未解停靠时重试。
+    assert!(should_retry_qq_pulse(true, false, true, true, false, 0, 40));
+    // 鼠标按下、缩放、拖拽或弹窗延迟时重试。
+    assert!(should_retry_qq_pulse(true, false, true, false, true, 0, 40));
+    // 重试次数耗尽时停止。
+    assert!(!should_retry_qq_pulse(true, false, false, false, false, 40, 40));
+    assert!(!should_retry_qq_pulse(true, false, true, true, false, 40, 40));
+    // 全部就绪时不需要延迟重试。
+    assert!(!should_retry_qq_pulse(true, false, true, false, false, 0, 40));
 }

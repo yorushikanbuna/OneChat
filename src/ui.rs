@@ -96,7 +96,7 @@ fn resolve_note(
 }
 
 // 内嵌应用图标（原型本身为 PNG，来自 docs/ui-design/assets）；微信与 QQ 图标改由 Direct2D 原生矢量精确绘制原型 SVG。
-const ICON_APP_PNG: &[u8] = include_bytes!("assets/focus-window.png");
+const ICON_APP_PNG: &[u8] = include_bytes!("assets/onechat.png");
 
 // 官方 docs/ui-design/assets/wechat.svg (viewBox 0 0 50 50)
 const WECHAT_SVG_GREEN: &str = "M4.77,20.83c0,3.73,1.97,7.09,5.06,9.36,.25,.18,.41,.47,.41,.81,0,.11-.02,.21-.05,.32-.25,.93-.64,2.43-.66,2.5-.03,.12-.08,.24-.08,.36,0,.27,.22,.5,.49,.5,.11,0,.19-.04,.28-.09l3.21-1.88c.24-.14,.5-.23,.78-.23,.15,0,.29,.02,.43,.07,1.5,.44,3.11,.68,4.78,.68,8.09,0,14.65-5.54,14.65-12.38s-6.56-12.38-14.65-12.38S4.77,13.99,4.77,20.83";
@@ -1340,7 +1340,7 @@ impl Scrim {
             return Self::none();
         }
         let module = GetModuleHandleW(null());
-        let cls = w!("FocusWindow.Scrim");
+        let cls = w!("OneChat.Scrim");
         let wc = WNDCLASSW {
             hInstance: module,
             lpfnWndProc: Some(scrim_proc),
@@ -3444,7 +3444,7 @@ pub unsafe fn show_popover_sized(
         return None;
     };
     let module = GetModuleHandleW(null());
-    let cls = w!("FocusWindow.Popover");
+    let cls = w!("OneChat.Popover");
     let wc = WNDCLASSW {
         hInstance: module,
         lpfnWndProc: Some(popover_proc),
@@ -3618,7 +3618,7 @@ impl HoverCard {
         if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
             let Ok(canvas) = Canvas::new() else { return };
             let module = GetModuleHandleW(null());
-            let cls = w!("FocusWindow.HoverCard");
+            let cls = w!("OneChat.HoverCard");
             let wc = WNDCLASSW {
                 hInstance: module,
                 lpfnWndProc: Some(hover_card_proc),
@@ -3855,16 +3855,22 @@ unsafe fn draw_unread_badge_transparent(
 }
 
 unsafe fn sample_rail_backdrop_dark(
-    _host: HWND,
+    host: HWND,
     screen_x: i32,
     screen_y: i32,
     fallback_dark: bool,
 ) -> bool {
+    let sx = screen_x + 4;
+    let sy = screen_y - 4;
+    let hit = WindowFromPoint(POINT { x: sx, y: sy });
+    if hit.is_null() || GetAncestor(hit, GA_ROOT) != host {
+        return fallback_dark;
+    }
     let dc = GetDC(null_mut());
     if dc.is_null() {
         return fallback_dark;
     }
-    let pixel = GetPixel(dc, screen_x + 4, (screen_y - 4).max(0));
+    let pixel = GetPixel(dc, sx, sy);
     ReleaseDC(null_mut(), dc);
     if pixel == CLR_INVALID {
         return fallback_dark;
@@ -3874,6 +3880,29 @@ unsafe fn sample_rail_backdrop_dark(
     let b = (pixel >> 16) & 0xff;
     let luma = (r * 77 + g * 150 + b * 29) >> 8;
     luma < 128
+}
+
+fn rail_items_visually_equal(a: &[ItemView], b: &[ItemView]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        let avatar_eq = match (&x.account_avatar, &y.account_avatar) {
+            (Some(ax), Some(ay)) => std::sync::Arc::ptr_eq(ax, ay),
+            (None, None) => true,
+            _ => false,
+        };
+        x.id == y.id
+            && x.kind == y.kind
+            && x.tint == y.tint
+            && x.badge_mode == y.badge_mode
+            && x.avatar_path == y.avatar_path
+            && avatar_eq
+            && x.badge_text == y.badge_text
+            && x.embedded == y.embedded
+            && x.unread == y.unread
+            && x.count == y.count
+    })
 }
 
 unsafe fn draw_rail_contents(w: HWND, dc: HDC, pw: i32, ph: i32, dpi: u32, st: &mut RailOverlayData) {
@@ -4254,7 +4283,7 @@ unsafe extern "system" fn rail_overlay_proc(w: HWND, m: u32, wp: usize, lp: isiz
                         PostMessageW(st.host, RAIL_REORDER, from_idx, to_idx as isize);
                     }
                 } else if let Some((from_idx, _)) = drag_start {
-                    if matches!(hit, RailHit::Account(_)) {
+                    if hit == RailHit::Account(from_idx) {
                         PostMessageW(st.host, RAIL_SELECT, from_idx, 0);
                     }
                 } else if pressed == hit {
@@ -4355,7 +4384,7 @@ impl RailOverlay {
             return false;
         };
         let module = GetModuleHandleW(null());
-        let cls = w!("FocusWindow.RailOverlay");
+        let cls = w!("OneChat.RailOverlay");
         let wc = WNDCLASSW {
             hInstance: module,
             lpfnWndProc: Some(rail_overlay_proc),
@@ -4434,6 +4463,24 @@ impl RailOverlay {
             return;
         }
         let st = &mut *ptr;
+        let cr = rect(host);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let ch_dip = (cr.bottom - cr.top).max(1) as f32 * 96.0 / dpi as f32;
+        let dip_r = compute_rail_overlay_dip_rect(ch_dip, kind, items.len(), only_unread);
+        let px_r = dip_to_px_rect(dip_r, dpi);
+        let mut tl = POINT { x: px_r.left, y: px_r.top };
+        ClientToScreen(host, &mut tl);
+        let target = [tl.x, tl.y, (px_r.right - px_r.left).max(1), (px_r.bottom - px_r.top).max(1)];
+        let need_show = IsWindowVisible(self.hwnd) == 0;
+        let geometry_or_theme_changed =
+            need_show || st.dark != dark || st.kind != kind || self.last_rect != Some(target);
+        let content_changed = st.active_id != active_id
+            || st.only_unread != only_unread
+            || st.update_available != update_available
+            || !rail_items_visually_equal(&st.items, items);
+        if !geometry_or_theme_changed && !content_changed {
+            return;
+        }
         if st.dark != dark {
             st.dark = dark;
             apply_flat_overlay_window(self.hwnd, dark);
@@ -4448,17 +4495,14 @@ impl RailOverlay {
         self.last_kind = Some(kind);
         self.last_count = items.len();
         self.last_only_unread = only_unread;
-
-        let cr = rect(host);
-        let dpi = GetDpiForWindow(host).max(96) as i32;
-        let ch_dip = (cr.bottom - cr.top).max(1) as f32 * 96.0 / dpi as f32;
-        let dip_r = compute_rail_overlay_dip_rect(ch_dip, kind, items.len(), only_unread);
-        let px_r = dip_to_px_rect(dip_r, dpi);
-        let mut tl = POINT { x: px_r.left, y: px_r.top };
-        ClientToScreen(host, &mut tl);
-        let target = [tl.x, tl.y, (px_r.right - px_r.left).max(1), (px_r.bottom - px_r.top).max(1)];
-        let need_show = IsWindowVisible(self.hwnd) == 0;
-        st.bg_is_dark = sample_rail_backdrop_dark(host, target[0], target[1], dark);
+        if geometry_or_theme_changed {
+            st.bg_is_dark = sample_rail_backdrop_dark(
+                host,
+                target[0],
+                target[1],
+                if need_show { dark } else { st.bg_is_dark },
+            );
+        }
         render_rail_layered(self.hwnd, st, Some(target));
         if need_show {
             ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -4580,9 +4624,6 @@ impl RailOverlay {
         }
         if IsWindowVisible(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_HIDE);
-        } else {
-            DestroyWindow(self.hwnd);
-            self.hwnd = null_mut();
         }
     }
 }
@@ -4671,7 +4712,7 @@ impl ToastWindow {
         if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
             let Ok(canvas) = Canvas::new() else { return };
             let module = GetModuleHandleW(null());
-            let cls = w!("FocusWindow.Toast");
+            let cls = w!("OneChat.Toast");
             let wc = WNDCLASSW {
                 hInstance: module,
                 lpfnWndProc: Some(toast_proc),
@@ -5225,7 +5266,7 @@ impl TrayUnreadPopup {
                 return false;
             };
             let module = GetModuleHandleW(null());
-            let cls = w!("FocusWindow.TrayUnreadPopup");
+            let cls = w!("OneChat.TrayUnreadPopup");
             let wc = WNDCLASSW {
                 style: CS_DBLCLKS,
                 hInstance: module,
@@ -5786,7 +5827,7 @@ pub unsafe fn show_edit_account(
         return None;
     };
     let module = GetModuleHandleW(null());
-    let cls = w!("FocusWindow.Rename");
+    let cls = w!("OneChat.Rename");
     let wc = WNDCLASSW {
         hInstance: module,
         lpfnWndProc: Some(edit_dlg_proc),
@@ -6087,7 +6128,7 @@ fn tray_popup_keepalive_positioning_and_hit_testing() {
 fn dcomp_font_and_fallback_contracts() {
     assert!(is_default_desktop_name("Default"));
     assert!(is_default_desktop_name("default"));
-    assert!(!is_default_desktop_name("FocusWindowTest-sidebar-flash-123"));
+    assert!(!is_default_desktop_name("OneChatTest-sidebar-flash-123"));
     assert!(!is_default_desktop_name(""));
     assert!(!dcomp_disabled_by_env(None));
     assert!(!dcomp_disabled_by_env(Some(std::ffi::OsStr::new("0"))));

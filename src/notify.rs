@@ -1476,7 +1476,7 @@ fn tray_flash_peak_and_retrigger() {
 fn qt_tray_rectangle() {
     use windows_sys::Win32::UI::Shell::*;
     unsafe {
-        let class = w!("FocusWindowTestTrayIconMessageWindowClass");
+        let class = w!("OneChatTestTrayIconMessageWindowClass");
         let module = GetModuleHandleW(null());
         let wc = WNDCLASSW {
             lpfnWndProc: Some(DefWindowProcW),

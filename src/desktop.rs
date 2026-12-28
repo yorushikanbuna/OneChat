@@ -57,9 +57,9 @@ pub fn format_unread_badge(count: u32) -> String {
 
 pub fn format_tray_tip(unread: &[ui::ItemView]) -> String {
     if unread.is_empty() {
-        return "Focus Window".to_owned();
+        return "OneChat".to_owned();
     }
-    let mut tip = format!("Focus Window · {} 个账号有未读", unread.len());
+    let mut tip = format!("OneChat · {} 个账号有未读", unread.len());
     for item in unread {
         tip.push('\n');
         tip.push_str(&item.name);
@@ -221,23 +221,36 @@ fn is_account_key(key: &str) -> bool {
     key.starts_with("wechat:account:") || key.starts_with("qq:account:")
 }
 
-fn resolve_config_paths(appdata: Option<&std::path::Path>, exe: &std::path::Path) -> (PathBuf, Option<PathBuf>) {
-    let legacy = exe.with_extension("json");
-    let primary = appdata
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|d| d.join("FocusWindow").join("FocusWindow.json"))
-        .unwrap_or_else(|| legacy.clone());
-    let migrate_from = (primary != legacy).then_some(legacy);
-    (primary, migrate_from)
+fn resolve_config_paths(
+    appdata: Option<&std::path::Path>,
+    exe: &std::path::Path,
+) -> (PathBuf, Vec<PathBuf>) {
+    let exe_json = exe.with_extension("json");
+    let old_portable = exe.with_file_name("FocusWindow.json");
+    let appdata_dir = appdata.filter(|p| !p.as_os_str().is_empty());
+    let primary = appdata_dir
+        .map(|d| d.join("OneChat").join("OneChat.json"))
+        .unwrap_or_else(|| exe_json.clone());
+    let mut candidates = Vec::new();
+    if let Some(d) = appdata_dir {
+        candidates.push(d.join("FocusWindow").join("FocusWindow.json"));
+    }
+    if exe_json != primary {
+        candidates.push(exe_json);
+    }
+    if old_portable != primary && !candidates.contains(&old_portable) {
+        candidates.push(old_portable);
+    }
+    (primary, candidates)
 }
 
-fn migrate_legacy_config_if_needed(primary: &std::path::Path, legacy: Option<&std::path::Path>) {
-    let Some(legacy_path) = legacy else {
-        return;
-    };
-    if primary.exists() || !legacy_path.is_file() {
+fn migrate_legacy_config_if_needed(primary: &std::path::Path, candidates: &[PathBuf]) {
+    if primary.exists() {
         return;
     }
+    let Some(legacy_path) = candidates.iter().find(|p| p.is_file()) else {
+        return;
+    };
     let Some(parent) = primary.parent() else {
         return;
     };
@@ -255,7 +268,7 @@ fn migrate_legacy_config_if_needed(primary: &std::path::Path, legacy: Option<&st
     }
 }
 
-fn config_paths() -> io::Result<(PathBuf, Option<PathBuf>)> {
+fn config_paths() -> io::Result<(PathBuf, Vec<PathBuf>)> {
     let exe = std::env::current_exe()?;
     let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
     Ok(resolve_config_paths(appdata.as_deref(), &exe))
@@ -267,7 +280,7 @@ impl Settings {
     }
     pub fn load() -> io::Result<Self> {
         let (primary, legacy) = config_paths()?;
-        migrate_legacy_config_if_needed(&primary, legacy.as_deref());
+        migrate_legacy_config_if_needed(&primary, &legacy);
         match fs::read(&primary) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
@@ -406,8 +419,8 @@ unsafe fn string_value(root: HKEY, key: *const u16, name: *const u16) -> Option<
 #[cfg(not(test))]
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 #[cfg(test)]
-const RUN: *const u16 = w!("Software\\FocusWindow.TestStartup");
-const APP: *const u16 = w!("FocusWindow");
+const RUN: *const u16 = w!("Software\\OneChat.TestStartup");
+const APP: *const u16 = w!("OneChat");
 fn startup_command() -> io::Result<String> {
     Ok(format!(
         "\"{}\" --startup",
@@ -1004,35 +1017,49 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
 #[test]
 fn config_appdata_migration_preserves_legacy_and_no_overwrite() {
     let base = std::env::temp_dir().join(format!(
-        "focuswindow_cfg_mig_{}",
+        "onechat_cfg_mig_{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&base);
     let appdata = base.join("appdata");
-    let exe = base.join("bin").join("FocusWindow.exe");
+    let exe = base.join("bin").join("OneChat.exe");
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    let (primary, legacy) = resolve_config_paths(Some(&appdata), &exe);
-    assert_eq!(primary, appdata.join("FocusWindow").join("FocusWindow.json"));
-    assert_eq!(legacy, Some(base.join("bin").join("FocusWindow.json")));
+    let (primary, candidates) = resolve_config_paths(Some(&appdata), &exe);
+    let old_appdata = appdata.join("FocusWindow").join("FocusWindow.json");
+    let exe_json = base.join("bin").join("OneChat.json");
+    let old_portable = base.join("bin").join("FocusWindow.json");
+    assert_eq!(primary, appdata.join("OneChat").join("OneChat.json"));
+    assert_eq!(candidates, vec![old_appdata.clone(), exe_json.clone(), old_portable.clone()]);
 
-    let legacy_path = legacy.unwrap();
-    let legacy_json = br#"{"theme":206}"#;
-    fs::write(&legacy_path, legacy_json).unwrap();
-    migrate_legacy_config_if_needed(&primary, Some(&legacy_path));
-    assert_eq!(fs::read(&primary).unwrap(), legacy_json);
-    assert_eq!(fs::read(&legacy_path).unwrap(), legacy_json);
+    // 1) 优先从旧版 %APPDATA%\FocusWindow\FocusWindow.json 迁移，且保留原文件。
+    fs::create_dir_all(old_appdata.parent().unwrap()).unwrap();
+    let old_appdata_json = br#"{"theme":206}"#;
+    let portable_json = br#"{"theme":204}"#;
+    fs::write(&old_appdata, old_appdata_json).unwrap();
+    fs::write(&old_portable, portable_json).unwrap();
+    migrate_legacy_config_if_needed(&primary, &candidates);
+    assert_eq!(fs::read(&primary).unwrap(), old_appdata_json);
+    assert_eq!(fs::read(&old_appdata).unwrap(), old_appdata_json);
+    assert_eq!(fs::read(&old_portable).unwrap(), portable_json);
 
-    // 新路径已存在时绝不覆盖
+    // 2) 新路径已存在时绝不覆盖。
     let new_json = br#"{"theme":205}"#;
     fs::write(&primary, new_json).unwrap();
-    fs::write(&legacy_path, br#"{"theme":204}"#).unwrap();
-    migrate_legacy_config_if_needed(&primary, Some(&legacy_path));
+    fs::write(&old_appdata, br#"{"theme":204}"#).unwrap();
+    migrate_legacy_config_if_needed(&primary, &candidates);
     assert_eq!(fs::read(&primary).unwrap(), new_json);
 
-    // APPDATA 缺省时退回 EXE 同目录
-    let (fb_primary, fb_legacy) = resolve_config_paths(None, &exe);
-    assert_eq!(fb_primary, legacy_path);
-    assert_eq!(fb_legacy, None);
+    // 3) 无旧 AppData 时从便携目录 FocusWindow.json 迁移，且保留原文件。
+    let _ = fs::remove_file(&primary);
+    let _ = fs::remove_file(&old_appdata);
+    migrate_legacy_config_if_needed(&primary, &candidates);
+    assert_eq!(fs::read(&primary).unwrap(), portable_json);
+    assert_eq!(fs::read(&old_portable).unwrap(), portable_json);
+
+    // 4) APPDATA 缺省时退回 EXE 同目录，候选仅包含旧便携 FocusWindow.json。
+    let (fb_primary, fb_candidates) = resolve_config_paths(None, &exe);
+    assert_eq!(fb_primary, exe_json);
+    assert_eq!(fb_candidates, vec![old_portable]);
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -1097,7 +1124,7 @@ fn unread_ranking_badges_and_tray_tip_utf16_truncation() {
     assert_eq!(format_unread_badge(99), "99");
     assert_eq!(format_unread_badge(100), "99+");
 
-    assert_eq!(format_tray_tip(&[]), "Focus Window");
+    assert_eq!(format_tray_tip(&[]), "OneChat");
     let tip = format_tray_tip(&ranked[..2]);
     assert!(tip.contains("高未读QQ：99+"));
     assert!(tip.contains("同数先：5"));
