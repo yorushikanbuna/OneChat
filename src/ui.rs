@@ -4603,6 +4603,24 @@ impl RailOverlay {
         Some(px_r)
     }
 
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub unsafe fn raise_above_host(&self) {
+        if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 && IsWindowVisible(self.hwnd) != 0 {
+            SetWindowPos(
+                self.hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub unsafe fn hide(&mut self) {
         self.last_rect = None;
         if self.hwnd.is_null() {

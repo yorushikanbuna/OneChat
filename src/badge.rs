@@ -705,7 +705,12 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
 
 // 仅在窄条缓冲内按每行头像右上角小块查找第一个带红色数字角标的非免打扰会话。
 // 同时接受模板识别出的 Badge::Count 与“大红圆 + 内部白色笔画”几何特征，避免抗锯齿漏判且 100% 排除 8x8 纯小红点。
-fn is_numbered_red_badge(pixels: &[u32], width: usize, dpi: usize, templates: &Templates) -> bool {
+pub(crate) fn is_numbered_red_badge(
+    pixels: &[u32],
+    width: usize,
+    dpi: usize,
+    templates: &Templates,
+) -> bool {
     if matches!(detect(pixels, width, dpi, templates), Some(Badge::Count(_))) {
         return true;
     }
@@ -891,7 +896,283 @@ pub(crate) unsafe fn find_wechat_badge_row(
     )
 }
 
-fn is_badge_red(p: u32) -> bool {
+pub(crate) struct WeChatUnreadRowCapture {
+    pub pixels: Vec<u32>,
+    pub width: usize,
+    pub height: usize,
+    pub dpi: i32,
+}
+
+// 在微信会话列表窄条中定位第一个带数字红标的坐标框（返回 strip 局部坐标 (bx0, by0, bx1, by1)）。
+// 严格排除 6×7~8×8 的免打扰/服务号纯红圆点，避免误将纯红点当成带消息数字的未读会话。
+pub(crate) fn locate_first_numbered_badge_in_strip(
+    strip: &[u32],
+    strip_w: usize,
+    strip_h: usize,
+    strip_origin: (i32, i32),
+    dpi: i32,
+    templates: &Templates,
+) -> Option<(usize, usize, usize, usize)> {
+    if strip_w == 0 || strip_h == 0 || strip.len() < strip_w * strip_h {
+        return None;
+    }
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let col_x0 = (px(90) - strip_origin.0).clamp(0, strip_w.saturating_sub(1) as i32) as usize;
+    let col_x1 = (px(132) - strip_origin.0).clamp(0, strip_w.saturating_sub(1) as i32) as usize;
+    if col_x1 < col_x0 {
+        return None;
+    }
+    let mut segs: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end = 0usize;
+    let mut gap = 0usize;
+    for y in 0..strip_h {
+        let row = y * strip_w;
+        let has_red = (col_x0..=col_x1).any(|x| is_badge_red(strip[row + x]));
+        if has_red {
+            if cur_start.is_none() {
+                cur_start = Some(y);
+            }
+            cur_end = y;
+            gap = 0;
+        } else if cur_start.is_some() {
+            gap += 1;
+            if gap > 2 {
+                segs.push((cur_start.take().unwrap(), cur_end));
+                gap = 0;
+            }
+        }
+    }
+    if let Some(s) = cur_start {
+        segs.push((s, cur_end));
+    }
+
+    let min_h = (10 * dpi / 96).max(8) as usize;
+    let pad = px(2).max(1) as usize;
+    let mut patch = Vec::new();
+    for (sy0, sy1) in segs {
+        if sy1 - sy0 + 1 < min_h {
+            continue;
+        }
+        let (mut bx0, mut bx1, mut by0, mut by1) = (strip_w, 0usize, strip_h, 0usize);
+        for y in sy0..=sy1 {
+            let row = y * strip_w;
+            for x in col_x0..=col_x1 {
+                if is_badge_red(strip[row + x]) {
+                    bx0 = bx0.min(x);
+                    bx1 = bx1.max(x);
+                    by0 = by0.min(y);
+                    by1 = by1.max(y);
+                }
+            }
+        }
+        if bx1 < bx0 || by1 < by0 {
+            continue;
+        }
+        let px0 = bx0.saturating_sub(pad);
+        let py0 = by0.saturating_sub(pad);
+        let px1 = (bx1 + pad).min(strip_w - 1);
+        let py1 = (by1 + pad).min(strip_h - 1);
+        let pw = px1 - px0 + 1;
+        patch.clear();
+        patch.reserve(pw * (py1 - py0 + 1));
+        for y in py0..=py1 {
+            let start = y * strip_w + px0;
+            patch.extend_from_slice(&strip[start..start + pw]);
+        }
+        if is_numbered_red_badge(&patch, pw, dpi as usize, templates) {
+            return Some((bx0, by0, bx1, by1));
+        }
+    }
+    None
+}
+
+fn pixel_luma(p: u32) -> i32 {
+    let [b, g, r, _] = p.to_le_bytes();
+    (r as i32 * 77 + g as i32 * 150 + b as i32 * 29) >> 8
+}
+
+fn pixel_max_diff(a: u32, b: u32) -> i32 {
+    let [b1, g1, r1, _] = a.to_le_bytes();
+    let [b2, g2, r2, _] = b.to_le_bytes();
+    r1.abs_diff(r2).max(g1.abs_diff(g2)).max(b1.abs_diff(b2)) as i32
+}
+
+// 探测微信会话列表右侧与聊天区之间的竖向分隔线位置（客户区 X 坐标）。
+fn detect_session_list_right_edge(
+    strip: &[u32],
+    strip_w: usize,
+    strip_h: usize,
+    strip_origin_x: i32,
+    dpi: i32,
+) -> i32 {
+    let px = |n: i32| (n * dpi + 48) / 96;
+    let strip_r = strip_origin_x + strip_w as i32;
+    let fallback = strip_r.min(px(308));
+    let scan_l = px(210).max(strip_origin_x + 4);
+    let scan_r = (strip_r - px(4)).min(px(450));
+    if scan_r <= scan_l || strip_h < 40 {
+        return fallback;
+    }
+    let y0 = px(20).clamp(0, (strip_h / 4) as i32) as usize;
+    let y1 = (strip_h as i32 - px(20)).max(y0 as i32 + 4) as usize;
+    let y1 = y1.min(strip_h);
+    let mut best_shift = None;
+    for cx in scan_l..=scan_r {
+        let sx = (cx - strip_origin_x) as usize;
+        if sx < 3 || sx + 3 >= strip_w {
+            continue;
+        }
+        let mut total = 0usize;
+        let mut border_hits = 0usize;
+        let mut shift_hits = 0usize;
+        let mut y = y0;
+        while y < y1 {
+            let row = y * strip_w;
+            let mid = strip[row + sx];
+            let left = strip[row + sx - 3];
+            let right = strip[row + sx + 3];
+            if pixel_max_diff(mid, left) >= 8 && pixel_max_diff(mid, right) >= 8 {
+                border_hits += 1;
+            }
+            if (pixel_luma(right) - pixel_luma(left)).abs() >= 6 {
+                shift_hits += 1;
+            }
+            total += 1;
+            y += 4;
+        }
+        if total < 10 {
+            return fallback;
+        }
+        if border_hits * 100 >= total * 65 {
+            return cx;
+        }
+        if best_shift.is_none() && shift_hits * 100 >= total * 80 {
+            best_shift = Some(cx);
+        }
+    }
+    best_shift.unwrap_or(fallback)
+}
+
+// 微信 4.x 关闭 UIA 时，仅内存抓拍会话列表窄条并裁出第一个带数字红标会话的文本区域（不落盘、不读聊天区）。
+pub(crate) unsafe fn capture_wechat_first_unread_row(
+    w: HWND,
+    templates: &Templates,
+) -> Option<WeChatUnreadRowCapture> {
+    let mut client = RECT::default();
+    if GetClientRect(w, &mut client) == 0 {
+        return None;
+    }
+    let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    if client.right < px(320) || client.bottom < px(160) {
+        return None;
+    }
+    let strip_l = px(58).clamp(0, client.right);
+    let strip_t = px(56).clamp(0, client.bottom);
+    let strip_r = client.right.min(px(460));
+    let strip_b = client.bottom.min(px(760));
+    if strip_r <= strip_l + px(80) || strip_b <= strip_t + px(60) {
+        return None;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return None;
+    }
+    let grab = |target: HWND, flags: u32, ox: i32, oy: i32| -> Option<Vec<u32>> {
+        let (tl, tt, tr, tb) = (strip_l - ox, strip_t - oy, strip_r - ox, strip_b - oy);
+        if tl < 0 || tt < 0 || tr <= tl || tb <= tt {
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: tr,
+                biHeight: -tb,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if bmp.is_null() {
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        let len = (tr * tb) as usize;
+        std::slice::from_raw_parts_mut(ptr.cast::<u32>(), len).fill(0);
+        let sw = (tr - tl) as usize;
+        let sh = (tb - tt) as usize;
+        let mut out = None;
+        let printed = if IntersectClipRect(dc, tl, tt, tr, tb) > 1 {
+            if let Some(_pw) = try_enter_print_window_for(w as usize) {
+                PrintWindow(target, dc, flags) != 0 && GdiFlush() != 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if printed {
+            let mut pixels = Vec::with_capacity(sw * sh);
+            for y in tt..tb {
+                let row = ptr.cast::<u32>().add((y * tr + tl) as usize);
+                pixels.extend_from_slice(std::slice::from_raw_parts(row, sw));
+            }
+            if let Some(&first) = pixels.first() {
+                if pixels.iter().any(|&p| (p & 0xffffff) != (first & 0xffffff)) {
+                    out = Some(pixels);
+                }
+            }
+        }
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        out
+    };
+    let strip = match find_render_subwindow(w) {
+        Some((_, _, _, true)) => grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0),
+        Some((sub, ox, oy, false)) => grab(sub, PW_CLIENTONLY, ox, oy)
+            .or_else(|| grab(w, PW_CLIENTONLY, 0, 0))
+            .or_else(|| grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0)),
+        None => grab(w, PW_CLIENTONLY, 0, 0)
+            .or_else(|| grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0)),
+    };
+    DeleteDC(dc);
+    let strip = strip?;
+    let strip_w = (strip_r - strip_l) as usize;
+    let strip_h = (strip_b - strip_t) as usize;
+    let (_bx0, by0, bx1, _by1) =
+        locate_first_numbered_badge_in_strip(&strip, strip_w, strip_h, (strip_l, strip_t), dpi, templates)?;
+    let splitter_x = detect_session_list_right_edge(&strip, strip_w, strip_h, strip_l, dpi);
+    let by0_c = strip_t + by0 as i32;
+    let bx1_c = strip_l + bx1 as i32;
+    let crop_l = px(117).max(bx1_c + px(1)).min(px(126)).clamp(strip_l, strip_r);
+    let crop_r = (splitter_x - px(6)).max(crop_l + px(80)).min(strip_r);
+    let crop_t = (by0_c - px(2)).max(strip_t);
+    let crop_b = (by0_c + px(54)).min(strip_b);
+    if crop_r <= crop_l + px(20) || crop_b <= crop_t + px(20) {
+        return None;
+    }
+    let sx0 = (crop_l - strip_l) as usize;
+    let sy0 = (crop_t - strip_t) as usize;
+    let cw = (crop_r - crop_l) as usize;
+    let ch = (crop_b - crop_t) as usize;
+    let mut pixels = Vec::with_capacity(cw * ch);
+    for y in sy0..(sy0 + ch) {
+        let start = y * strip_w + sx0;
+        pixels.extend_from_slice(&strip[start..start + cw]);
+    }
+    Some(WeChatUnreadRowCapture {
+        pixels,
+        width: cw,
+        height: ch,
+        dpi,
+    })
+}
+
+pub(crate) fn is_badge_red(p: u32) -> bool {
     let [b, g, r, _] = p.to_le_bytes();
     r > 180 && g < 128 && b < 145 && r.saturating_sub(g) > 85 && g.abs_diff(b) < 65
 }
@@ -1430,4 +1711,58 @@ fn light_background_multi_digits_plus_and_dot() {
         let buf = unsafe { render_badge_for_test("", bg) };
         assert_eq!(detect(&buf, 56, 96, &templates), Some(Badge::Dot), "bg {bg:#x}");
     }
+}
+
+#[test]
+fn locate_first_numbered_badge_skips_muted_dot_and_finds_digit() {
+    let templates = unsafe { Templates::build() };
+    let (sw, sh) = (260usize, 260usize);
+    let origin = (58i32, 56i32);
+    // 第 1 行（y=20..26）为 6x7 纯红点（服务号/免打扰，不应命中）
+    // 第 2 行（y=85..99）为 15x15 数字「1」角标（应命中）
+    let art = [
+        "      ...      ",
+        "    ........   ",
+        "  ...........  ",
+        "  ............ ",
+        " .....+#...... ",
+        " ....###.......",
+        ".....++#.......",
+        "......+#.......",
+        "......+#.......",
+        " .....+#.......",
+        " .....+#...... ",
+        "  ....+#...... ",
+        "  ...........  ",
+        "   .........   ",
+        "     .....     ",
+    ];
+    for bg in [0xf7f7f7u32, 0x191919u32] {
+        let mut strip = vec![bg; sw * sh];
+        for y in 20..26 {
+            strip[y * sw + 46..y * sw + 53].fill(0xfa5151);
+        }
+        for (dy, row) in art.iter().enumerate() {
+            for (dx, ch) in row.chars().enumerate() {
+                let px = match ch {
+                    '.' => 0xfa5151,
+                    '+' => 0xfca8a8,
+                    '#' => 0xffffff,
+                    _ => continue,
+                };
+                strip[(85 + dy) * sw + (40 + dx)] = px;
+            }
+        }
+        let found = locate_first_numbered_badge_in_strip(&strip, sw, sh, origin, 96, &templates);
+        assert_eq!(found, Some((40, 85, 54, 99)), "bg={bg:#x}");
+    }
+    // 模拟 1px 分隔线位于 client x = 308（strip x = 250）
+    let mut split_strip = vec![0xf7f7f7u32; sw * sh];
+    for y in 0..sh {
+        split_strip[y * sw + 250] = 0xe2e2e2;
+    }
+    assert_eq!(
+        detect_session_list_right_edge(&split_strip, sw, sh, origin.0, 96),
+        308
+    );
 }

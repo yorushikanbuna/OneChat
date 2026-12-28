@@ -9,7 +9,10 @@ use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_GUID, NIF_STATE, NIM_MODIFY, NIS_HIDDEN,
+    NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
+};
 
 pub const PULSE: usize = 3;
 pub const TRAY_INPUT: usize = 5;
@@ -765,6 +768,394 @@ unsafe fn wechat_tray_rects_snap(clients: &[TrayClient], guids: &[GUID]) -> Vec<
         assigned.push((num, rect));
     }
     assigned
+}
+
+#[derive(Clone, Copy)]
+pub enum TrayIconTarget {
+    Uid { hwnd: usize, uid: u32 },
+    Guid(GUID),
+}
+
+impl PartialEq for TrayIconTarget {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Uid { hwnd: h1, uid: u1 }, Self::Uid { hwnd: h2, uid: u2 }) => {
+                h1 == h2 && u1 == u2
+            }
+            (Self::Guid(a), Self::Guid(b)) => {
+                a.data1 == b.data1
+                    && a.data2 == b.data2
+                    && a.data3 == b.data3
+                    && a.data4 == b.data4
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TrayIconTarget {}
+
+unsafe fn set_tray_icon_hidden(target: TrayIconTarget, hidden: bool) -> bool {
+    let (hwnd, uid, guid, flags) = match target {
+        TrayIconTarget::Uid { hwnd, uid } => {
+            if hwnd == 0 || IsWindow(hwnd as HWND) == 0 {
+                return false;
+            }
+            (hwnd as HWND, uid, GUID::default(), NIF_STATE)
+        }
+        TrayIconTarget::Guid(g) => (null_mut(), 0, g, NIF_GUID | NIF_STATE),
+    };
+    let nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: uid,
+        uFlags: flags,
+        dwState: if hidden { NIS_HIDDEN } else { 0 },
+        dwStateMask: NIS_HIDDEN,
+        guidItem: guid,
+        ..Default::default()
+    };
+    Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+}
+
+unsafe fn tray_icon_rect(target: TrayIconTarget) -> Option<RECT> {
+    let id = match target {
+        TrayIconTarget::Uid { hwnd, uid } => {
+            if hwnd == 0 || IsWindow(hwnd as HWND) == 0 {
+                return None;
+            }
+            NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: hwnd as HWND,
+                uID: uid,
+                ..Default::default()
+            }
+        }
+        TrayIconTarget::Guid(g) => NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: null_mut(),
+            uID: 0,
+            guidItem: g,
+        },
+    };
+    let mut rect = RECT::default();
+    if Shell_NotifyIconGetRect(&id, &mut rect) == 0
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+    {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+unsafe fn is_tray_icon_visible(target: TrayIconTarget) -> bool {
+    tray_icon_rect(target).is_some()
+}
+
+unsafe fn find_wechat_uid_target(w: HWND, taken: &[TrayIconTarget]) -> Option<TrayIconTarget> {
+    let mut pid = 0u32;
+    let thread = GetWindowThreadProcessId(w, &mut pid);
+    if thread == 0 {
+        return None;
+    }
+    unsafe extern "system" fn visit_thread(hwnd: HWND, data: LPARAM) -> i32 {
+        let (taken, result) = &mut *(data as *mut (&[TrayIconTarget], Option<TrayIconTarget>));
+        if !class(hwnd).ends_with("TrayIconMessageWindowClass") {
+            return 1;
+        }
+        for uid in [0u32, 1] {
+            let target = TrayIconTarget::Uid {
+                hwnd: hwnd as usize,
+                uid,
+            };
+            if !taken.contains(&target) && is_tray_icon_visible(target) {
+                *result = Some(target);
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found: (&[TrayIconTarget], Option<TrayIconTarget>) = (taken, None);
+    EnumThreadWindows(
+        thread,
+        Some(visit_thread),
+        &mut found as *mut (&[TrayIconTarget], Option<TrayIconTarget>) as _,
+    );
+    if found.1.is_some() {
+        return found.1;
+    }
+    unsafe extern "system" fn visit_proc(hwnd: HWND, data: LPARAM) -> i32 {
+        let (target_pid, taken, result) =
+            &mut *(data as *mut (u32, &[TrayIconTarget], Option<TrayIconTarget>));
+        let mut wpid = 0;
+        GetWindowThreadProcessId(hwnd, &mut wpid);
+        if wpid != *target_pid || !class(hwnd).ends_with("TrayIconMessageWindowClass") {
+            return 1;
+        }
+        for uid in [0u32, 1] {
+            let target = TrayIconTarget::Uid {
+                hwnd: hwnd as usize,
+                uid,
+            };
+            if !taken.contains(&target) && is_tray_icon_visible(target) {
+                *result = Some(target);
+                return 0;
+            }
+        }
+        1
+    }
+    let mut found_proc: (u32, &[TrayIconTarget], Option<TrayIconTarget>) = (pid, taken, None);
+    EnumWindows(
+        Some(visit_proc),
+        &mut found_proc as *mut (u32, &[TrayIconTarget], Option<TrayIconTarget>) as _,
+    );
+    found_proc.2
+}
+
+unsafe fn qq_thread_all_embedded(owner_thread: u32, clients: &[Client]) -> bool {
+    let mut found_any = false;
+    for other in clients {
+        if other.kind == Kind::Qq
+            && other.valid()
+            && GetWindowThreadProcessId(other.hwnd, null_mut()) == owner_thread
+        {
+            found_any = true;
+            if other.embedded.is_none() || other.hidden_by_close() {
+                return false;
+            }
+        }
+    }
+    found_any
+}
+
+unsafe fn find_qq_uid_target(
+    c: &Client,
+    clients: &[Client],
+    qq_uids: &[u32],
+    existing_hidden: &[(u64, TrayIconTarget)],
+) -> Option<TrayIconTarget> {
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        if class(w) == "Electron_NotifyIconHostWindow" {
+            (*(data as *mut Vec<HWND>)).push(w);
+        }
+        1
+    }
+    let thread = GetWindowThreadProcessId(c.hwnd, null_mut());
+    if thread == 0 {
+        return None;
+    }
+    let mut owners: Vec<HWND> = Vec::new();
+    EnumThreadWindows(thread, Some(visit), &mut owners as *mut _ as _);
+    let [owner] = owners.as_slice() else {
+        return None;
+    };
+    let owner_thread = GetWindowThreadProcessId(*owner, null_mut());
+    if !qq_thread_all_embedded(owner_thread, clients) {
+        return None;
+    }
+    let owner_key = *owner as usize;
+    if let Some(&(_, reused)) = existing_hidden.iter().find(|&&(_, target)| {
+        matches!(target, TrayIconTarget::Uid { hwnd, .. } if hwnd == owner_key)
+    }) {
+        return Some(reused);
+    }
+    let mut candidates = qq_uids.to_vec();
+    for fallback in [3u32, 1, 2, 0] {
+        if !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+    }
+    for uid in candidates {
+        let target = TrayIconTarget::Uid {
+            hwnd: owner_key,
+            uid,
+        };
+        if is_tray_icon_visible(target) {
+            return Some(target);
+        }
+    }
+    None
+}
+
+// 管理被隐藏的已接入客户端原生系统托盘图标；确保安全归属校验、跨闪烁持续隐藏与退出/弹出无损恢复。
+pub struct NativeTrayHider {
+    hidden: Vec<(u64, TrayIconTarget)>,
+    cached_ids: (Vec<GUID>, Vec<u32>),
+    ids_at: Option<Instant>,
+}
+
+impl Default for NativeTrayHider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeTrayHider {
+    pub fn new() -> Self {
+        Self {
+            hidden: Vec::new(),
+            cached_ids: (Vec::new(), Vec::new()),
+            ids_at: None,
+        }
+    }
+
+    pub fn force_refresh(&mut self) {
+        self.ids_at = None;
+    }
+
+    pub unsafe fn restore_for(&mut self, client_id: u64) {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.hidden.len());
+        for entry in self.hidden.drain(..) {
+            if entry.0 == client_id {
+                removed.push(entry.1);
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.hidden = kept;
+        let mut restored = Vec::new();
+        for target in removed {
+            if !self.hidden.iter().any(|&(_, t)| t == target) && !restored.contains(&target) {
+                set_tray_icon_hidden(target, false);
+                restored.push(target);
+            }
+        }
+    }
+
+    pub unsafe fn restore_all(&mut self) {
+        let mut restored = Vec::new();
+        for (_, target) in self.hidden.drain(..) {
+            if !restored.contains(&target) {
+                set_tray_icon_hidden(target, false);
+                restored.push(target);
+            }
+        }
+    }
+
+    pub unsafe fn sync(&mut self, clients: &[Client], enabled: bool, qq_classic_count: usize) {
+        if !enabled {
+            self.restore_all();
+            return;
+        }
+        // Pass 1：恢复已弹出、失效、收至原生托盘或与未接入/经典模式 QQ 共享托盘线程的图标。
+        let mut kept = Vec::with_capacity(self.hidden.len());
+        let mut dropped = Vec::new();
+        for (cid, target) in self.hidden.drain(..) {
+            let uid_alive = match target {
+                TrayIconTarget::Uid { hwnd, .. } => hwnd != 0 && IsWindow(hwnd as HWND) != 0,
+                TrayIconTarget::Guid(_) => true,
+            };
+            let keep = uid_alive
+                && clients.iter().find(|c| c.id == cid).is_some_and(|c| {
+                    if c.embedded.is_none() || c.hidden_by_close() || !c.valid() {
+                        return false;
+                    }
+                    if c.kind == Kind::Qq {
+                        if qq_classic_count > 0 {
+                            return false;
+                        }
+                        let tid = GetWindowThreadProcessId(c.hwnd, null_mut());
+                        return tid != 0 && qq_thread_all_embedded(tid, clients);
+                    }
+                    true
+                });
+            if keep {
+                kept.push((cid, target));
+            } else {
+                dropped.push(target);
+            }
+        }
+        self.hidden = kept;
+        let mut restored = Vec::new();
+        for target in dropped {
+            if !self.hidden.iter().any(|&(_, t)| t == target) && !restored.contains(&target) {
+                set_tray_icon_hidden(target, false);
+                restored.push(target);
+            }
+        }
+
+        // Pass 2：Explorer 重启或客户端重建图标后重新施加隐藏。
+        let mut rehidden = Vec::new();
+        for &(_, target) in &self.hidden {
+            if !rehidden.contains(&target) {
+                if is_tray_icon_visible(target) {
+                    set_tray_icon_hidden(target, true);
+                }
+                rehidden.push(target);
+            }
+        }
+
+        // Pass 3：为新接入且符合安全条件的客户端隐藏原生托盘图标。
+        let need_new = clients.iter().any(|c| {
+            c.embedded.is_some()
+                && !c.hidden_by_close()
+                && c.valid()
+                && !self.hidden.iter().any(|&(id, _)| id == c.id)
+        });
+        if !need_new {
+            return;
+        }
+        if self
+            .ids_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            self.cached_ids = tray_ids();
+            self.ids_at = Some(Instant::now());
+        }
+        let all_wechat_embedded = clients
+            .iter()
+            .filter(|c| c.kind == Kind::WeChat && c.valid())
+            .all(|c| c.embedded.is_some() && !c.hidden_by_close());
+
+        for c in clients {
+            if c.embedded.is_none()
+                || c.hidden_by_close()
+                || !c.valid()
+                || self.hidden.iter().any(|&(id, _)| id == c.id)
+            {
+                continue;
+            }
+            let taken: Vec<TrayIconTarget> = self.hidden.iter().map(|&(_, t)| t).collect();
+            let target = match c.kind {
+                Kind::WeChat => find_wechat_uid_target(c.hwnd, &taken).or_else(|| {
+                    if !all_wechat_embedded {
+                        return None;
+                    }
+                    self.cached_ids.0.iter().find_map(|&g| {
+                        let cand = TrayIconTarget::Guid(g);
+                        if taken.contains(&cand) {
+                            return None;
+                        }
+                        let r = tray_icon_rect(cand)?;
+                        ((r.right - r.left) <= 96 && (r.bottom - r.top) <= 96).then_some(cand)
+                    })
+                }),
+                Kind::Qq => {
+                    if qq_classic_count > 0 {
+                        None
+                    } else {
+                        find_qq_uid_target(c, clients, &self.cached_ids.1, &self.hidden)
+                    }
+                }
+            };
+            if let Some(target) = target {
+                let already_hidden = self.hidden.iter().any(|&(_, t)| t == target);
+                if already_hidden || set_tray_icon_hidden(target, true) {
+                    self.hidden.push((c.id, target));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for NativeTrayHider {
+    fn drop(&mut self) {
+        unsafe {
+            self.restore_all();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1541,5 +1932,118 @@ fn qt_tray_rectangle() {
             status == 0,
             inside.is_some()
         );
+    }
+}
+
+#[test]
+fn native_tray_hider_hides_persists_through_flash_and_restores() {
+    use windows_sys::Win32::UI::Shell::{NIF_ICON, NIM_ADD, NIM_DELETE};
+    unsafe {
+        let class = w!("OneChatTestHideTrayIconWindowClass");
+        let module = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(DefWindowProcW),
+            hInstance: module,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let owner = CreateWindowExW(
+            0,
+            class,
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        assert!(!owner.is_null());
+        let base_icon = LoadIconW(module, 101 as _);
+        let flash_icon = LoadIconW(null_mut(), IDI_APPLICATION);
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as _,
+            hWnd: owner,
+            uID: 7,
+            uFlags: NIF_ICON,
+            hIcon: base_icon,
+            ..Default::default()
+        };
+        assert_ne!(Shell_NotifyIconW(NIM_ADD, &data), 0);
+        let target = TrayIconTarget::Uid {
+            hwnd: owner as usize,
+            uid: 7,
+        };
+        let wait_tray_visible = |t: TrayIconTarget, expected: bool, timeout: Duration| -> bool {
+            let start = Instant::now();
+            loop {
+                if is_tray_icon_visible(t) == expected {
+                    return true;
+                }
+                if start.elapsed() >= timeout {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let visible_before = wait_tray_visible(target, true, Duration::from_millis(300));
+        let rect_before = tray_icon_rect(target);
+        let hidden_ok = set_tray_icon_hidden(target, true);
+        let hid_in_time = if visible_before {
+            wait_tray_visible(target, false, Duration::from_millis(500))
+        } else {
+            true
+        };
+        let rect_after_hide = tray_icon_rect(target);
+
+        data.hIcon = flash_icon;
+        let flash_ok = Shell_NotifyIconW(NIM_MODIFY, &data) != 0;
+        if visible_before {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let rect_after_flash = tray_icon_rect(target);
+        let visible_after_flash = rect_after_flash.is_some();
+
+        let restore_ok = set_tray_icon_hidden(target, false);
+        let restored_in_time = if visible_before {
+            wait_tray_visible(target, true, Duration::from_millis(500))
+        } else {
+            true
+        };
+        let rect_after_restore = tray_icon_rect(target);
+
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        DestroyWindow(owner);
+        UnregisterClassW(class, module);
+
+        assert!(hidden_ok, "NIM_MODIFY(NIS_HIDDEN) should succeed");
+        assert!(flash_ok, "child NIM_MODIFY(NIF_ICON) flash should succeed");
+        assert!(restore_ok, "NIM_MODIFY(dwState=0) restore should succeed");
+        let fmt = |o: Option<RECT>| o.map(|r| (r.left, r.top, r.right, r.bottom));
+        if visible_before {
+            assert!(
+                hid_in_time,
+                "tray icon should be hidden (size={}, before={:?}, after={:?}, flash={:?}, restore={:?})",
+                size_of::<NOTIFYICONDATAW>(),
+                fmt(rect_before),
+                fmt(rect_after_hide),
+                fmt(rect_after_flash),
+                fmt(rect_after_restore)
+            );
+            assert!(
+                !visible_after_flash,
+                "tray icon should stay hidden across child icon flash (flash={:?})",
+                fmt(rect_after_flash)
+            );
+            assert!(
+                restored_in_time,
+                "tray icon should be restored (restore={:?})",
+                fmt(rect_after_restore)
+            );
+        }
     }
 }

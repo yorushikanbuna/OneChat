@@ -185,6 +185,10 @@ impl AccountProfile {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -196,6 +200,8 @@ pub struct Settings {
     pub notes: BTreeMap<String, String>,
     pub profiles: BTreeMap<String, AccountProfile>,
     pub auto_attach_authorized: Option<bool>,
+    #[serde(default = "default_true")]
+    pub hide_client_tray: bool,
     #[serde(default)]
     pub auto_check_update: bool,
 }
@@ -211,6 +217,7 @@ impl Default for Settings {
             notes: BTreeMap::new(),
             profiles: BTreeMap::new(),
             auto_attach_authorized: None,
+            hide_client_tray: true,
             // 私有分支默认关闭上游自动更新检查，避免静默提示覆盖闭源上游版本。
             auto_check_update: false,
         }
@@ -1314,4 +1321,17 @@ fn glass_host_enable_and_fallback_contracts() {
         }
         DestroyWindow(tmp);
     }
+}
+
+#[test]
+fn settings_hide_client_tray_defaults_true_and_round_trips() {
+    let legacy: Settings = serde_json::from_str(r#"{"theme":1}"#).unwrap();
+    assert!(legacy.hide_client_tray);
+
+    let mut cfg = Settings::default();
+    assert!(cfg.hide_client_tray);
+    cfg.hide_client_tray = false;
+    let json = serde_json::to_string(&cfg).unwrap();
+    let parsed: Settings = serde_json::from_str(&json).unwrap();
+    assert!(!parsed.hide_client_tray);
 }

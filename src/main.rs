@@ -47,6 +47,8 @@ const QQ_TSF_PULSE: u32 = WM_APP + 39;
 const QQ_PULSE_TIMER: usize = 16;
 const QQ_PULSE_RETRY_MS: u32 = 25;
 const QQ_PULSE_MAX_RETRIES: u8 = 40;
+const QQ_CURTAIN_TIMER: usize = 17;
+const QQ_CURTAIN_HOLD_MS: u32 = 110;
 static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
 const SCAN_TIMER: usize = 1;
 const BADGE_TIMER: usize = 2;
@@ -451,6 +453,7 @@ struct App {
     last_balloon_client_id: Option<u64>,
     in_qq_pulse: bool,
     qq_pulse_retries: u8,
+    qq_curtain: Option<client::ScreenCurtain>,
     tray_popup: ui::TrayUnreadPopup,
     tile_scales: HashMap<u64, f32>,
     text_alpha: f32,
@@ -470,6 +473,7 @@ struct App {
     taskbar_badge: notify::TaskbarBadge,
     native_click: notify::NativeClick,
     tray_flash: notify::TrayFlash,
+    native_tray: notify::NativeTrayHider,
     startup: bool,
     startup_auto_attach: bool,
     shell: u32,
@@ -559,6 +563,7 @@ impl App {
             last_balloon_client_id: None,
             in_qq_pulse: false,
             qq_pulse_retries: 0,
+            qq_curtain: None,
             tray_popup: ui::TrayUnreadPopup::new(),
             tile_scales: HashMap::new(),
             text_alpha: 1.0,
@@ -578,6 +583,7 @@ impl App {
             taskbar_badge,
             native_click: notify::NativeClick::default(),
             tray_flash,
+            native_tray: notify::NativeTrayHider::new(),
             startup: startup_args.startup,
             startup_auto_attach,
             shell: {
@@ -673,6 +679,7 @@ impl App {
             autostart: desktop::autostart(),
             auto_attach: self.settings.auto_attach_enabled(),
             auto_check_update: self.settings.auto_check_update,
+            hide_client_tray: self.settings.hide_client_tray,
             current_version: updater::CURRENT_VERSION.to_owned(),
             update: self.update_view(),
             status,
@@ -1051,6 +1058,7 @@ impl App {
         if self.modal_open {
             return;
         }
+        self.clear_qq_curtain();
         self.hover_card.hide();
         self.tray_popup.hide();
         self.pending_modal = Some(modal);
@@ -1407,6 +1415,11 @@ impl App {
         }
     }
 
+    unsafe fn clear_qq_curtain(&mut self) {
+        KillTimer(self.host, QQ_CURTAIN_TIMER);
+        self.qq_curtain = None;
+    }
+
     unsafe fn run_qq_tsf_pulse(&mut self) {
         KillTimer(self.host, QQ_PULSE_TIMER);
         if self.in_qq_pulse
@@ -1446,9 +1459,11 @@ impl App {
             }
             return;
         }
+        self.clear_qq_curtain();
         self.in_qq_pulse = true;
         self.control_guard = Some(Instant::now());
-        let outcome = self.clients[i].pulse_qq_top_level_activation(self.host, &mut self.taskbar_badge);
+        let (outcome, curtain) =
+            self.clients[i].pulse_qq_top_level_activation(self.host, &mut self.taskbar_badge);
         self.in_qq_pulse = false;
         match outcome {
             client::QqPulseOutcome::Busy => {
@@ -1460,6 +1475,12 @@ impl App {
             client::QqPulseOutcome::Pulsed => {
                 self.qq_pulse_retries = 0;
                 self.sync_rail_overlay();
+                self.rail_overlay.raise_above_host();
+                if let Some(c) = curtain {
+                    c.demote_below_rail(self.rail_overlay.hwnd());
+                    self.qq_curtain = Some(c);
+                    SetTimer(self.host, QQ_CURTAIN_TIMER, QQ_CURTAIN_HOLD_MS, None);
+                }
             }
             client::QqPulseOutcome::NotNeeded | client::QqPulseOutcome::Skipped => {
                 self.qq_pulse_retries = 0;
@@ -1537,6 +1558,10 @@ impl App {
     }
 
     unsafe fn update_badges(&mut self) {
+        self.update_badges_inner(true);
+    }
+
+    unsafe fn update_badges_inner(&mut self, update_rail: bool) {
         let now = Instant::now();
         for c in &mut self.clients {
             if c.embedded.is_none() || !c.valid() {
@@ -1563,7 +1588,7 @@ impl App {
             }
         }
         self.pulse.sync(self.host, self.pending().is_some());
-        self.sync_render();
+        self.sync_render_inner(update_rail);
         let unread = self.unread();
         let title = if unread > 0 {
             format!("OneChat · {unread} 个窗口有未读消息")
@@ -1591,6 +1616,11 @@ impl App {
             KillTimer(self.host, notify::TRAY_INPUT);
             self.native_click = notify::NativeClick::default();
         }
+        self.native_tray.sync(
+            &self.clients,
+            self.settings.hide_client_tray,
+            self.qq_classic_count,
+        );
         self.update_badges();
     }
 
@@ -1896,19 +1926,21 @@ impl App {
         let mut detached = 0usize;
         while i > 0 {
             i -= 1;
-            if self.clients[i].classic_mode_while_embedded()
-                && self.clients[i].detach_classic(&mut self.taskbar_badge)
-            {
-                let c = self.clients.remove(i);
-                self.tray_flash.forget(c.number);
-                self.native_click.forget(c.number);
-                if self.active_id == Some(c.id) {
-                    self.active_id = None;
+            if self.clients[i].classic_mode_while_embedded() {
+                let cid = self.clients[i].id;
+                self.native_tray.restore_for(cid);
+                if self.clients[i].detach_classic(&mut self.taskbar_badge) {
+                    let c = self.clients.remove(i);
+                    self.tray_flash.forget(c.number);
+                    self.native_click.forget(c.number);
+                    if self.active_id == Some(c.id) {
+                        self.active_id = None;
+                    }
+                    if self.focused_id == Some(c.id) {
+                        self.focused_id = None;
+                    }
+                    detached += 1;
                 }
-                if self.focused_id == Some(c.id) {
-                    self.focused_id = None;
-                }
-                detached += 1;
             }
         }
         if detached == 0 {
@@ -1932,6 +1964,7 @@ impl App {
         let name = c.name();
         let closed_id = c.id;
         let closed_num = c.number;
+        self.native_tray.restore_for(closed_id);
         if self.clients[i].detach_keep_hidden(&mut self.taskbar_badge) {
             self.clients.remove(i);
             self.tray_flash.forget(closed_num);
@@ -2100,6 +2133,7 @@ impl App {
         if i >= self.clients.len() {
             return;
         }
+        self.clear_qq_curtain();
         if self.clients[i].hidden_by_close() {
             self.avoid_hidden_by_close(i);
             self.layout();
@@ -2130,7 +2164,7 @@ impl App {
             self.clients[i].acknowledge();
             self.tray_flash.acknowledge(self.clients[i].number);
         }
-        self.update_badges();
+        self.update_badges_inner(!switching);
         let already_laid_out = same_account
             && self.deferred_work.is_none()
             && self.clients[i]
@@ -2172,6 +2206,7 @@ impl App {
                 return;
             }
             self.clients[i].place(area, true, true, false, true);
+            self.sync_rail_overlay();
             let mut old_deferred = false;
             if let Some(p) = prev_idx {
                 if p != i
@@ -2599,6 +2634,7 @@ impl App {
             self.flush_pending_close_toast();
             return ok;
         }
+        self.native_tray.restore_for(id);
         if !self.clients[idx].detach(&mut self.taskbar_badge, true) {
             self.show_toast("窗口未能弹出，请稍后重试");
             return false;
@@ -3051,6 +3087,7 @@ impl App {
             hr.top = ny;
         }
 
+        self.clear_qq_curtain();
         let start_host = POINT { x: hr.left, y: hr.top };
         self.client_drag = Some(ClientDrag {
             hwnd,
@@ -3438,6 +3475,8 @@ impl App {
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
+        self.clear_qq_curtain();
+        self.native_tray.restore_all();
         let mut ok = true;
         for c in &mut self.clients {
             ok &= if c.hidden_by_close() {
@@ -4211,6 +4250,11 @@ impl App {
             }
             WM_TIMER if wp == SCAN_TIMER => {
                 self.scan();
+                self.native_tray.sync(
+                    &self.clients,
+                    self.settings.hide_client_tray,
+                    self.qq_classic_count,
+                );
             }
             WM_TIMER if wp == BADGE_TIMER => {
                 self.expire_toast_if_due();
@@ -4286,9 +4330,11 @@ impl App {
                 return Some(self.pulse.state_bits() | ((self.total_unread() as isize) << 8));
             }
             WM_TIMER if wp == QQ_PULSE_TIMER => self.run_qq_tsf_pulse(),
+            WM_TIMER if wp == QQ_CURTAIN_TIMER => self.clear_qq_curtain(),
             QQ_TSF_PULSE => self.run_qq_tsf_pulse(),
             WM_ACTIVATE if self.in_qq_pulse => return Some(0),
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
+                self.clear_qq_curtain();
                 self.hover_card.hide();
                 self.deactivate_all();
                 return None;
@@ -4382,11 +4428,13 @@ impl App {
             CLIENT_EVENT if self.in_qq_pulse => return Some(0),
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
+                self.clear_qq_curtain();
                 self.resizing = true;
                 badge::set_paused(true);
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                self.clear_qq_curtain();
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
                 self.hover_card.hide();
@@ -4400,6 +4448,7 @@ impl App {
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
+                self.clear_qq_curtain();
                 KillTimer(w, PARK_TIMER);
                 self.expire_toast_if_due();
                 let restored = self.layout_inner(false);
@@ -4412,6 +4461,7 @@ impl App {
                 }
             }
             WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
+                self.clear_qq_curtain();
                 self.sync_client_positions();
                 self.rail_overlay.sync_pos(w);
                 return None;
@@ -4421,6 +4471,7 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
+                self.clear_qq_curtain();
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.hover_card.hide();
@@ -4458,6 +4509,7 @@ impl App {
                 self.layout_inner(false);
             }
             WM_DPICHANGED => {
+                self.clear_qq_curtain();
                 let r = *(lp as *const RECT);
                 SetWindowPos(
                     w,
@@ -4480,6 +4532,7 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE => {
+                self.clear_qq_curtain();
                 KillTimer(w, FAST_BADGE_TIMER);
                 KillTimer(w, FIT_TIMER);
                 self.save_window_rect();
@@ -4640,6 +4693,12 @@ impl App {
                     self.tray_v4 = v4;
                 }
                 self.hide_qq_tabs();
+                self.native_tray.force_refresh();
+                self.native_tray.sync(
+                    &self.clients,
+                    self.settings.hide_client_tray,
+                    self.qq_classic_count,
+                );
                 self.taskbar_badge.reapply(w, self.total_unread());
                 if !self.tray && IsWindowVisible(w) == 0 {
                     ShowWindow(w, SW_SHOWNOACTIVATE);
@@ -4670,6 +4729,7 @@ unsafe fn run_pending_modal(host: HWND) {
             return None;
         }
         let modal = app.pending_modal.take()?;
+        app.clear_qq_curtain();
         app.modal_open = true;
         client::set_pane_modal_open(true);
         let keep_rail = matches!(
@@ -4817,6 +4877,22 @@ unsafe fn run_pending_modal(host: HWND) {
                                 }
                             });
                         }
+                        dialogs::SettingsAction::ToggleHideClientTray => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.settings.hide_client_tray =
+                                            !app.settings.hide_client_tray;
+                                        app.native_tray.sync(
+                                            &app.clients,
+                                            app.settings.hide_client_tray,
+                                            app.qq_classic_count,
+                                        );
+                                        app.save();
+                                    }
+                                }
+                            });
+                        }
                         dialogs::SettingsAction::CheckUpdate => {
                             APP.with(|cell| {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
@@ -4867,6 +4943,7 @@ unsafe fn run_pending_modal(host: HWND) {
                             autostart: desktop::autostart(),
                             auto_attach: true,
                             auto_check_update: true,
+                            hide_client_tray: true,
                             current_version: updater::CURRENT_VERSION.to_owned(),
                             update: updater::UpdateView::Idle,
                             status: status_msg,
