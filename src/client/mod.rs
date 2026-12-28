@@ -1,12 +1,10 @@
 mod avatar;
 mod discover;
-mod embed;
 mod ocr;
-mod overlays;
 mod uia;
+mod window;
 
 use super::*;
-use std::cell::Cell;
 
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -15,15 +13,11 @@ use std::time::{Duration, Instant};
 pub use avatar::Avatar;
 pub(crate) use avatar::{detect_wechat_rail_avatar_rect, extract_avatar};
 pub use discover::{discover, discover_qq_classic_count, parse_account_name};
-pub(crate) use embed::restore_placement;
-pub use embed::nc_insets;
 pub(crate) use ocr::parse_wechat_ocr_row;
-pub use overlays::{
-    disable_window_ime_tsf, set_pane_client_drag, set_pane_glass, set_pane_modal_open,
-    set_pane_theme,
-};
 pub use uia::account_worker;
 pub(crate) use uia::{format_qq_preview_parts, parse_wechat_cell_preview};
+pub(crate) use window::restore_placement;
+pub use window::{disable_window_ime_tsf, nc_insets};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -48,8 +42,6 @@ pub fn next_generation() -> u64 {
 
 pub const ACCOUNT_READY: u32 = WM_APP + 9;
 pub const NEXT_UNREAD_MISS: u32 = WM_APP + 15;
-pub const PANE_CLICK: u32 = WM_APP + 16;
-pub const PANE_INPUT: u32 = WM_APP + 18;
 pub const WECOM_MAIN_PROFILE: &str = "wecom:main-window";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,18 +51,7 @@ pub enum Kind {
     WeCom,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SurfaceSync {
-    Unchanged,
-    Restored,
-    Deferred,
-}
-
 impl Kind {
-    pub fn can_embed(self) -> bool {
-        self == Self::WeChat
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::WeChat => "微信",
@@ -110,6 +91,26 @@ impl UnreadPreview {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+pub struct NativeDock {
+    pub placement: WINDOWPLACEMENT,
+    pub orig_exstyle: u32,
+    pub was_visible: bool,
+    pub parked: bool,
+    pub cached_insets: FrameInsets,
+    pub last_target_rect: Option<RECT>,
+    pub last_badge_sample: Option<Instant>,
+    pub self_move_until: Option<Instant>,
+    pub self_hide_until: Option<Instant>,
+}
+
 pub struct Client {
     #[allow(dead_code)]
     pub id: u64,
@@ -129,7 +130,6 @@ pub struct Client {
     pub account_avatar: Option<Arc<Avatar>>,
     pub avatar_probe_at: Option<Instant>,
     pub avatar_rechecks_left: u8,
-    pub focus: HWND,
     pub badge: bool,
     pub badge_count: u32,
     pub flash: bool,
@@ -138,49 +138,12 @@ pub struct Client {
     // 按窗口记录本次尚未查看的提醒，拖拽改变顺序不会改变目标。
     pub pending: Option<Instant>,
     pub failed: Option<&'static str>,
-    pub embedded: Option<Embedded>,
     pub native_dock: Option<NativeDock>,
     pub unread_preview: Option<UnreadPreview>,
     pub preview_probe_at: Option<Instant>,
     pub preview_sig: Option<(u32, u32, bool, bool)>,
     pub preview_empty_retries: u8,
     pub last_notified_preview: Option<(String, String)>,
-}
-
-pub struct NativeDock {
-    pub placement: WINDOWPLACEMENT,
-    pub orig_exstyle: u32,
-    pub was_visible: bool,
-    pub parked: bool,
-    pub hidden_by_close: bool,
-    pub last_badge_sample: Option<Instant>,
-    pub self_move_until: Option<Instant>,
-    pub self_hide_until: Option<Instant>,
-}
-
-pub struct Embedded {
-    pub pane: HWND,
-    pub surface: HWND,
-    pub overlay: HWND,
-    pub edge_overlay: HWND,
-    pub parked: bool,
-    pub hidden_by_close: bool,
-    pub last_badge_sample: Option<Instant>,
-    pub attached_at: u64,
-    orig_parent: HWND,
-    was_visible: bool,
-    placement: WINDOWPLACEMENT,
-    style: u32,
-    exstyle: u32,
-    last_screen_pos: Cell<Option<(i32, i32)>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ControlAction {
-    Minimize,
-    Maximize,
-    Close,
-    Refit,
 }
 
 impl Client {
@@ -192,30 +155,10 @@ impl Client {
         }
     }
     pub fn is_docked(&self) -> bool {
-        self.embedded.is_some() || self.native_dock.is_some()
+        self.native_dock.is_some()
     }
     pub fn parked(&self) -> bool {
-        self.embedded
-            .as_ref()
-            .is_some_and(|e| e.parked)
-            || self.native_dock.as_ref().is_some_and(|d| d.parked)
-    }
-    pub fn hidden_by_close(&self) -> bool {
-        self.embedded
-            .as_ref()
-            .is_some_and(|e| e.hidden_by_close)
-            || self.native_dock.as_ref().is_some_and(|d| d.hidden_by_close)
-    }
-    pub fn set_hidden_by_close(&mut self, hidden: bool) {
-        if let Some(e) = &mut self.embedded {
-            e.hidden_by_close = hidden;
-            if hidden {
-                e.last_screen_pos.set(None);
-            }
-        }
-        if let Some(d) = &mut self.native_dock {
-            d.hidden_by_close = hidden;
-        }
+        self.native_dock.as_ref().is_some_and(|d| d.parked)
     }
     pub fn unread_count(&self) -> u32 {
         if self.is_docked() {
@@ -328,7 +271,6 @@ pub enum UiaRequest {
         generation: u64,
         cancel_gen: u64,
         kind: Kind,
-        pane: usize,
         after_current: bool,
     },
 }
@@ -345,7 +287,9 @@ pub struct AccountResult {
 
 impl AccountResult {
     pub fn matches(&self, c: &Client) -> bool {
-        c.id == self.id && c.hwnd as usize == self.hwnd && c.pid == self.pid
+        c.id == self.id
+            && c.hwnd as usize == self.hwnd
+            && c.pid == self.pid
             && (self.avatar_at.is_none() || self.avatar_at == c.avatar_probe_at)
     }
 }

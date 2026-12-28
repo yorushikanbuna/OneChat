@@ -12,48 +12,13 @@ use self::tray_badge::{BADGE_TIMER, FAST_BADGE_TIMER};
 use super::*;
 
 pub(super) use self::events::winproc;
-#[cfg(test)]
-pub(crate) use self::tests::test_client;
 
 const MODAL_TRIGGER: u32 = WM_APP + 13;
 const BOSS_KEY_HOTKEY_ID: i32 = 1;
-const FIT_TIMER: usize = 6;
+const DOCK_REFIT_TIMER: usize = 6;
 const TOAST_TIMER: usize = 8;
-const CLIENT_DRAG_TIMER: usize = 10;
-const PARK_TIMER: usize = 11;
-const DBLCLK_MAX_TIMER: usize = 12;
-
-const FIT_RETRY_MS: u32 = 120;
-const FIT_MAX_RETRIES: u8 = 10;
 
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
-
-fn next_fit_retry(current: u8, max: u8, need_retry: bool) -> Option<u8> {
-    if !need_retry || current >= max {
-        None
-    } else {
-        Some(current + 1)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeferredWork {
-    SyncOnly,
-    Switch { activate: bool },
-}
-
-#[derive(Clone, Copy, Default)]
-struct SyncOutcome {
-    restored: bool,
-    deferred: bool,
-}
-
-struct ClientDrag {
-    hwnd: HWND,
-    start_cursor: POINT,
-    start_host: POINT,
-    last_host: POINT,
-}
 
 enum PendingModal {
     TrayMenu,
@@ -70,8 +35,6 @@ pub(super) struct Render {
     canvas: ui::Canvas,
     view: ui::HostView,
     layout: ui::Layout,
-    pane_brush_light: HBRUSH,
-    pane_brush_dark: HBRUSH,
     active_idx: isize,
     focused_vis: isize,
     total_clients: usize,
@@ -88,8 +51,6 @@ impl Render {
             canvas,
             view,
             layout: ui::Layout::default(),
-            pane_brush_light: CreateSolidBrush(ui::colorref(0xFAFAFA)),
-            pane_brush_dark: CreateSolidBrush(ui::colorref(0x141414)),
             active_idx: -1,
             focused_vis: -1,
             total_clients: 0,
@@ -100,23 +61,14 @@ impl Render {
     }
 }
 
-impl Drop for Render {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.pane_brush_light.is_null() {
-                DeleteObject(self.pane_brush_light as _);
-            }
-            if !self.pane_brush_dark.is_null() {
-                DeleteObject(self.pane_brush_dark as _);
-            }
-        }
-    }
-}
-
 pub(super) struct App {
     pub(super) host: HWND,
     pub(super) clients: Vec<Client>,
     qq_classic_count: usize,
+    stage_rect: RECT,
+    docked_bar_mode: bool,
+    pseudo_maximized: bool,
+    restore_stage_rect: Option<RECT>,
     syncing_from_native_dock: bool,
     active_id: Option<u64>,
     focused_id: Option<u64>,
@@ -132,7 +84,6 @@ pub(super) struct App {
     toast_win: ui::ToastWindow,
     hover_card: ui::HoverCard,
     last_esc_toast: Option<Instant>,
-    wechat_self_hide_at: Option<(u64, Instant)>,
     last_balloon_client_id: Option<u64>,
     tray_popup: ui::TrayUnreadPopup,
     pending_modal: Option<PendingModal>,
@@ -164,18 +115,11 @@ pub(super) struct App {
     account_tx: std::sync::mpsc::SyncSender<client::UiaRequest>,
     account_rx: std::sync::mpsc::Receiver<client::AccountResult>,
     control_guard: Option<Instant>,
-    client_drag: Option<ClientDrag>,
-    last_pane_click: Option<(HWND, POINT, u64)>,
-    last_pane_input: Option<Instant>,
     switch_quiet_at: Option<Instant>,
-    fit_retries: u8,
-    deferred_work: Option<DeferredWork>,
     resizing: bool,
-    pending_close_toast: Option<String>,
 }
 
 thread_local! {
-    // Win32 可在 ShowWindow / SetParent 内重入：绘制状态独立存放，永不因业务逻辑重入丢帧。
     pub(super) static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     pub(super) static RENDER: RefCell<Option<Render>> = const { RefCell::new(None) };
     static ACTIVE_DLG: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
@@ -184,15 +128,15 @@ thread_local! {
 impl App {
     pub(super) unsafe fn new(
         host: HWND,
-        mut canvas: ui::Canvas,
+        canvas: ui::Canvas,
         settings: Settings,
         startup: bool,
     ) -> Self {
         let dark = settings.dark();
-        client::set_pane_theme(dark);
-        let glass = desktop::title_style(host, dark, canvas.is_dcomp_active());
-        client::set_pane_glass(glass);
-        canvas.set_glass_host(glass);
+        desktop::title_style(host, dark, true);
+        let mut stage_rect = RECT::default();
+        GetWindowRect(host, &mut stage_rect);
+        ui::set_host_stage_state(host, stage_rect, false, false);
         RENDER.with(|cell| *cell.borrow_mut() = Some(Render::new(dark, canvas)));
         RegisterShellHookWindow(host);
         let pulse = notify::Pulse::new();
@@ -207,6 +151,10 @@ impl App {
             host,
             clients: vec![],
             qq_classic_count: 0,
+            stage_rect,
+            docked_bar_mode: false,
+            pseudo_maximized: false,
+            restore_stage_rect: None,
             syncing_from_native_dock: false,
             active_id: None,
             focused_id: None,
@@ -222,7 +170,6 @@ impl App {
             toast_win: ui::ToastWindow::new(),
             hover_card: ui::HoverCard::new(),
             last_esc_toast: None,
-            wechat_self_hide_at: None,
             last_balloon_client_id: None,
             tray_popup: ui::TrayUnreadPopup::new(),
             pending_modal: None,
@@ -258,14 +205,8 @@ impl App {
             account_tx,
             account_rx,
             control_guard: None,
-            client_drag: None,
-            last_pane_click: None,
-            last_pane_input: None,
             switch_quiet_at: None,
-            fit_retries: 0,
-            deferred_work: None,
             resizing: false,
-            pending_close_toast: None,
         }
     }
 
@@ -350,10 +291,7 @@ impl App {
     }
 
     unsafe fn show_toast(&mut self, msg: impl Into<String>) {
-        if IsWindowVisible(self.host) == 0
-            || IsIconic(self.host) != 0
-            || self.has_blocked_hidden_client()
-        {
+        if IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
             self.clear_toast();
             return;
         }
@@ -443,9 +381,7 @@ impl App {
         let dpi = GetDpiForWindow(self.host).max(96) as i32;
         let vis = self.visible_indices();
         let pending_free = self.clients.iter().filter(|c| !c.is_docked()).count();
-        let cur_state = self
-            .current()
-            .map(|c| (c.is_docked(), pending_free));
+        let cur_state = self.current().map(|c| (c.is_docked(), pending_free));
         ui::compute_layout(
             r.right,
             r.bottom,
@@ -461,8 +397,14 @@ impl App {
         let l = self.current_layout();
         let dip_r = l.hit_rect(hit)?;
         let mut r = ui::dip_to_px_rect(dip_r, l.dpi);
-        let mut tl = POINT { x: r.left, y: r.top };
-        let mut br = POINT { x: r.right, y: r.bottom };
+        let mut tl = POINT {
+            x: r.left,
+            y: r.top,
+        };
+        let mut br = POINT {
+            x: r.right,
+            y: r.bottom,
+        };
         ClientToScreen(self.host, &mut tl);
         ClientToScreen(self.host, &mut br);
         r.left = tl.x;
@@ -487,7 +429,7 @@ impl App {
             header_dark: self.header_dark,
             only_unread: self.only_unread,
             dark: self.dark,
-            maximized: IsZoomed(self.host) != 0,
+            maximized: self.pseudo_maximized || IsZoomed(self.host) != 0,
             visible_items,
             active_id: self.active_id,
             active_item,
@@ -523,13 +465,7 @@ impl App {
     }
 
     unsafe fn invalidate_host(&self) {
-        if self.current().is_some_and(Client::is_docked) {
-            let mut r = ui::rect(self.host);
-            r.bottom = ui::embed_area(self.host).top;
-            InvalidateRect(self.host, &r, 0);
-        } else {
-            InvalidateRect(self.host, null(), 0);
-        }
+        InvalidateRect(self.host, null(), 0);
     }
 
     unsafe fn redraw_host(&mut self) {
@@ -541,56 +477,39 @@ impl App {
         if IsWindow(self.host) == 0 {
             return;
         }
-        let mut wp = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
+        let dpi = GetDpiForWindow(self.host).max(96) as i32;
+        let min_w = ui::scale(ui::min_host_width(), dpi);
+        let min_h = ui::scale(ui::MIN_HOST_H, dpi);
+        let (r, next_max) = if self.docked_bar_mode {
+            let saved = if self.pseudo_maximized {
+                self.restore_stage_rect.unwrap_or(self.stage_rect)
+            } else {
+                self.stage_rect
+            };
+            (saved, self.pseudo_maximized)
+        } else {
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(self.host, &mut wp) == 0 {
+                return;
+            }
+            (
+                wp.rcNormalPosition,
+                wp.showCmd == SW_SHOWMAXIMIZED as u32 || IsZoomed(self.host) != 0,
+            )
         };
-        if GetWindowPlacement(self.host, &mut wp) == 0 {
+        if r.right - r.left < min_w.min(300) || r.bottom - r.top < min_h.min(200) {
             return;
         }
-        let r = wp.rcNormalPosition;
-        if r.right - r.left < 300 || r.bottom - r.top < 200 {
-            return;
-        }
+        // 绝不将 40 DIP 顶栏高度写入配置文件，始终保存完整阶段高度。
         let next_rect = Some([r.left, r.top, r.right, r.bottom]);
-        let next_max = wp.showCmd == SW_SHOWMAXIMIZED as u32 || IsZoomed(self.host) != 0;
         if self.settings.window != next_rect || self.settings.maximized != next_max {
             self.settings.window = next_rect;
             self.settings.maximized = next_max;
             self.save();
         }
-    }
-
-    unsafe fn deactivate_all(&self) {
-        for c in &self.clients {
-            c.deactivate();
-        }
-    }
-
-    unsafe fn focus_current_client(&self, notify_activate: bool) -> bool {
-        if self.modal_open
-            || self.keyboard_focus
-            || self.client_drag.is_some()
-            || IsWindowVisible(self.host) == 0
-            || IsIconic(self.host) != 0
-        {
-            return false;
-        }
-        let Some(c) = self
-            .current()
-            .filter(|c| c.embedded.is_some() && !c.parked() && !c.hidden_by_close())
-        else {
-            return false;
-        };
-        let focused = c.focus_embedded();
-        if notify_activate && focused {
-            PostMessageW(c.hwnd, WM_NCACTIVATE, 1, 0);
-            if c.kind != Kind::Qq {
-                PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
-            }
-            c.force_sync_screen_pos();
-        }
-        focused
     }
 
     unsafe fn save(&mut self) {
@@ -619,69 +538,42 @@ impl App {
 
     unsafe fn show(&mut self, target: Option<usize>) {
         client::cancel_focus_unread();
-        KillTimer(self.host, PARK_TIMER);
         if let Some(i) = target.filter(|&i| i < self.clients.len()) {
-            if self.clients[i].hidden_by_close() {
-                self.avoid_hidden_by_close(i);
-            } else {
-                if IsWindowVisible(self.host) != 0
-                    && IsIconic(self.host) == 0
-                    && self.active_index() != Some(i)
-                {
-                    SetForegroundWindow(self.host);
-                    self.select(i, true);
-                    self.flush_pending_close_toast();
-                    return;
-                }
-                if self.active_index() != Some(i) {
-                    if let Some(old) = self.active_index().and_then(|p| self.clients.get(p)) {
-                        self.deactivate_client_to_host(old);
-                    }
-                    KillTimer(self.host, FAST_BADGE_TIMER);
-                    self.switch_quiet_at = Some(Instant::now());
-                }
-                self.active_id = Some(self.clients[i].id);
-                self.focused_id = Some(self.clients[i].id);
-                self.sync_render();
+            if IsWindowVisible(self.host) != 0
+                && IsIconic(self.host) == 0
+                && self.active_index() != Some(i)
+            {
+                SetForegroundWindow(self.host);
+                self.select(i, true);
+                return;
             }
+            if self.active_index() != Some(i) {
+                KillTimer(self.host, FAST_BADGE_TIMER);
+                self.switch_quiet_at = Some(Instant::now());
+            }
+            self.active_id = Some(self.clients[i].id);
+            self.focused_id = Some(self.clients[i].id);
+            self.sync_render();
         }
         if let Some(idx) = self.active_index() {
-            self.avoid_hidden_by_close(idx);
-        }
-        if let Some(idx) = self.active_index() {
-            if self.clients[idx].is_docked() && !self.clients[idx].hidden_by_close() {
+            if self.clients[idx].is_docked() {
                 self.clients[idx].acknowledge();
                 let num = self.clients[idx].number;
                 self.tray_flash.acknowledge(num);
                 self.update_badges();
             }
         }
-        let has_blocked_hidden = self.has_blocked_hidden_client();
         let was_hidden_or_iconic = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
-        if was_hidden_or_iconic && !has_blocked_hidden {
-            self.sync_surfaces_for_restore();
-        }
-        if has_blocked_hidden {
-            SetWindowPos(
-                self.host,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        } else {
-            ShowWindow(
-                self.host,
-                if IsIconic(self.host) != 0 {
-                    SW_RESTORE
-                } else {
-                    SW_SHOW
-                },
-            );
-            SetForegroundWindow(self.host);
-        }
+        self.sync_host_geometry_mode();
+        ShowWindow(
+            self.host,
+            if IsIconic(self.host) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        SetForegroundWindow(self.host);
         if was_hidden_or_iconic {
             self.wake_badge_timer();
         }
@@ -690,75 +582,31 @@ impl App {
             self.show_native_dock(idx, true);
         } else {
             self.park_all_native_docks();
-        }
-        self.flush_pending_close_toast();
-        if !has_blocked_hidden && !self.native_dock_active() {
-            if let Some(idx) = self.active_index() {
-                if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
-                    self.clients[idx].activate();
-                    self.update_badges();
-                    return;
-                }
-            }
             SetFocus(self.host);
-        } else {
-            self.update_badges();
         }
+        self.update_badges();
     }
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
         self.native_tray.restore_all();
-        let mut ok = true;
         for i in 0..self.clients.len() {
             if self.clients[i].native_dock.is_some() {
-                ok &= self.detach_native_dock(i, false);
+                let _ = self.detach_native_dock(i, false);
             }
         }
-        for c in &mut self.clients {
-            ok &= if c.hidden_by_close() {
-                c.detach_keep_hidden(&mut self.taskbar_badge)
-            } else {
-                c.detach(&mut self.taskbar_badge, false)
-            };
-        }
-        if !ok {
-            self.refresh_list();
-            self.show(None);
-            self.show_toast("有窗口尚未恢复，已取消退出。请等应用响应后重试");
-        }
-        ok
+        true
     }
 
     unsafe fn theme(&mut self) {
         self.dark = self.settings.dark();
         self.header_dark = desktop::system_dark();
-        client::set_pane_theme(self.dark);
-        let dcomp_active = RENDER.with(|cell| {
-            cell.try_borrow()
-                .ok()
-                .and_then(|s| s.as_ref().map(|r| r.canvas.is_dcomp_active()))
-                .unwrap_or(false)
-        });
-        let glass = desktop::title_style(self.host, self.dark, dcomp_active);
-        client::set_pane_glass(glass);
-        RENDER.with(|cell| {
-            if let Ok(mut s) = cell.try_borrow_mut() {
-                if let Some(r) = s.as_mut() {
-                    r.canvas.set_glass_host(glass);
-                }
-            }
-        });
+        desktop::title_style(self.host, self.dark, !self.docked_bar_mode);
         if self.tray_popup.is_visible() {
             let unread = self.unread_items();
             self.tray_popup.update_items(self.host, self.dark, unread);
         }
         self.sync_render();
-        for c in &self.clients {
-            if let Some(e) = &c.embedded {
-                InvalidateRect(e.pane, null(), 1);
-            }
-        }
         RedrawWindow(
             self.host,
             null(),

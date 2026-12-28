@@ -1,8 +1,4 @@
 use super::*;
-use super::super::embed::pack_screen_point;
-use super::super::overlays::{
-    should_focus_on_pane_click, take_matching_synth_click_at, SYNTH_CLICK, SYNTH_CLICK_TTL_MS,
-};
 use std::sync::Mutex;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
@@ -63,12 +59,6 @@ fn unread_session_filtering_rules() {
     assert!(is_wechat_chat_tab_name("WeChat"));
     assert!(!is_wechat_chat_tab_name("通讯录"));
     assert!(!is_wechat_chat_tab_name("发现"));
-
-    for (x, y) in [(589, 184), (3225, 674), (-1920, -40), (0, 0)] {
-        let lp = pack_screen_point(x, y);
-        assert_eq!((lp & 0xffff) as i16 as i32, x);
-        assert_eq!(((lp >> 16) & 0xffff) as i16 as i32, y);
-    }
 }
 
 #[test]
@@ -158,15 +148,8 @@ fn unread_preview_parsers() {
 static CLICK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
-fn pane_focus_and_post_click_release_guards() {
+fn post_click_release_guards() {
     let _serial = CLICK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    // 焦点已在子窗、等于 child、模态打开或拖动期间均不抢焦；正常点击首次获焦仍放行。
-    assert!(should_focus_on_pane_click(false, false, false, false));
-    assert!(!should_focus_on_pane_click(false, false, true, false));
-    assert!(!should_focus_on_pane_click(false, false, false, true));
-    assert!(!should_focus_on_pane_click(true, false, false, false));
-    assert!(!should_focus_on_pane_click(false, true, false, false));
-
     // post_client_click 投递 WM_LBUTTONUP 前五项复查及 DOWN 后配对释放决策。
     assert!(allow_post_click_release(true, true, true, true, true));
     assert!(!allow_post_click_release(false, true, true, true, true));
@@ -190,13 +173,13 @@ fn pane_focus_and_post_click_release_guards() {
             ok: false,
         }
     );
-    for (visible, parent_ok, embedded_ok) in [
+    for (visible, parent_ok, docked_ok) in [
         (false, true, true),
         (true, false, true),
         (true, true, false),
     ] {
         assert_eq!(
-            decide_post_click_cleanup(true, true, visible, parent_ok, embedded_ok),
+            decide_post_click_cleanup(true, true, visible, parent_ok, docked_ok),
             PostClickAction {
                 cancel_mode: true,
                 button_up: true,
@@ -212,31 +195,6 @@ fn pane_focus_and_post_click_release_guards() {
             ok: false,
         }
     );
-
-    // 自发合成点击严格受 cancel_gen、80ms TTL、物理主键未按下与返回清理约束，不误吞真实用户点击。
-    record_synth_click_at(100, 50, 80, 7, 1000);
-    assert!(!take_matching_synth_click_at(200, 50, 80, 1010, 7, false));
-    assert!(!take_matching_synth_click_at(100, 60, 80, 1010, 7, false));
-    assert!(!take_matching_synth_click_at(100, 50, 80, 1010, 7, true));
-    assert!(take_matching_synth_click_at(100, 51, 79, 1050, 7, false));
-    assert!(!take_matching_synth_click_at(100, 51, 79, 1060, 7, false));
-    record_synth_click_at(100, 50, 80, 7, 1000);
-    assert!(!take_matching_synth_click_at(100, 50, 80, 1010, 8, false));
-    record_synth_click_at(100, 50, 80, 7, 1000);
-    assert!(!take_matching_synth_click_at(
-        100,
-        50,
-        80,
-        1000 + SYNTH_CLICK_TTL_MS + 1,
-        7,
-        false
-    ));
-    record_synth_click_at(100, 50, 80, 7, 1000);
-    clear_synth_click(100, 50, 80, 8);
-    assert!(take_matching_synth_click_at(100, 50, 80, 1010, 7, false));
-    record_synth_click_at(100, 50, 80, 7, 1000);
-    clear_synth_click(100, 50, 80, 7);
-    assert!(!take_matching_synth_click_at(100, 50, 80, 1010, 7, false));
 }
 
 #[test]
@@ -247,46 +205,32 @@ fn post_client_click_pairs_button_up_on_normal_and_cancel_paths() {
             0,
             w!("STATIC"),
             null(),
-            WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+            WS_POPUP | WS_VISIBLE,
             0,
             0,
             240,
-            240,
+            40,
             null_mut(),
             null_mut(),
             GetModuleHandleW(null()),
             null(),
         );
-        let pane = CreateWindowExW(
+        let client_win = CreateWindowExW(
             0,
             w!("STATIC"),
             null(),
-            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+            WS_POPUP | WS_VISIBLE,
             0,
-            0,
+            40,
+            240,
             200,
-            200,
-            host,
             null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        let child = CreateWindowExW(
-            0,
-            w!("STATIC"),
-            null(),
-            WS_CHILD | WS_VISIBLE,
-            0,
-            0,
-            200,
-            200,
-            pane,
             null_mut(),
             GetModuleHandleW(null()),
             null(),
         );
         let mut rect = RECT::default();
-        GetWindowRect(child, &mut rect);
+        GetWindowRect(client_win, &mut rect);
         let br = windows::Win32::Foundation::RECT {
             left: rect.left,
             top: rect.top,
@@ -295,44 +239,48 @@ fn post_client_click_pairs_button_up_on_normal_and_cancel_paths() {
         };
         let scope = ClickScope {
             host,
-            pane,
-            hwnd: child,
+            hwnd: client_win,
             pid: GetCurrentProcessId(),
         };
         let drain_msgs = |w: HWND| -> Vec<u32> {
             let mut out = Vec::new();
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, w, 0, 0, PM_REMOVE) != 0 {
-                if matches!(
-                    msg.message,
-                    WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CANCELMODE
-                ) {
+            while PeekMessageW(&mut msg, w, WM_MOUSEMOVE, WM_LBUTTONUP, PM_REMOVE) != 0 {
+                if matches!(msg.message, WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP) {
                     out.push(msg.message);
                 }
+            }
+            while PeekMessageW(&mut msg, w, WM_CANCELMODE, WM_CANCELMODE, PM_REMOVE) != 0 {
+                out.push(msg.message);
             }
             out
         };
 
-        // 1) 正常放行：MOVE -> DOWN -> UP，返回 true，且退出时清理 SYNTH_CLICK 槽位。
+        // 1) 正常放行：MOVE -> DOWN -> UP，返回 true。
         let g1 = cancel_focus_unread();
-        assert!(post_client_click(child, br, g1, scope));
-        assert_eq!(drain_msgs(child), vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]);
-        assert!(SYNTH_CLICK.lock().unwrap().is_none());
+        assert!(post_client_click(client_win, br, g1, scope));
+        assert_eq!(
+            drain_msgs(client_win),
+            vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]
+        );
 
-        // 2) DOWN 后 cancel_gen 失效：仍配对补发 UP 且返回 false，并清理 SYNTH_CLICK 槽位。
+        // 2) DOWN 后 cancel_gen 失效：仍配对补发 UP 且返回 false。
         let g2 = cancel_focus_unread();
         let canceller = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(5));
             cancel_focus_unread();
         });
-        assert!(!post_client_click(child, br, g2, scope));
+        assert!(!post_client_click(client_win, br, g2, scope));
         canceller.join().unwrap();
-        assert_eq!(drain_msgs(child), vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]);
-        assert!(SYNTH_CLICK.lock().unwrap().is_none());
+        assert_eq!(
+            drain_msgs(client_win),
+            vec![WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP]
+        );
 
         // 3) 窗口销毁后：不发无效消息并返回 false。
+        DestroyWindow(client_win);
         DestroyWindow(host);
         let g3 = cancel_focus_unread();
-        assert!(!post_client_click(child, br, g3, scope));
+        assert!(!post_client_click(client_win, br, g3, scope));
     }
 }

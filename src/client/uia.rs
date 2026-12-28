@@ -1,7 +1,6 @@
 use super::*;
 use super::avatar::{capture_avatar_from_rect, probe_wechat_rail_avatar};
 use super::ocr::probe_wechat_preview_visual;
-use super::overlays::{clear_synth_click, record_synth_click_at};
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
@@ -233,7 +232,6 @@ unsafe fn find_by_str_prop(
 #[derive(Clone, Copy)]
 struct ClickScope {
     host: HWND,
-    pane: HWND,
     hwnd: HWND,
     pid: u32,
 }
@@ -243,9 +241,9 @@ fn allow_post_click_release(
     window_alive: bool,
     window_visible: bool,
     parent_unchanged: bool,
-    still_active_embedded: bool,
+    still_active_docked: bool,
 ) -> bool {
-    cancel_active && window_alive && window_visible && parent_unchanged && still_active_embedded
+    cancel_active && window_alive && window_visible && parent_unchanged && still_active_docked
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -260,7 +258,7 @@ fn decide_post_click_cleanup(
     window_alive: bool,
     window_visible: bool,
     parent_unchanged: bool,
-    still_active_embedded: bool,
+    still_active_docked: bool,
 ) -> PostClickAction {
     if !window_alive {
         return PostClickAction {
@@ -274,10 +272,10 @@ fn decide_post_click_cleanup(
         window_alive,
         window_visible,
         parent_unchanged,
-        still_active_embedded,
+        still_active_docked,
     );
     PostClickAction {
-        cancel_mode: !parent_unchanged || !still_active_embedded || !window_visible,
+        cancel_mode: !parent_unchanged || !still_active_docked || !window_visible,
         button_up: true,
         ok,
     }
@@ -295,7 +293,7 @@ unsafe fn post_client_click(
         || br.bottom <= br.top
         || IsWindow(target) == 0
         || IsWindowVisible(target) == 0
-        || !is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid)
+        || !is_active_docked(scope.host, scope.hwnd, scope.pid)
     {
         return false;
     }
@@ -317,27 +315,8 @@ unsafe fn post_client_click(
         return false;
     }
     let lp = (((pt.y as u16) as usize) << 16 | (pt.x as u16) as usize) as isize;
-    let mut pane_pt = POINT {
-        x: (br.left + br.right) / 2,
-        y: (br.top + br.bottom) / 2,
-    };
-    let recorded = if !scope.pane.is_null() && ScreenToClient(scope.pane, &mut pane_pt) != 0 {
-        record_synth_click_at(
-            scope.pane as usize,
-            pane_pt.x,
-            pane_pt.y,
-            cancel_gen,
-            GetTickCount64(),
-        );
-        Some((scope.pane as usize, pane_pt.x, pane_pt.y))
-    } else {
-        None
-    };
     PostMessageW(target, WM_MOUSEMOVE, 0, lp);
     if PostMessageW(target, WM_LBUTTONDOWN, 1, lp) == 0 {
-        if let Some((pane, x, y)) = recorded {
-            clear_synth_click(pane, x, y, cancel_gen);
-        }
         return false;
     }
     let slept_ok = sleep_until_cancel(25, cancel_gen);
@@ -345,23 +324,20 @@ unsafe fn post_client_click(
     let window_alive = IsWindow(target) != 0;
     let window_visible = window_alive && IsWindowVisible(target) != 0;
     let parent_unchanged = window_alive && GetParent(target) == expected_parent;
-    let still_active_embedded =
-        window_alive && is_active_embedded(scope.host, scope.pane, scope.hwnd, scope.pid);
+    let still_active_docked =
+        window_alive && is_active_docked(scope.host, scope.hwnd, scope.pid);
     let action = decide_post_click_cleanup(
         cancel_active,
         window_alive,
         window_visible,
         parent_unchanged,
-        still_active_embedded,
+        still_active_docked,
     );
     if action.cancel_mode {
         PostMessageW(target, WM_CANCELMODE, 0, 0);
     }
     if action.button_up {
         PostMessageW(target, WM_LBUTTONUP, 0, lp);
-    }
-    if let Some((pane, x, y)) = recorded {
-        clear_synth_click(pane, x, y, cancel_gen);
     }
     action.ok
 }
@@ -470,7 +446,7 @@ unsafe fn activate_uia_element(
         .is_some_and(|p| p.DoDefaultAction().is_ok())
 }
 
-unsafe fn is_active_embedded(host: HWND, pane: HWND, hwnd: HWND, pid: u32) -> bool {
+unsafe fn is_active_docked(host: HWND, hwnd: HWND, pid: u32) -> bool {
     let mut cur_pid = 0;
     if GetWindowThreadProcessId(hwnd, &mut cur_pid) == 0
         || cur_pid != pid
@@ -480,29 +456,13 @@ unsafe fn is_active_embedded(host: HWND, pane: HWND, hwnd: HWND, pid: u32) -> bo
     {
         return false;
     }
-    if pane.is_null() {
-        let mut wr = RECT::default();
-        return GetAncestor(hwnd, GA_ROOT) == hwnd
-            && GetWindow(hwnd, GW_OWNER).is_null()
-            && IsWindowVisible(hwnd) != 0
-            && IsIconic(hwnd) == 0
-            && GetWindowRect(hwnd, &mut wr) != 0
-            && wr.right > GetSystemMetrics(SM_XVIRTUALSCREEN);
-    }
-    if GetParent(hwnd) != pane || GetParent(pane) != host || IsWindowVisible(pane) == 0 {
-        return false;
-    }
-    let mut r = RECT::default();
-    if GetClientRect(pane, &mut r) == 0 || r.right <= 2 || r.bottom <= 2 {
-        return false;
-    }
-    let mut pt = POINT {
-        x: r.right / 2,
-        y: r.bottom / 2,
-    };
-    ClientToScreen(pane, &mut pt) != 0
-        && ScreenToClient(host, &mut pt) != 0
-        && ChildWindowFromPointEx(host, pt, CWP_SKIPINVISIBLE) == pane
+    let mut wr = RECT::default();
+    GetAncestor(hwnd, GA_ROOT) == hwnd
+        && GetWindow(hwnd, GW_OWNER).is_null()
+        && IsWindowVisible(hwnd) != 0
+        && IsIconic(hwnd) == 0
+        && GetWindowRect(hwnd, &mut wr) != 0
+        && wr.right > GetSystemMetrics(SM_XVIRTUALSCREEN)
 }
 
 fn is_wechat_chat_tab_name(name: &str) -> bool {
@@ -687,7 +647,7 @@ unsafe fn focus_wechat_unread(
     let Some(list) = list else {
         if (after_current && last_pos.is_some())
             || !focus_gen_active(cancel_gen)
-            || !is_active_embedded(scope.host, scope.pane, hwnd, scope.pid)
+            || !is_active_docked(scope.host, hwnd, scope.pid)
         {
             return None;
         }
@@ -1375,7 +1335,6 @@ unsafe fn focus_qq_unread(
 unsafe fn focus_unread_with_retry(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     host: HWND,
-    pane: HWND,
     hwnd: HWND,
     pid: u32,
     kind: Kind,
@@ -1393,15 +1352,10 @@ unsafe fn focus_unread_with_retry(
         if !sleep_until_cancel(delay_ms, cancel_gen) {
             return Some(None); // 已被用户点击对话或新切号取消，立即中止
         }
-        if !is_active_embedded(host, pane, hwnd, pid) {
+        if !is_active_docked(host, hwnd, pid) {
             return Some(None); // 用户已切走或弹出，直接放弃不再回退
         }
-        let scope = ClickScope {
-            host,
-            pane,
-            hwnd,
-            pid,
-        };
+        let scope = ClickScope { host, hwnd, pid };
         let found = match kind {
             Kind::WeChat => {
                 focus_wechat_unread(uia, scope, after_current, last_pos, templates, cancel_gen)
@@ -1513,7 +1467,6 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     generation,
                     cancel_gen,
                     kind,
-                    pane,
                     after_current,
                 } => {
                     if !focus_gen_active(cancel_gen) {
@@ -1523,7 +1476,6 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                     match focus_unread_with_retry(
                         uia,
                         owner as HWND,
-                        pane as HWND,
                         hwnd as HWND,
                         pid,
                         kind,

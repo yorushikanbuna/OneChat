@@ -8,8 +8,6 @@ pub(super) const FAST_BADGE_TIMER: usize = 15;
 const WECHAT_FAST_BADGE_MS: u32 = 280;
 pub(super) const QQ_FAST_BADGE_MS: u32 = 380;
 
-const WECHAT_INPUT_QUIET_MS: u64 = 250;
-const QQ_INPUT_QUIET_MS: u64 = 350;
 pub(super) const SWITCH_QUIET_MS: u64 = 750;
 pub(super) const WECHAT_SWITCH_QUIET_MS: u64 = 250;
 pub(super) const QQ_PARKED_SAMPLE_MS: u64 = 1350;
@@ -71,14 +69,6 @@ pub(super) fn should_ignore_tray_click(
             false
         }
         _ => false,
-    }
-}
-
-pub(super) fn input_quiet_ms(is_qq: bool) -> u64 {
-    if is_qq {
-        QQ_INPUT_QUIET_MS
-    } else {
-        WECHAT_INPUT_QUIET_MS
     }
 }
 
@@ -179,12 +169,7 @@ impl App {
             .clients
             .iter()
             .enumerate()
-            .filter(|(_, c)| {
-                c.pending.is_some()
-                    && c.is_docked()
-                    && c.valid()
-                    && !c.hidden_by_close()
-            })
+            .filter(|(_, c)| c.pending.is_some() && c.is_docked() && c.valid())
             .map(|(i, c)| (i, c.effective_unread_count().max(1)))
             .collect();
         pick_unread_target(&candidates)
@@ -195,9 +180,7 @@ impl App {
             .clients
             .iter()
             .enumerate()
-            .filter(|(_, c)| {
-                c.unread() && c.is_docked() && c.valid() && !c.hidden_by_close()
-            })
+            .filter(|(_, c)| c.unread() && c.is_docked() && c.valid())
             .map(|(i, c)| (i, c.effective_unread_count().max(1)))
             .collect();
         pick_unread_target(&candidates)
@@ -454,62 +437,12 @@ impl App {
         if self.detach_classic_clients() {
             return;
         }
-        let host_live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
-        let hide_grace = !host_live
-            && self
-                .control_guard
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(220));
-        if let Some(work) = self.deferred_work {
-            let ready = match work {
-                DeferredWork::Switch { .. } => self.current().is_none_or(|c| {
-                    badge::pause_guard_for(c.hwnd as usize, Duration::ZERO).is_drained()
-                }),
-                DeferredWork::SyncOnly => true,
-            };
-            if ready {
-                self.deferred_work = None;
-                self.finish_deferred_work(work);
-            }
-        } else if !hide_grace {
-            let sync = self.sync_surfaces();
-            if sync.deferred {
-                self.deferred_work.get_or_insert(DeferredWork::SyncOnly);
-                self.schedule_fit_retry(false);
-            } else if sync.restored {
-                self.layout();
-            }
-        }
-        for i in 0..self.clients.len() {
-            if self.sync_client_control(i) {
-                return;
-            }
-        }
         let mut changed = false;
-        let mut refit_recovered = false;
-        let mut clear_close_toast = false;
-        let mut detached_closed = Vec::new();
-        let active_idx = self.active_index();
         self.hide_native_dock_tabs();
-        for (i, c) in self.clients.iter_mut().enumerate() {
+        for c in &mut self.clients {
             if !c.is_docked() || !c.valid() {
                 continue;
             }
-            if c.embedded.is_some() && c.hidden_by_close() {
-                if GetWindowLongW(c.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0 {
-                    c.set_hidden_by_close(false);
-                    clear_close_toast = true;
-                    if host_live && active_idx == Some(i) {
-                        c.fit_child();
-                        refit_recovered = true;
-                    }
-                } else {
-                    if badge::pause_guard_for(c.hwnd as usize, Duration::ZERO).is_drained() {
-                        detached_closed.push(i);
-                    }
-                    continue;
-                }
-            }
-            c.sync_pending_screen_pos();
             if let Some(n) = c.title_count() {
                 if c.set_count(n) {
                     changed = true;
@@ -521,37 +454,7 @@ impl App {
             let now = Instant::now();
             let is_qq = c.kind == Kind::Qq;
             let is_parked = c.parked();
-            // 用户正在与当前活跃前台窗口交互的静默期内（微信 250ms / QQ 350ms）跳过其 PrintWindow，后台窗口照常采样。
-            if active_idx == Some(i)
-                && host_live
-                && !is_parked
-                && self.last_pane_input.is_some_and(|t| {
-                    now.saturating_duration_since(t) < Duration::from_millis(input_quiet_ms(is_qq))
-                })
-            {
-                continue;
-            }
-            if let Some(e) = &mut c.embedded {
-                if should_skip_badge_sample(
-                    is_qq,
-                    is_parked,
-                    now,
-                    self.switch_quiet_at,
-                    e.last_badge_sample,
-                ) {
-                    continue;
-                }
-                self.sampler.send(badge::Request {
-                    kind: c.kind,
-                    hwnd: c.hwnd as usize,
-                    pid: c.pid,
-                    pane: e.pane as usize,
-                    generation: c.generation,
-                    root: if is_parked { e.surface } else { self.host } as usize,
-                    allow_full: is_parked || (active_idx == Some(i) && host_live),
-                });
-                e.last_badge_sample = Some(now);
-            } else if let Some(d) = &mut c.native_dock {
+            if let Some(d) = &mut c.native_dock {
                 if should_skip_badge_sample(
                     is_qq,
                     is_parked,
@@ -565,25 +468,10 @@ impl App {
                     kind: c.kind,
                     hwnd: c.hwnd as usize,
                     pid: c.pid,
-                    pane: 0,
                     generation: c.generation,
-                    root: c.hwnd as usize,
-                    allow_full: true,
                 });
                 d.last_badge_sample = Some(now);
             }
-        }
-        if clear_close_toast {
-            self.pending_close_toast = None;
-        }
-        if !detached_closed.is_empty() {
-            for i in detached_closed.into_iter().rev() {
-                self.try_detach_closed_client(i);
-            }
-            self.flush_pending_close_toast();
-        }
-        if refit_recovered {
-            self.schedule_fit_retry(true);
         }
         if changed {
             self.update_badges();
@@ -600,7 +488,7 @@ impl App {
         let Some(c) = self.current() else {
             return;
         };
-        if c.kind == Kind::WeCom || !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
+        if c.kind == Kind::WeCom || !c.valid() || c.parked() || !c.unread() {
             return;
         }
         let is_qq = c.kind == Kind::Qq;
@@ -622,30 +510,10 @@ impl App {
         let now = Instant::now();
         let c = &mut self.clients[i];
         let is_qq = c.kind == Kind::Qq;
-        if self.last_pane_input.is_some_and(|t| {
-            now.saturating_duration_since(t) < Duration::from_millis(input_quiet_ms(is_qq))
-        }) {
+        if c.kind == Kind::WeCom || !c.valid() || c.parked() || !c.unread() {
             return;
         }
-        if c.kind == Kind::WeCom || !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
-            return;
-        }
-        if let Some(e) = &mut c.embedded {
-            if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, e.last_badge_sample)
-            {
-                return;
-            }
-            self.sampler.send(badge::Request {
-                kind: c.kind,
-                hwnd: c.hwnd as usize,
-                pid: c.pid,
-                pane: e.pane as usize,
-                generation: c.generation,
-                root: self.host as usize,
-                allow_full: true,
-            });
-            e.last_badge_sample = Some(now);
-        } else if let Some(d) = &mut c.native_dock {
+        if let Some(d) = &mut c.native_dock {
             if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, d.last_badge_sample)
             {
                 return;
@@ -654,10 +522,7 @@ impl App {
                 kind: c.kind,
                 hwnd: c.hwnd as usize,
                 pid: c.pid,
-                pane: 0,
                 generation: c.generation,
-                root: c.hwnd as usize,
-                allow_full: true,
             });
             d.last_badge_sample = Some(now);
         }
@@ -667,15 +532,8 @@ impl App {
         if let Some(c) = self
             .clients
             .get(i)
-            .filter(|c| c.kind != Kind::WeCom && c.valid() && !c.hidden_by_close())
+            .filter(|c| c.kind != Kind::WeCom && c.valid() && c.is_docked())
         {
-            let pane = if let Some(e) = &c.embedded {
-                e.pane as usize
-            } else if c.native_dock.is_some() {
-                0
-            } else {
-                return;
-            };
             let cancel_gen = client::cancel_focus_unread();
             let _ = self.account_tx.try_send(client::UiaRequest::FocusUnread {
                 hwnd: c.hwnd as usize,
@@ -683,7 +541,6 @@ impl App {
                 generation: c.generation,
                 cancel_gen,
                 kind: c.kind,
-                pane,
                 after_current,
             });
         }

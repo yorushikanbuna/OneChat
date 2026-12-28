@@ -464,8 +464,7 @@ pub unsafe fn show_edit_account(
     let dpi = GetDpiForWindow(host).max(96) as i32;
     let px = |n| scale(n, dpi);
     let (dw, dh) = (px(400), px(376));
-    let mut hr = RECT::default();
-    GetWindowRect(host, &mut hr);
+    let hr = host_stage_rect(host);
     let cx = (hr.left + hr.right - dw) / 2;
     let cy = (hr.top + hr.bottom - dh) / 2;
     let (x, y) = clamp_to_monitor(

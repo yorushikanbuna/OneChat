@@ -921,7 +921,7 @@ unsafe fn qq_thread_all_embedded(owner_thread: u32, clients: &[Client]) -> bool 
             && GetWindowThreadProcessId(other.hwnd, null_mut()) == owner_thread
         {
             found_any = true;
-            if !other.is_docked() || other.hidden_by_close() {
+            if !other.is_docked() {
                 return false;
             }
         }
@@ -1058,7 +1058,7 @@ impl NativeTrayHider {
             };
             let keep = uid_alive
                 && clients.iter().find(|c| c.id == cid).is_some_and(|c| {
-                    if !c.is_docked() || c.hidden_by_close() || !c.valid() {
+                    if !c.is_docked() || !c.valid() {
                         return false;
                     }
                     if c.kind == Kind::Qq {
@@ -1098,8 +1098,8 @@ impl NativeTrayHider {
 
         // Pass 3：为新接入且符合安全条件的客户端隐藏原生托盘图标。
         let need_new = clients.iter().any(|c| {
-            c.kind != Kind::WeCom && c.is_docked()
-                && !c.hidden_by_close()
+            c.kind != Kind::WeCom
+                && c.is_docked()
                 && c.valid()
                 && !self.hidden.iter().any(|&(id, _)| id == c.id)
         });
@@ -1116,11 +1116,10 @@ impl NativeTrayHider {
         let all_wechat_embedded = clients
             .iter()
             .filter(|c| c.kind == Kind::WeChat && c.valid())
-            .all(|c| c.embedded.is_some() && !c.hidden_by_close());
+            .all(Client::is_docked);
 
         for c in clients {
             if !c.is_docked()
-                || c.hidden_by_close()
                 || !c.valid()
                 || self.hidden.iter().any(|&(id, _)| id == c.id)
             {

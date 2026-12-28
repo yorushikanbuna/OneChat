@@ -4,9 +4,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
 
-pub const READY: u32 = WM_APP + 2;
-pub const QQ_READY: u32 = WM_APP + 8;
 pub const RESULT_READY: u32 = WM_APP + 14;
+#[cfg(test)]
 pub const PAUSE_WAIT_TIMEOUT: Duration = Duration::from_millis(300);
 // 供 notify.rs 只读快查，由 PRINT_GATE 同步维护。
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
@@ -84,10 +83,12 @@ impl Drop for PrintWindowGuard<'_> {
 pub(crate) struct PauseGuard<'a> {
     gate: &'a PrintGate,
     hwnd: Option<usize>,
+    #[cfg_attr(not(test), allow(dead_code))]
     drained: bool,
 }
 
 impl PauseGuard<'_> {
+    #[cfg(test)]
     pub(crate) fn is_drained(&self) -> bool {
         self.drained
     }
@@ -218,6 +219,7 @@ impl PrintGate {
         self.pause_guard_inner(None, timeout)
     }
 
+    #[cfg(test)]
     fn pause_guard_for(&self, hwnd: usize, timeout: Duration) -> PauseGuard<'_> {
         self.pause_guard_inner(Some(hwnd), timeout)
     }
@@ -251,15 +253,10 @@ pub(crate) fn pause_guard(timeout: Duration) -> PauseGuard<'static> {
     PRINT_GATE.pause_guard(timeout)
 }
 
-pub(crate) fn pause_guard_for(hwnd: usize, timeout: Duration) -> PauseGuard<'static> {
-    PRINT_GATE.pause_guard_for(hwnd, timeout)
-}
-
 pub struct SampleResult {
     pub kind: Kind,
     pub hwnd: usize,
     pub pid: u32,
-    pub pane: usize,
     pub generation: u64,
     pub badge: Badge,
 }
@@ -271,56 +268,23 @@ pub enum Badge {
     Count(u32),
 }
 
-impl Badge {
-    pub fn from_lparam(lp: isize) -> Self {
-        if lp < 0 {
-            Self::Dot
-        } else if lp > 0 {
-            Self::Count(lp as u32)
-        } else {
-            Self::None
-        }
-    }
-}
-
 pub struct Request {
     pub kind: Kind,
     pub hwnd: usize,
     pub pid: u32,
-    pub pane: usize,
     pub generation: u64,
-    pub root: usize,
-    pub allow_full: bool,
 }
 
 impl Request {
     unsafe fn current(&self) -> bool {
-        let (w, pane, root) = (self.hwnd as HWND, self.pane as HWND, self.root as HWND);
-        if pane.is_null() {
-            let mut pid = 0u32;
-            return GetWindowThreadProcessId(w, &mut pid) != 0
-                && pid == self.pid
-                && GetAncestor(w, GA_ROOT) == w
-                && GetWindow(w, GW_OWNER).is_null()
-                && IsWindowVisible(w) != 0
-                && IsIconic(w) == 0;
-        }
-        if GetParent(w) != pane || GetParent(pane) != root {
-            return false;
-        }
-        if !self.allow_full {
-            return true;
-        }
-        let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
-        let mut pt = POINT {
-            x: 40 * dpi / 96,
-            y: (if self.kind == Kind::Qq { 55 } else { 80 }) * dpi / 96,
-        };
-        IsWindowVisible(pane) != 0
-            && IsIconic(root) == 0
-            && ClientToScreen(w, &mut pt) != 0
-            && ScreenToClient(root, &mut pt) != 0
-            && ChildWindowFromPointEx(root, pt, CWP_SKIPINVISIBLE) == pane
+        let w = self.hwnd as HWND;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid) != 0
+            && pid == self.pid
+            && GetAncestor(w, GA_ROOT) == w
+            && GetWindow(w, GW_OWNER).is_null()
+            && IsWindowVisible(w) != 0
+            && IsIconic(w) == 0
     }
 }
 
@@ -483,11 +447,7 @@ struct QueueState {
 
 impl QueueState {
     fn push(&mut self, req: Request) {
-        if let Some(slot) = self
-            .pending
-            .iter_mut()
-            .find(|r| r.hwnd == req.hwnd && r.pane == req.pane)
-        {
+        if let Some(slot) = self.pending.iter_mut().find(|r| r.hwnd == req.hwnd) {
             *slot = req;
         } else {
             self.pending.push(req);
@@ -569,14 +529,13 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
                 {
                     continue;
                 }
-                if let Some(badge) = sample(hwnd, job.kind, job.allow_full, &templates) {
+                if let Some(badge) = sample(hwnd, job.kind, &templates) {
                     if job.current() {
                         if out_tx
                             .send(SampleResult {
                                 kind: job.kind,
                                 hwnd: job.hwnd,
                                 pid: job.pid,
-                                pane: job.pane,
                                 generation: job.generation,
                                 badge,
                             })
@@ -622,7 +581,7 @@ pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32, b
 }
 
 // 按客户区坐标裁剪并只读取左上角消息图标的角标区，不使用桌面 DC、不落盘。
-unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -> Option<Badge> {
+unsafe fn sample(w: HWND, kind: Kind, templates: &Templates) -> Option<Badge> {
     let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
     let (left, top, width, height) = match kind {
@@ -686,28 +645,18 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     let composed = || capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0);
     let result = match kind {
         Kind::WeCom => None,
-        Kind::Qq if allow_full => composed(),
-        Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
+        Kind::Qq => composed(),
         Kind::WeChat => {
             let is_hw = find_render_subwindow(w).is_some_and(|(_, _, _, hw)| hw);
-            if allow_full {
-                // 前台/离屏可用合成帧时优先取 PW_RENDERFULLCONTENT，避免 SW/HW 陈旧 GDI 帧短路。
-                composed().or_else(|| {
-                    if is_hw {
-                        None
-                    } else {
-                        find_render_subwindow(w)
-                            .and_then(|(sub, ox, oy, _)| capture(sub, PW_CLIENTONLY, ox, oy))
-                            .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
-                    }
-                })
-            } else if is_hw {
-                None
-            } else {
-                find_render_subwindow(w)
-                    .and_then(|(sub, ox, oy, _)| capture(sub, PW_CLIENTONLY, ox, oy))
-                    .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
-            }
+            composed().or_else(|| {
+                if is_hw {
+                    None
+                } else {
+                    find_render_subwindow(w)
+                        .and_then(|(sub, ox, oy, _)| capture(sub, PW_CLIENTONLY, ox, oy))
+                        .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
+                }
+            })
         }
     };
     DeleteDC(dc);
@@ -1539,28 +1488,25 @@ fn wechat_strip_picks_first_numbered_badge_and_skips_dot() {
 }
 
 #[test]
-fn queue_coalesces_by_hwnd_and_pane() {
-    let make = |hwnd, pane, generation, allow_full| Request {
+fn queue_coalesces_by_hwnd() {
+    let make = |hwnd, generation| Request {
         kind: Kind::WeChat,
         hwnd,
         pid: 100,
-        pane,
         generation,
-        root: 1,
-        allow_full,
     };
     let mut q = QueueState::default();
     for g in 1..=20 {
-        q.push(make(1, 10, g, g % 2 == 0));
+        q.push(make(1, g));
         if g <= 10 {
-            q.push(make(2, 20, g, false));
+            q.push(make(2, g));
         }
     }
     assert_eq!(q.pending.len(), 2);
     let first = q.pop().unwrap();
-    assert_eq!((first.hwnd, first.pane, first.generation, first.allow_full), (1, 10, 20, true));
+    assert_eq!((first.hwnd, first.generation), (1, 20));
     let second = q.pop().unwrap();
-    assert_eq!((second.hwnd, second.pane, second.generation), (2, 20, 10));
+    assert_eq!((second.hwnd, second.generation), (2, 10));
     assert!(q.pop().is_none());
 }
 

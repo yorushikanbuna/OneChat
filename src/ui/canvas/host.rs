@@ -174,12 +174,6 @@ impl Canvas {
                 }
             }
             self.dcomp = None;
-            if self.glass_host {
-                // DComp 永久降级到 GDI DCRenderTarget 时立即关闭宿主玻璃，防止 GDI(alpha=0) 把窗口画透明。
-                self.glass_host = false;
-                desktop::disable_glass_host(host);
-                client::set_pane_glass(false);
-            }
         }
         self.paint_host_dc(host, dc, v, l, header_only);
     }
@@ -222,14 +216,8 @@ impl Canvas {
         let dpi_f = dpi_u as f32;
         self.current_dpi.set(dpi_u);
         let p = palette(v.dark);
-        let want_bg = compute_surface_bg(
-            p.frame,
-            self.glass_host,
-            l.show_vacant,
-            v.active_item.as_ref(),
-            l.embed.top,
-        );
-        let (dxgi_surf, target_bmp, extra_clip) = {
+        let want_bg = p.frame;
+        let (dxgi_surf, target_bmp) = {
             let Some(d) = &mut self.dcomp else {
                 return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
                     0x80004005u32 as i32,
@@ -254,7 +242,7 @@ impl Canvas {
                 0x80004005u32 as i32,
             )));
         };
-        d.end_region(dxgi_surf, target_bmp, extra_clip)
+        d.end_region(dxgi_surf, target_bmp)
     }
 
     unsafe fn draw_host_body(&mut self, v: &HostView, l: &Layout, p: Palette) {

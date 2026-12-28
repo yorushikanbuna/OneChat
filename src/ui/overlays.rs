@@ -100,11 +100,10 @@ impl Scrim {
             ..Default::default()
         };
         RegisterClassW(&wc);
-        let mut r = RECT::default();
-        GetWindowRect(host, &mut r);
-        let zoomed = IsZoomed(host) != 0;
+        let mut r = host_stage_rect(host);
+        let zoomed = is_host_stage_maximized(host);
         if zoomed {
-            // 最大化时主窗含隐形缩放边框，改用显示器工作区，避免溢出副屏/任务栏。
+            // 最大化时改用显示器工作区，避免溢出副屏/任务栏。
             let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
@@ -892,8 +891,7 @@ impl ToastWindow {
         let tw = (st.canvas.measure_text(text, F_BTN) + 40.0).clamp(160.0, 520.0);
         let pw = scale(tw.ceil() as i32, dpi);
         let ph = scale(40, dpi);
-        let mut hr = RECT::default();
-        GetWindowRect(host, &mut hr);
+        let hr = host_stage_rect(host);
         let raw_x = (hr.left + hr.right - pw) / 2;
         let raw_y = hr.bottom - ph - scale(28, dpi);
         let (x, y) = clamp_to_monitor(raw_x, raw_y, pw, ph, POINT { x: raw_x, y: raw_y });

@@ -48,6 +48,48 @@ pub const ACCOUNT_TAB_WIDTH: f32 = 136.0;
 pub const MIN_CLIENT_W: i32 = 696;
 pub const MIN_HOST_H: i32 = 560;
 
+thread_local! {
+    static HOST_STAGE_RECT: std::cell::Cell<(usize, RECT)> =
+        const { std::cell::Cell::new((0, RECT { left: 0, top: 0, right: 0, bottom: 0 })) };
+    static HOST_BAR_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static HOST_PSEUDO_MAX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn set_host_stage_state(host: HWND, stage_rect: RECT, bar_mode: bool, pseudo_max: bool) {
+    HOST_STAGE_RECT.with(|c| c.set((host as usize, stage_rect)));
+    HOST_BAR_MODE.with(|c| c.set(bar_mode));
+    HOST_PSEUDO_MAX.with(|c| c.set(pseudo_max));
+}
+
+pub(crate) fn is_host_bar_mode() -> bool {
+    HOST_BAR_MODE.with(|c| c.get())
+}
+
+pub(crate) fn is_host_pseudo_maximized() -> bool {
+    HOST_PSEUDO_MAX.with(|c| c.get())
+}
+
+pub(crate) unsafe fn host_stage_rect(owner: HWND) -> RECT {
+    let (tracked, sr) = HOST_STAGE_RECT.with(|c| c.get());
+    if !owner.is_null()
+        && owner as usize == tracked
+        && is_host_bar_mode()
+        && sr.right - sr.left >= 100
+        && sr.bottom - sr.top >= 100
+    {
+        return sr;
+    }
+    let mut r = RECT::default();
+    GetWindowRect(owner, &mut r);
+    r
+}
+
+pub(crate) unsafe fn is_host_stage_maximized(owner: HWND) -> bool {
+    let tracked = HOST_STAGE_RECT.with(|c| c.get().0);
+    (!owner.is_null() && owner as usize == tracked && is_host_pseudo_maximized())
+        || IsZoomed(owner) != 0
+}
+
 pub const TONES: [u32; 6] = [0x137956, 0x4764AA, 0xA75C3F, 0x9367AD, 0xA03963, 0x3D5363];
 
 pub fn kind_accent(kind: Kind) -> u32 {
@@ -83,11 +125,6 @@ pub fn content_bounds(width: i32, height: i32, dpi: i32) -> RECT {
         right: width,
         bottom: height,
     }
-}
-
-pub unsafe fn embed_area(host: HWND) -> RECT {
-    let r = rect(host);
-    content_bounds(r.right, r.bottom, GetDpiForWindow(host).max(96) as i32)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -571,34 +608,6 @@ unsafe fn apply_window_outline(w: HWND, dark: bool, border: Option<u32>) {
         (DWMWA_BORDER_COLOR, (&border as *const u32).cast()),
     ] {
         DwmSetWindowAttribute(w, attribute as u32, value, 4);
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SurfaceBg {
-    pub frame_rgb: u32,
-    pub transparent_from_y: Option<i32>,
-}
-
-pub(crate) fn compute_surface_bg(
-    frame_rgb: u32,
-    glass_host: bool,
-    show_vacant: bool,
-    active_item: Option<&ItemView>,
-    top_px: i32,
-) -> SurfaceBg {
-    // 玻璃宿主中的微信嵌入区保持透明；页签栏和其他状态保持不透明。
-    let transparent_from_y = if glass_host
-        && !show_vacant
-        && active_item.is_some_and(|item| item.embedded && item.kind == Kind::WeChat)
-    {
-        Some(top_px.max(0))
-    } else {
-        None
-    };
-    SurfaceBg {
-        frame_rgb,
-        transparent_from_y,
     }
 }
 

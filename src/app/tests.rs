@@ -1,9 +1,9 @@
 use super::*;
 use super::tray_badge::{
-    badge_timer_interval_ms, fast_badge_ms, input_quiet_ms, next_preview_probe_delay_secs,
-    pick_unread_target, resolve_open_account_target, should_ignore_tray_click, should_skip_badge_sample,
-    switch_quiet_ms, tray_dblclick_window_ms, QQ_FAST_BADGE_MS, QQ_PARKED_SAMPLE_MS, SWITCH_QUIET_MS,
-    WECHAT_SWITCH_QUIET_MS,
+    badge_timer_interval_ms, fast_badge_ms, next_preview_probe_delay_secs,
+    pick_unread_target, resolve_open_account_target, should_ignore_tray_click,
+    should_skip_badge_sample, switch_quiet_ms, tray_dblclick_window_ms, QQ_FAST_BADGE_MS,
+    QQ_PARKED_SAMPLE_MS, SWITCH_QUIET_MS, WECHAT_SWITCH_QUIET_MS,
 };
 
 #[test]
@@ -39,8 +39,7 @@ fn open_account_target_checks_stable_id_embedded_and_valid() {
     assert_eq!(resolve_open_account_target(&reordered, 100), Some(1));
 }
 
-#[cfg(test)]
-pub(crate) fn test_client(number: usize) -> Client {
+fn test_client(number: usize) -> Client {
     Client {
         id: client::next_client_id(),
         generation: client::next_generation(),
@@ -59,7 +58,6 @@ pub(crate) fn test_client(number: usize) -> Client {
         account_avatar: None,
         avatar_probe_at: None,
         avatar_rechecks_left: 0,
-        focus: null_mut(),
         badge: false,
         badge_count: 0,
         flash: false,
@@ -67,7 +65,6 @@ pub(crate) fn test_client(number: usize) -> Client {
         count: 0,
         pending: None,
         failed: None,
-        embedded: None,
         native_dock: None,
         unread_preview: None,
         preview_probe_at: None,
@@ -110,8 +107,6 @@ fn free_number_reuses_smallest_gap() {
 
 #[test]
 fn badge_sample_quiet_period_and_qq_parked_throttle() {
-    assert_eq!(input_quiet_ms(false), 250);
-    assert_eq!(input_quiet_ms(true), 350);
     assert_eq!(switch_quiet_ms(false), 250);
     assert_eq!(switch_quiet_ms(true), 750);
     assert_eq!(QQ_PARKED_SAMPLE_MS, 1350);
@@ -261,18 +256,6 @@ fn tray_double_click_debounce_and_window_boundary() {
         &mut skip_next_up,
         win
     ));
-}
-
-#[test]
-fn fit_retry_budget_stops_at_max() {
-    let mut retries = 0u8;
-    for expected in 1..=FIT_MAX_RETRIES {
-        let next = next_fit_retry(retries, FIT_MAX_RETRIES, true);
-        assert_eq!(next, Some(expected));
-        retries = next.unwrap();
-    }
-    assert_eq!(next_fit_retry(retries, FIT_MAX_RETRIES, true), None);
-    assert_eq!(next_fit_retry(0, FIT_MAX_RETRIES, false), None);
 }
 
 #[test]

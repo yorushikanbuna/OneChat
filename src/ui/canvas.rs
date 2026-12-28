@@ -88,7 +88,6 @@ pub struct Canvas {
     dcomp: Option<DCompSurface>,
     dcomp_retried: bool,
     active_dcomp: std::cell::Cell<bool>,
-    glass_host: bool,
     fonts: Vec<IDWriteTextFormat>,
     vectors: Option<PlatformVectors>,
     current_dpi: std::cell::Cell<u32>,
@@ -228,7 +227,6 @@ impl Canvas {
             dcomp: None,
             dcomp_retried: false,
             active_dcomp: std::cell::Cell::new(false),
-            glass_host: false,
             fonts,
             vectors,
             current_dpi: std::cell::Cell::new(96),
@@ -247,14 +245,6 @@ impl Canvas {
 
     pub fn is_dcomp_active(&self) -> bool {
         self.dcomp.is_some()
-    }
-
-    pub fn set_glass_host(&mut self, enabled: bool) {
-        self.glass_host = enabled && self.dcomp.is_some();
-    }
-
-    pub fn is_glass_host(&self) -> bool {
-        self.glass_host && self.dcomp.is_some()
     }
 
     pub fn mark_dcomp_monitor_dirty(&mut self) {

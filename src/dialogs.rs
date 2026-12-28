@@ -229,8 +229,7 @@ pub unsafe fn show_confirm(
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(owner).max(96) as i32;
     let (dw, dh) = (scale(400, dpi), scale(206, dpi));
-    let mut hr = RECT::default();
-    GetWindowRect(owner, &mut hr);
+    let hr = ui::host_stage_rect(owner);
     let (x, y) = clamp_to_monitor(
         (hr.left + hr.right - dw) / 2,
         (hr.top + hr.bottom - dh) / 2,
@@ -642,8 +641,7 @@ pub unsafe fn show_settings(
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
     let (dw, dh) = (scale(SETTINGS_WIDTH, dpi), scale(SETTINGS_HEIGHT, dpi));
-    let mut hr = RECT::default();
-    GetWindowRect(host, &mut hr);
+    let hr = ui::host_stage_rect(host);
     let (x, y) = clamp_to_monitor(
         (hr.left + hr.right - dw) / 2,
         (hr.top + hr.bottom - dh) / 2,
@@ -1089,8 +1087,7 @@ pub unsafe fn show_manage(
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
     let (dw, dh) = (scale(400, dpi), scale(manage_height_dip(qq_classic_count), dpi));
-    let mut hr = RECT::default();
-    GetWindowRect(host, &mut hr);
+    let hr = ui::host_stage_rect(host);
     let (x, y) = clamp_to_monitor(
         (hr.left + hr.right - dw) / 2,
         (hr.top + hr.bottom - dh) / 2,
@@ -1517,8 +1514,7 @@ pub unsafe fn show_add(
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
     let (dw, dh) = (scale(400, dpi), scale(add_height_dip(qq_classic_count), dpi));
-    let mut hr = RECT::default();
-    GetWindowRect(host, &mut hr);
+    let hr = ui::host_stage_rect(host);
     let (x, y) = clamp_to_monitor(
         (hr.left + hr.right - dw) / 2,
         (hr.top + hr.bottom - dh) / 2,
@@ -1758,8 +1754,7 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
     let (dw, dh) = (scale(400, dpi), scale(SHORTCUTS_HEIGHT, dpi));
-    let mut hr = RECT::default();
-    GetWindowRect(host, &mut hr);
+    let hr = ui::host_stage_rect(host);
     let (x, y) = clamp_to_monitor(
         (hr.left + hr.right - dw) / 2,
         (hr.top + hr.bottom - dh) / 2,

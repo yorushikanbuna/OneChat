@@ -63,12 +63,6 @@ impl App {
                             .unwrap_or(0)
                     }),
                     9 => self.qq_classic_count as isize,
-                    10 => RENDER.with(|c| {
-                        c.try_borrow()
-                            .ok()
-                            .and_then(|s| s.as_ref().map(|r| r.canvas.is_glass_host() as isize))
-                            .unwrap_or(0)
-                    }),
                     _ => 0,
                 };
                 return Some(res);
@@ -105,10 +99,6 @@ impl App {
                 return Some(code as isize);
             }
             WM_MOUSEMOVE => {
-                if self.client_drag.is_some() {
-                    self.tick_client_drag();
-                    return Some(0);
-                }
                 let mut ev = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -189,14 +179,7 @@ impl App {
                 return Some(0);
             }
             WM_NCLBUTTONDBLCLK if wp == HTCAPTION as usize => {
-                ShowWindow(
-                    w,
-                    if IsZoomed(w) != 0 {
-                        SW_RESTORE
-                    } else {
-                        SW_MAXIMIZE
-                    },
-                );
+                self.toggle_stage_maximize();
                 return Some(0);
             }
             WM_NCRBUTTONUP if wp == HTCAPTION as usize => {
@@ -204,7 +187,11 @@ impl App {
                 let y = ((lp >> 16) & 0xffff) as i16 as i32;
                 let sys = GetSystemMenu(w, 0);
                 if !sys.is_null() {
-                    let zoomed = IsZoomed(w) != 0;
+                    let zoomed = if self.docked_bar_mode {
+                        self.pseudo_maximized
+                    } else {
+                        IsZoomed(w) != 0
+                    };
                     EnableMenuItem(sys, SC_RESTORE, if zoomed { MF_ENABLED } else { MF_GRAYED });
                     EnableMenuItem(sys, SC_MAXIMIZE, if zoomed { MF_GRAYED } else { MF_ENABLED });
                     EnableMenuItem(sys, SC_SIZE, if zoomed { MF_GRAYED } else { MF_ENABLED });
@@ -245,10 +232,6 @@ impl App {
                 self.redraw_host();
             }
             WM_LBUTTONUP => {
-                if self.client_drag.is_some() {
-                    self.finish_client_drag();
-                    return Some(0);
-                }
                 let hit = self.hit_at_lparam(lp);
                 let pressed = std::mem::replace(&mut self.pressed, ui::Hit::None);
                 let drag_start = self.drag_start.take();
@@ -299,7 +282,7 @@ impl App {
                 if let ui::Hit::Account(vis_i) = hit {
                     let vis = self.visible_indices();
                     if let Some(&idx) = vis.get(vis_i) {
-                        if self.clients[idx].embedded.is_none() {
+                        if !self.clients[idx].is_docked() {
                             let id = self.clients[idx].id;
                             self.dock_by_id(id);
                         }
@@ -374,16 +357,9 @@ impl App {
                 self.sample_fast_badge();
             }
             WM_TIMER if wp == TOAST_TIMER => self.clear_toast(),
-            WM_TIMER if wp == CLIENT_DRAG_TIMER => self.tick_client_drag(),
-            WM_TIMER if wp == DBLCLK_MAX_TIMER => self.finish_pane_dblclk_maximize(),
-            WM_TIMER if wp == PARK_TIMER => {
-                KillTimer(w, PARK_TIMER);
-                if IsIconic(w) != 0 || IsWindowVisible(w) == 0 {
-                    self.sync_surfaces();
-                }
-            }
-            WM_TIMER if wp == FIT_TIMER => {
-                self.refit_embedded();
+            WM_TIMER if wp == DOCK_REFIT_TIMER => {
+                KillTimer(w, DOCK_REFIT_TIMER);
+                self.fit_native_dock();
                 self.hide_native_dock_tabs();
             }
             WM_TIMER if wp == notify::PULSE => {
@@ -431,34 +407,35 @@ impl App {
             }
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
                 self.hover_card.hide();
-                self.deactivate_all();
                 return None;
             }
             WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE && (wp >> 16) == 0 => {
                 let kind = (wp & 0xffff) as u32;
                 if let Some(idx) = self.active_native_dock_index() {
-                    let activate = kind == WA_ACTIVE
-                        && !self.modal_open
-                        && !self.keyboard_focus
-                        && !primary_mouse_down();
-                    self.show_native_dock(idx, activate);
+                    let already_visible = self.clients[idx]
+                        .native_dock
+                        .as_ref()
+                        .is_some_and(|d| !d.parked)
+                        && IsWindowVisible(self.clients[idx].hwnd) != 0;
+                    if already_visible {
+                        if kind == WA_ACTIVE
+                            && !self.modal_open
+                            && !self.keyboard_focus
+                            && !primary_mouse_down()
+                        {
+                            self.activate_active_native_dock();
+                        } else {
+                            self.sync_native_dock_zorder();
+                        }
+                    } else {
+                        let activate = kind == WA_ACTIVE
+                            && !self.modal_open
+                            && !self.keyboard_focus
+                            && !primary_mouse_down();
+                        self.show_native_dock(idx, activate);
+                    }
                     self.redraw_host();
                     return None;
-                }
-                if self.current().is_some_and(|c| c.parked())
-                    && IsWindowVisible(w) != 0
-                    && IsIconic(w) == 0
-                {
-                    self.layout_inner(false);
-                }
-                if self.focus_current_client(true) {
-                    return Some(0);
-                }
-                return None;
-            }
-            WM_SETFOCUS => {
-                if self.focus_current_client(false) {
-                    return Some(0);
                 }
                 return None;
             }
@@ -470,11 +447,7 @@ impl App {
                             && c.hwnd as usize == res.hwnd
                             && c.pid == res.pid
                             && c.generation == res.generation
-                            && (c
-                                .embedded
-                                .as_ref()
-                                .is_some_and(|e| e.pane as usize == res.pane)
-                                || (res.pane == 0 && c.native_dock.is_some()))
+                            && c.native_dock.is_some()
                             && c.valid()
                     }) {
                         let (c_changed, _) = c.set_badge(res.badge);
@@ -483,23 +456,6 @@ impl App {
                 }
                 if changed {
                     self.update_badges();
-                }
-            }
-            badge::READY | badge::QQ_READY => {
-                let kind = if m == badge::QQ_READY {
-                    Kind::Qq
-                } else {
-                    Kind::WeChat
-                };
-                if let Some(c) = self.clients.iter_mut().find(|c| {
-                    c.kind == kind
-                        && c.embedded.as_ref().is_some_and(|e| e.pane as usize == wp)
-                        && c.valid()
-                }) {
-                    let (changed, _) = c.set_badge(badge::Badge::from_lparam(lp));
-                    if changed {
-                        self.update_badges();
-                    }
                 }
             }
             client::NEXT_UNREAD_MISS => {
@@ -513,8 +469,6 @@ impl App {
                 }
             }
             client::ACCOUNT_READY => self.apply_accounts(),
-            client::PANE_CLICK => self.handle_pane_click(wp as HWND, lp),
-            client::PANE_INPUT => self.handle_pane_input(wp as HWND),
             ESC_BLOCKED => {
                 let allow = self
                     .last_esc_toast
@@ -524,27 +478,35 @@ impl App {
                     self.show_toast("已拦截 Esc 防止窗口隐藏（关闭请点右上角 ×）");
                 }
             }
-            WM_SYSCOMMAND if (wp & 0xfff0) == SC_RESTORE as usize && IsIconic(w) != 0 => {
-                KillTimer(w, PARK_TIMER);
-                self.sync_surfaces_for_restore();
-                return None;
+            WM_SYSCOMMAND if self.docked_bar_mode && (wp & 0xfff0) == SC_MAXIMIZE as usize => {
+                self.set_stage_maximized(true);
+                return Some(0);
+            }
+            WM_SYSCOMMAND
+                if self.docked_bar_mode
+                    && (wp & 0xfff0) == SC_RESTORE as usize
+                    && IsIconic(w) == 0
+                    && self.pseudo_maximized =>
+            {
+                self.set_stage_maximized(false);
+                return Some(0);
             }
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
                 badge::set_paused(true);
-                KillTimer(w, FIT_TIMER);
+            }
+            WM_MOVING => {
+                if self.docked_bar_mode && !self.syncing_from_native_dock {
+                    let proposed = &mut *(lp as *mut RECT);
+                    self.handle_host_moving(proposed);
+                    return Some(1);
+                }
+                return None;
             }
             WM_WINDOWPOSCHANGED => {
                 let wp_info = &*(lp as *const WINDOWPOS);
-                if !self.syncing_from_native_dock {
-                    if (wp_info.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) {
-                        self.fit_native_dock();
-                    }
-                    if (wp_info.flags & SWP_NOZORDER) == 0 {
-                        self.sync_native_dock_zorder();
-                    }
-                }
+                self.handle_host_pos_changed(wp_info);
                 return None;
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
@@ -553,42 +515,34 @@ impl App {
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
                 self.hover_card.hide();
-                if GetFocus() != w {
-                    SetFocus(w);
-                }
-                self.deactivate_all();
-                // 延迟 220ms 离屏停靠，避免最小化动画首帧就抽走微信画面造成白壳闪烁。
-                SetTimer(w, PARK_TIMER, 220, None);
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
                 self.sync_badge_timer(IsWindowVisible(w) != 0, false, false);
-                KillTimer(w, PARK_TIMER);
                 self.expire_toast_if_due();
-                let restored = self.layout_inner(false);
-                if !self.resizing && matches!(wp as u32, SIZE_MAXIMIZED | SIZE_RESTORED) {
-                    self.save_window_rect();
-                    if (restored || GetFocus() == w) && (GetActiveWindow() == w || GetFocus() == w) {
-                        self.focus_current_client(true);
+                if !self.syncing_from_native_dock {
+                    self.layout();
+                    if IsWindowVisible(w) != 0 {
+                        if let Some(idx) = self.active_native_dock_index() {
+                            if self.clients[idx].parked() {
+                                self.show_native_dock(idx, GetForegroundWindow() == w);
+                            }
+                        }
+                    }
+                    if !self.resizing && matches!(wp as u32, SIZE_MAXIMIZED | SIZE_RESTORED) {
+                        self.save_window_rect();
                     }
                 }
-            }
-            WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
-                self.sync_client_positions();
-                return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
                 self.park_all_native_docks();
                 self.sync_badge_timer(false, IsIconic(w) != 0, false);
-                KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.hover_card.hide();
-                SetTimer(w, PARK_TIMER, 220, None);
                 return None;
             }
             WM_SHOWWINDOW => {
                 self.sync_badge_timer(true, IsIconic(w) != 0, true);
-                KillTimer(w, PARK_TIMER);
                 PostMessageW(w, RESIZE, 0, 0);
                 return None;
             }
@@ -608,27 +562,50 @@ impl App {
                 self.resizing = false;
                 badge::set_paused(false);
                 self.save_window_rect();
-                self.layout_inner(false);
-                self.fit_native_dock();
+                self.layout();
                 self.sync_native_dock_zorder();
-                if let Some(c) = self.current() {
-                    c.force_sync_screen_pos();
-                }
             }
             RESIZE => {
-                self.layout_inner(false);
+                self.layout();
             }
             WM_DPICHANGED => {
                 let r = *(lp as *const RECT);
-                SetWindowPos(
-                    w,
-                    null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
+                let dpi = (wp & 0xffff) as i32;
+                let header_px = ui::scale(ui::HEADER_HEIGHT, dpi.max(96));
+                if self.docked_bar_mode {
+                    let old_dpi = GetDpiForWindow(w).max(96) as i32;
+                    let scaled_h = (self.stage_rect.bottom - self.stage_rect.top) * dpi.max(96)
+                        / old_dpi;
+                    let min_h = ui::scale(ui::MIN_HOST_H, dpi.max(96));
+                    self.stage_rect = RECT {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.top + scaled_h.max(min_h),
+                    };
+                    self.push_stage_state();
+                    self.syncing_from_native_dock = true;
+                    SetWindowPos(
+                        w,
+                        null_mut(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        header_px,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                    self.syncing_from_native_dock = false;
+                } else {
+                    SetWindowPos(
+                        w,
+                        null_mut(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
                 RENDER.with(|cell| {
                     if let Ok(mut s) = cell.try_borrow_mut() {
                         if let Some(r) = s.as_mut() {
@@ -636,13 +613,12 @@ impl App {
                         }
                     }
                 });
-                self.layout_inner(false);
+                self.layout();
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE => {
                 KillTimer(w, FAST_BADGE_TIMER);
-                KillTimer(w, FIT_TIMER);
                 self.save_window_rect();
                 let unread = self.unread_items();
                 if self.tray
@@ -656,41 +632,9 @@ impl App {
                 {
                     self.clear_toast();
                     self.hover_card.hide();
-                    let cur_focus = GetFocus();
-                    let focus_hung = !cur_focus.is_null()
-                        && (IsHungAppWindow(cur_focus) != 0
-                            || self.clients.iter().any(|c| {
-                                c.embedded.is_some()
-                                    && c.valid()
-                                    && (cur_focus == c.hwnd || IsChild(c.hwnd, cur_focus) != 0)
-                                    && (c.hidden_by_close()
-                                        || IsHungAppWindow(c.hwnd) != 0
-                                        || !badge::pause_guard_for(
-                                            c.hwnd as usize,
-                                            Duration::ZERO,
-                                        )
-                                        .is_drained())
-                            }));
-                    if cur_focus != w && !focus_hung {
-                        SetFocus(w);
-                    }
-                    self.deactivate_all();
-                    let has_blocked_child = self.has_blocked_hidden_client();
                     self.control_guard = Some(Instant::now());
-                    if has_blocked_child {
-                        // 有子窗正卡在 PrintWindow 内时，同步 ShowWindow(SW_HIDE) 会经隐式输入队列等待该子窗。
-                        SetWindowPos(
-                            w,
-                            null_mut(),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    } else {
-                        ShowWindow(w, SW_HIDE);
-                    }
+                    self.park_all_native_docks();
+                    ShowWindow(w, SW_HIDE);
                     self.sync_badge_timer(false, IsIconic(w) != 0, false);
                 } else if wp == BOSS_KEY_HOTKEY_ID as usize {
                     ShowWindow(w, SW_MINIMIZE);

@@ -356,14 +356,14 @@ pub(super) unsafe fn capture_avatar_from_rect(
         Some((dc, bmp, old, bits.cast::<u8>()))
     };
 
-    // 嵌入的微信共享同一块屏幕位置。采集前后核对窗口和矩形，拒收切号期间的旧帧。
-    let root = GetAncestor(hwnd, GA_ROOT);
-    let pane = GetParent(hwnd);
     let stable = || {
         let mut pt = tl;
-        ClientToScreen(hwnd, &mut pt) != 0 && pt.x == br.left && pt.y == br.top
-            && GetAncestor(hwnd, GA_ROOT) == root && GetParent(hwnd) == pane
-            && IsWindowVisible(hwnd) != 0 && IsIconic(root) == 0
+        ClientToScreen(hwnd, &mut pt) != 0
+            && pt.x == br.left
+            && pt.y == br.top
+            && GetAncestor(hwnd, GA_ROOT) == hwnd
+            && IsWindowVisible(hwnd) != 0
+            && IsIconic(hwnd) == 0
     };
     let exposed = || {
         let belongs = |x, y| {
@@ -402,23 +402,13 @@ pub(super) unsafe fn capture_avatar_from_rect(
     if !stable() || rb.x > cr.right || rb.y > cr.bottom {
         return None;
     }
-    if kind == Kind::WeChat && root == hwnd {
+    if kind == Kind::WeChat {
         let hit = WindowFromPoint(POINT { x: br.left + sw / 2, y: br.top + sh / 2 });
         let front = GetAncestor(hit, GA_ROOT);
-        if !front.is_null() && front != GetAncestor(hwnd, GA_ROOT) && window_kind(front) == Some(kind) {
+        if !front.is_null() && front != hwnd && window_kind(front) == Some(kind) {
             return None;
         }
     }
-    // 完整合成帧可能包含上层账号。只有独立窗口或所在容器的最上层客户端可用。
-    // 离屏停靠的 QQ/微信各有独立容器，同样按头像坐标核对前后归属。
-    let front_in_root = || {
-        if root == hwnd {
-            return true;
-        }
-        let mut pt = POINT { x: br.left + sw / 2, y: br.top + sh / 2 };
-        !pane.is_null() && ScreenToClient(root, &mut pt) != 0
-            && ChildWindowFromPointEx(root, pt, CWP_SKIPINVISIBLE) == pane
-    };
     let capture = |target: HWND, ox: i32, oy: i32, flags: u32| {
         let (left, top, right, bottom) = (tl.x - ox, tl.y - oy, rb.x - ox, rb.y - oy);
         if left < 0 || top < 0 || right > cr.right.min(max_x) || bottom > cr.bottom.min(max_y) {
@@ -426,10 +416,11 @@ pub(super) unsafe fn capture_avatar_from_rect(
         }
         let valid = || {
             let mut origin = POINT { x: left, y: top };
-            stable() && (target == hwnd || target == pane || IsChild(hwnd, target) != 0)
+            stable()
+                && (target == hwnd || IsChild(hwnd, target) != 0)
                 && ClientToScreen(target, &mut origin) != 0
-                && origin.x == br.left && origin.y == br.top
-                && (flags == PW_CLIENTONLY || front_in_root())
+                && origin.x == br.left
+                && origin.y == br.top
         };
         if !valid() {
             return None;
@@ -466,14 +457,6 @@ pub(super) unsafe fn capture_avatar_from_rect(
                     return Some(avatar);
                 }
             }
-        }
-    }
-    // QQ 嵌入时左右各有 4 DIP 藏在容器外。合成帧按可见容器原点取图。
-    if kind == Kind::Qq && root != hwnd && front_in_root() {
-        let mut origin = POINT::default();
-        if ClientToScreen(pane, &mut origin) != 0 && ScreenToClient(hwnd, &mut origin) != 0 {
-            return capture(pane, origin.x, origin.y, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
-                .or_else(|| capture(hwnd, 0, 0, PW_CLIENTONLY));
         }
     }
     capture(hwnd, 0, 0, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
@@ -601,13 +584,10 @@ pub(super) unsafe fn probe_wechat_rail_avatar(hwnd: HWND, allow_screen: bool) ->
     if rw < 32 || rh < 48 {
         return None;
     }
-    let root = GetAncestor(hwnd, GA_ROOT);
-    let pane = GetParent(hwnd);
     let stable = || {
-        GetAncestor(hwnd, GA_ROOT) == root
-            && GetParent(hwnd) == pane
+        GetAncestor(hwnd, GA_ROOT) == hwnd
             && IsWindowVisible(hwnd) != 0
-            && IsIconic(root) == 0
+            && IsIconic(hwnd) == 0
     };
     let mut origin = POINT::default();
     if ClientToScreen(hwnd, &mut origin) == 0 {
@@ -676,43 +656,32 @@ pub(super) unsafe fn probe_wechat_rail_avatar(hwnd: HWND, allow_screen: bool) ->
     }
 
     if result.is_none() && stable() {
-        let front_in_root = root == hwnd || {
-            let mut pt = POINT {
-                x: origin.x + rw / 2,
-                y: origin.y + rh / 2,
-            };
-            !pane.is_null()
-                && ScreenToClient(root, &mut pt) != 0
-                && ChildWindowFromPointEx(root, pt, CWP_SKIPINVISIBLE) == pane
-        };
-        if front_in_root {
-            std::ptr::write_bytes(bits.cast::<u8>(), 0, len);
-            let printed = if IntersectClipRect(dc, 0, 0, rw, rh) > 1 {
-                if let Some(_pw) = badge::try_enter_print_window_for(hwnd as usize) {
-                    PrintWindow(hwnd, dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0
-                        && GdiFlush() != 0
-                } else {
-                    false
-                }
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, len);
+        let printed = if IntersectClipRect(dc, 0, 0, rw, rh) > 1 {
+            if let Some(_pw) = badge::try_enter_print_window_for(hwnd as usize) {
+                PrintWindow(hwnd, dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0
+                    && GdiFlush() != 0
             } else {
                 false
-            };
-            if printed && stable() {
-                let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), len);
-                if let Some((ax, ay, aw, ah)) =
-                    super::detect_wechat_rail_avatar_rect(pixels, rw as usize, rh as usize, dpi as usize)
-                {
-                    result = super::extract_avatar(
-                        pixels,
-                        rw as usize,
-                        rh as usize,
-                        ax,
-                        ay,
-                        aw,
-                        ah,
-                        Kind::WeChat,
-                    );
-                }
+            }
+        } else {
+            false
+        };
+        if printed && stable() {
+            let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), len);
+            if let Some((ax, ay, aw, ah)) =
+                super::detect_wechat_rail_avatar_rect(pixels, rw as usize, rh as usize, dpi as usize)
+            {
+                result = super::extract_avatar(
+                    pixels,
+                    rw as usize,
+                    rh as usize,
+                    ax,
+                    ay,
+                    aw,
+                    ah,
+                    Kind::WeChat,
+                );
             }
         }
     }

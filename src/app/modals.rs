@@ -55,7 +55,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
         }
         let modal = app.pending_modal.take()?;
         app.modal_open = true;
-        client::set_pane_modal_open(true);
         let dark = app.dark;
         let theme = app.settings.theme;
         let unread_items = app.unread_items();
@@ -529,7 +528,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         if let Ok(mut state) = cell.try_borrow_mut() {
                             if let Some(app) = state.as_mut() {
                                 app.modal_open = false;
-                                client::set_pane_modal_open(false);
                                 match act {
                                     1 => {
                                         if let Some(idx) = app.index_of(cid) {
@@ -539,7 +537,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                     2 => app.queue_modal(PendingModal::RenameAccount(cid)),
                                     3 => {
                                         app.pin_first_by_id(cid);
-                                        app.focus_current_client(false);
                                     }
                                     4 => app.locate_by_id(cid),
                                     5 => {
@@ -607,7 +604,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if let Some(app) = state.as_mut() {
                             app.modal_open = false;
-                            client::set_pane_modal_open(false);
                             app.command(act, 0);
                         }
                     }
@@ -620,7 +616,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
                 app.modal_open = false;
-                client::set_pane_modal_open(false);
                 if do_exit {
                     app.command(desktop::EXIT, 0);
                 } else if let Some(next_modal) = followup {
@@ -628,8 +623,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 } else if GetActiveWindow() == host || GetFocus() == host {
                     if let Some(idx) = app.active_native_dock_index() {
                         app.show_native_dock(idx, true);
-                    } else {
-                        app.focus_current_client(true);
                     }
                 } else {
                     app.sync_native_dock_zorder();

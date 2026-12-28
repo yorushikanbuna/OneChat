@@ -210,7 +210,6 @@ unsafe extern "system" fn keyboard_guard_hook(code: i32, wp: usize, lp: isize) -
                 c.is_docked()
                     && c.valid()
                     && !c.parked()
-                    && !c.hidden_by_close()
                     && IsWindowVisible(app.host) != 0
                     && IsIconic(app.host) == 0
                     && IsWindowVisible(c.hwnd) != 0
@@ -284,7 +283,7 @@ unsafe extern "system" fn client_win_event(
     object: i32,
     child: i32,
     _: u32,
-    event_time: u32,
+    _: u32,
 ) {
     if w.is_null() {
         return;
@@ -301,72 +300,19 @@ unsafe extern "system" fn client_win_event(
     {
         return;
     }
-    if APP.with(|cell| {
-        let Ok(state) = cell.try_borrow() else { return false };
-        if let Some(app) = state.as_ref().filter(|app| app.has_native_dock_window(w)) {
-            if event == EVENT_OBJECT_LOCATIONCHANGE
-                && !primary_mouse_down()
-                && IsZoomed(w) == 0
-            {
-                return true;
-            }
-            PostMessageW(app.host, CLIENT_EVENT, event as _, w as _);
-            return true;
-        }
-        false
-    }) {
-        return;
-    }
-    if event == EVENT_OBJECT_LOCATIONCHANGE
-        && !primary_mouse_down()
-        && IsIconic(w) == 0
-        && IsZoomed(w) == 0
-    {
-        return;
-    }
-    let root = GetAncestor(w, GA_ROOT);
-    if matches!(
-        event,
-        EVENT_OBJECT_HIDE
-            | EVENT_OBJECT_SHOW
-            | EVENT_SYSTEM_MINIMIZESTART
-            | EVENT_SYSTEM_MOVESIZESTART
-            | EVENT_OBJECT_LOCATIONCHANGE
-    ) {
-        let pane = GetParent(w);
-        if pane.is_null() || GetParent(pane) != root {
+    APP.with(|cell| {
+        let Ok(state) = cell.try_borrow() else { return };
+        let Some(app) = state.as_ref() else { return };
+        if !app.has_native_dock_window(w) {
             return;
         }
-    }
-    APP.with(|cell| {
-        if let Ok(state) = cell.try_borrow() {
-            if let Some(app) = state.as_ref().filter(|a| {
-                a.host == root
-                    || a.clients.iter().any(|c| {
-                        c.embedded
-                            .as_ref()
-                            .is_some_and(|e| e.parked && !e.surface.is_null() && e.surface == root)
-                    })
-            }) {
-                if matches!(
-                    event,
-                    EVENT_SYSTEM_MINIMIZEEND | EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW
-                ) {
-                    if let Some(e) = app
-                        .clients
-                        .iter()
-                        .find(|c| c.hwnd == w)
-                        .and_then(|c| c.embedded.as_ref())
-                    {
-                        let now = GetTickCount64();
-                        if (now as u32).wrapping_sub(event_time) as u64 >= now - e.attached_at {
-                            return;
-                        }
-                    }
-                }
-                PostMessageW(app.host, CLIENT_EVENT, event as _, w as _);
-            }
+        if event == EVENT_OBJECT_LOCATIONCHANGE
+            && !(app.is_active_unparked_dock_main(w)
+                && (primary_mouse_down() || IsZoomed(w) != 0))
+        {
+            return;
         }
+        PostMessageW(app.host, CLIENT_EVENT, event as _, w as _);
     });
 }
 
