@@ -27,6 +27,7 @@ mod badge;
 mod client;
 mod desktop;
 mod dialogs;
+mod emergency;
 mod notify;
 mod ui;
 mod updater;
@@ -44,17 +45,22 @@ const RESIZE: u32 = WM_APP + 6;
 const MODAL_TRIGGER: u32 = WM_APP + 13;
 const ESC_BLOCKED: u32 = WM_APP + 38;
 const QQ_TSF_PULSE: u32 = WM_APP + 39;
+const QUICK_SWITCH_ACCOUNT: u32 = WM_APP + 40;
+const BOSS_KEY_HOTKEY_ID: i32 = 1;
 const QQ_PULSE_TIMER: usize = 16;
 const QQ_PULSE_RETRY_MS: u32 = 25;
 const QQ_PULSE_MAX_RETRIES: u8 = 40;
 const QQ_CURTAIN_TIMER: usize = 17;
-const QQ_CURTAIN_HOLD_MS: u32 = 110;
+const QQ_CURTAIN_HOLD_MS: u32 = 140;
 const RAIL_REVEAL_TIMER: usize = 18;
 const RAIL_REVEAL_DELAY_MS: u32 = 190;
 const QQ_REVEAL_PULSE_DEFER_MS: u64 = 260;
 static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
+static QUICK_SWITCH_PRESSED: AtomicU32 = AtomicU32::new(0);
+static QUICK_SWITCH_SWALLOWED: AtomicU32 = AtomicU32::new(0);
 const SCAN_TIMER: usize = 1;
 const BADGE_TIMER: usize = 2;
+const BADGE_ACTIVE_MS: u32 = 450;
 const FIT_TIMER: usize = 6;
 const TOAST_TIMER: usize = 8;
 const ANIM_TIMER: usize = 9;
@@ -76,6 +82,29 @@ const SWITCH_QUIET_MS: u64 = 750;
 const WECHAT_SWITCH_QUIET_MS: u64 = 250;
 const QQ_PARKED_SAMPLE_MS: u64 = 1350;
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
+
+fn badge_timer_interval_ms(host_visible: bool, host_iconic: bool, hidden_elapsed_ms: u64) -> u32 {
+    if (!host_visible || host_iconic) && hidden_elapsed_ms > 10_000 {
+        1500
+    } else {
+        BADGE_ACTIVE_MS
+    }
+}
+
+fn next_preview_probe_delay_secs(
+    kind: Kind,
+    sig_changed: bool,
+    has_preview: bool,
+    empty_retries: u8,
+) -> u64 {
+    match (kind, sig_changed, has_preview, empty_retries) {
+        (_, true, _, _) => 0,
+        (Kind::Qq, false, true, _) => 6,
+        (Kind::Qq, false, false, _) => 2,
+        (Kind::WeChat, false, false, 0..=2) => 2 << empty_retries,
+        (Kind::WeChat, false, _, _) => 60,
+    }
+}
 
 fn next_fit_retry(current: u8, max: u8, need_retry: bool) -> Option<u8> {
     if !need_retry || current >= max {
@@ -246,34 +275,80 @@ unsafe fn client_has_active_popup_or_menu(client_hwnd: HWND, client_pid: u32) ->
     probe.found
 }
 
-unsafe extern "system" fn esc_guard_hook(code: i32, wp: usize, lp: isize) -> isize {
+fn quick_switch_index(vk: u32, ctrl: bool, other_mod: bool) -> Option<usize> {
+    (ctrl && !other_mod && (u32::from(b'1')..=u32::from(b'9')).contains(&vk))
+        .then(|| (vk - u32::from(b'1')) as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn should_intercept_quick_switch(
+    vk: u32,
+    ctrl: bool,
+    other_mod: bool,
+    injected: bool,
+    fg_is_host: bool,
+    modal_open: bool,
+    active_embedded_visible: bool,
+    visible_count: usize,
+) -> Option<usize> {
+    if injected || !fg_is_host || modal_open || !active_embedded_visible {
+        return None;
+    }
+    quick_switch_index(vk, ctrl, other_mod).filter(|&idx| idx < visible_count)
+}
+
+unsafe extern "system" fn keyboard_guard_hook(code: i32, wp: usize, lp: isize) -> isize {
     if code < 0 {
         return CallNextHookEx(null_mut(), code, wp, lp);
     }
     let kb = &*(lp as *const KBDLLHOOKSTRUCT);
-    if kb.vkCode != VK_ESCAPE as u32 {
+    let esc = kb.vkCode == u32::from(VK_ESCAPE);
+    let digit = (u32::from(b'1')..=u32::from(b'9')).contains(&kb.vkCode);
+    let injected = kb.flags & LLKHF_INJECTED != 0;
+    if injected || (!esc && !digit) {
         return CallNextHookEx(null_mut(), code, wp, lp);
     }
+    let bit = if digit {
+        1 << (kb.vkCode - u32::from(b'1'))
+    } else {
+        0
+    };
     let msg = wp as u32;
     if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
-        if ESC_SWALLOWED.swap(false, Ordering::SeqCst) {
+        let swallowed = if esc {
+            ESC_SWALLOWED.swap(false, Ordering::SeqCst)
+        } else {
+            QUICK_SWITCH_PRESSED.fetch_and(!bit, Ordering::Relaxed);
+            QUICK_SWITCH_SWALLOWED.fetch_and(!bit, Ordering::Relaxed) & bit != 0
+        };
+        if swallowed {
             return 1;
         }
         return CallNextHookEx(null_mut(), code, wp, lp);
     }
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
-        let injected = (kb.flags & LLKHF_INJECTED) != 0;
-        let mod_down = GetAsyncKeyState(VK_CONTROL as i32) < 0
-            || GetAsyncKeyState(VK_MENU as i32) < 0
+        if digit && QUICK_SWITCH_PRESSED.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return if QUICK_SWITCH_SWALLOWED.load(Ordering::Relaxed) & bit != 0 {
+                1
+            } else {
+                CallNextHookEx(null_mut(), code, wp, lp)
+            };
+        }
+        let ctrl = GetAsyncKeyState(VK_CONTROL as i32) < 0;
+        let other_mod = GetAsyncKeyState(VK_MENU as i32) < 0
             || GetAsyncKeyState(VK_SHIFT as i32) < 0
             || GetAsyncKeyState(VK_LWIN as i32) < 0
             || GetAsyncKeyState(VK_RWIN as i32) < 0;
-        let host_to_notify = APP.with(|cell| {
-            let Ok(state) = cell.try_borrow() else {
-                return None;
-            };
+        if digit && (!ctrl || other_mod) {
+            return CallNextHookEx(null_mut(), code, wp, lp);
+        }
+        let action = APP.with(|cell| {
+            let state = cell.try_borrow().ok()?;
             let app = state.as_ref()?;
             let fg_is_host = GetForegroundWindow() == app.host;
+            if !fg_is_host || app.modal_open {
+                return None;
+            }
             let active_client = app.current().filter(|c| {
                 c.embedded.is_some()
                     && c.valid()
@@ -283,16 +358,28 @@ unsafe extern "system" fn esc_guard_hook(code: i32, wp: usize, lp: isize) -> isi
                     && IsIconic(app.host) == 0
                     && IsWindowVisible(c.hwnd) != 0
             });
-            let active_visible = active_client.is_some();
+            if digit {
+                let idx = should_intercept_quick_switch(
+                    kb.vkCode,
+                    ctrl,
+                    other_mod,
+                    injected,
+                    fg_is_host,
+                    app.modal_open,
+                    active_client.is_some(),
+                    app.visible_indices().len(),
+                )?;
+                return Some((app.host, QUICK_SWITCH_ACCOUNT, idx));
+            }
             if !should_intercept_esc(
                 kb.vkCode,
                 true,
                 injected,
-                mod_down,
+                ctrl || other_mod,
                 fg_is_host,
                 app.modal_open,
                 app.keyboard_focus,
-                active_visible,
+                active_client.is_some(),
                 false,
             ) {
                 return None;
@@ -301,12 +388,17 @@ unsafe extern "system" fn esc_guard_hook(code: i32, wp: usize, lp: isize) -> isi
             if client_has_active_popup_or_menu(c.hwnd, c.pid) {
                 return None;
             }
-            Some(app.host)
+            Some((app.host, ESC_BLOCKED, 0))
         });
-        if let Some(host) = host_to_notify {
-            ESC_SWALLOWED.store(true, Ordering::SeqCst);
-            PostMessageW(host, ESC_BLOCKED, 0, 0);
-            return 1;
+        if let Some((host, message, param)) = action {
+            if PostMessageW(host, message, param, 0) != 0 {
+                if esc {
+                    ESC_SWALLOWED.store(true, Ordering::SeqCst);
+                } else {
+                    QUICK_SWITCH_SWALLOWED.fetch_or(bit, Ordering::Relaxed);
+                }
+                return 1;
+            }
         }
     }
     CallNextHookEx(null_mut(), code, wp, lp)
@@ -467,6 +559,10 @@ struct App {
     pending_modal: Option<PendingModal>,
     modal_open: bool,
     settings: Settings,
+    boss_key_registered: bool,
+    boss_key_conflict: bool,
+    badge_interval_ms: u32,
+    hidden_since: Option<Instant>,
     dark: bool,
     tray: bool,
     last_tray_open: Option<Instant>,
@@ -578,6 +674,10 @@ impl App {
             pending_modal: None,
             modal_open: false,
             settings,
+            boss_key_registered: false,
+            boss_key_conflict: false,
+            badge_interval_ms: 0,
+            hidden_since: None,
             dark,
             tray,
             last_tray_open: None,
@@ -683,6 +783,9 @@ impl App {
             theme: self.settings.theme,
             dark: self.dark,
             autostart: desktop::autostart(),
+            autostart_issue: desktop::check_autostart_issue(),
+            boss_key_enabled: self.settings.boss_key_enabled,
+            boss_key_conflict: self.boss_key_conflict,
             auto_attach: self.settings.auto_attach_enabled(),
             auto_check_update: self.settings.auto_check_update,
             hide_client_tray: self.settings.hide_client_tray,
@@ -690,6 +793,56 @@ impl App {
             update: self.update_view(),
             status,
         }
+    }
+
+    unsafe fn sync_boss_key(&mut self) {
+        if self.settings.boss_key_enabled {
+            if !self.boss_key_registered {
+                self.boss_key_registered = RegisterHotKey(
+                    self.host,
+                    BOSS_KEY_HOTKEY_ID,
+                    MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                    u32::from(b'C'),
+                ) != 0;
+                self.boss_key_conflict = !self.boss_key_registered;
+            }
+        } else {
+            if self.boss_key_registered {
+                UnregisterHotKey(self.host, BOSS_KEY_HOTKEY_ID);
+                self.boss_key_registered = false;
+            }
+            self.boss_key_conflict = false;
+        }
+    }
+
+    unsafe fn sync_badge_timer(&mut self, visible: bool, iconic: bool, wake: bool) {
+        let elapsed_ms = if visible && !iconic {
+            self.hidden_since = None;
+            0
+        } else {
+            let now = Instant::now();
+            if wake {
+                self.hidden_since = Some(now);
+            }
+            now.duration_since(*self.hidden_since.get_or_insert(now))
+                .as_millis() as u64
+        };
+        let next_ms = badge_timer_interval_ms(visible, iconic, elapsed_ms);
+        if next_ms != self.badge_interval_ms && SetTimer(self.host, BADGE_TIMER, next_ms, None) != 0
+        {
+            if self.badge_interval_ms > next_ms {
+                PostMessageW(self.host, WM_TIMER, BADGE_TIMER, 0);
+            }
+            self.badge_interval_ms = next_ms;
+        }
+    }
+
+    unsafe fn wake_badge_timer(&mut self) {
+        self.sync_badge_timer(
+            IsWindowVisible(self.host) != 0,
+            IsIconic(self.host) != 0,
+            true,
+        );
     }
 
     unsafe fn sync_update_timers(&self, initial: bool) {
@@ -1508,6 +1661,7 @@ impl App {
                 self.sync_rail_overlay();
                 self.rail_overlay.raise_above_host();
                 if let Some(c) = curtain {
+                    let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
                     c.demote_below_rail(self.rail_overlay.hwnd());
                     self.qq_curtain = Some(c);
                     SetTimer(self.host, QQ_CURTAIN_TIMER, QQ_CURTAIN_HOLD_MS, None);
@@ -1592,32 +1746,56 @@ impl App {
         self.update_badges_inner(true);
     }
 
-    unsafe fn update_badges_inner(&mut self, update_rail: bool) {
+    unsafe fn schedule_preview_probes(&mut self) {
         let now = Instant::now();
         for c in &mut self.clients {
             if c.embedded.is_none() || !c.valid() {
                 continue;
             }
             if !c.unread() {
-                c.unread_preview = None;
-                c.preview_probe_at = None;
-                c.last_notified_preview = None;
-            } else if c.preview_probe_at.is_none_or(|due| now >= due) {
-                if self
-                    .account_tx
-                    .try_send(client::UiaRequest::ProbePreview {
-                        id: c.id,
-                        hwnd: c.hwnd as usize,
-                        pid: c.pid,
-                        kind: c.kind,
-                    })
-                    .is_ok()
-                {
-                    let interval = if c.unread_preview.is_none() { 2 } else { 6 };
-                    c.preview_probe_at = Some(now + Duration::from_secs(interval));
+                c.clear_preview();
+                continue;
+            }
+            let sig = (c.badge_count, c.count, c.tray_flash, c.badge);
+            let sig_changed = c.preview_sig != Some(sig);
+            let delay = next_preview_probe_delay_secs(
+                c.kind,
+                sig_changed,
+                c.unread_preview.is_some(),
+                c.preview_empty_retries,
+            );
+            if delay == 0 {
+                c.preview_empty_retries = 0;
+            } else if c.preview_probe_at.is_some_and(|due| now < due) {
+                continue;
+            }
+            if self
+                .account_tx
+                .try_send(client::UiaRequest::ProbePreview {
+                    id: c.id,
+                    hwnd: c.hwnd as usize,
+                    pid: c.pid,
+                    kind: c.kind,
+                })
+                .is_ok()
+            {
+                c.preview_sig = Some(sig);
+                if c.kind == Kind::WeChat && !sig_changed && c.unread_preview.is_none() {
+                    c.preview_empty_retries = c.preview_empty_retries.saturating_add(1);
                 }
+                let delay = next_preview_probe_delay_secs(
+                    c.kind,
+                    false,
+                    c.unread_preview.is_some(),
+                    c.preview_empty_retries,
+                );
+                c.preview_probe_at = Some(now + Duration::from_secs(delay));
             }
         }
+    }
+
+    unsafe fn update_badges_inner(&mut self, update_rail: bool) {
+        self.schedule_preview_probes();
         self.pulse.sync(self.host, self.pending().is_some());
         self.sync_render_inner(update_rail);
         let unread = self.unread();
@@ -2448,6 +2626,13 @@ impl App {
             if let Some(next_preview) = res.preview {
                 if c.unread() {
                     if c.unread_preview != next_preview {
+                        let has_preview = next_preview.is_some();
+                        if c.unread_preview.is_some() != has_preview {
+                            c.preview_empty_retries = 0;
+                            let delay =
+                                next_preview_probe_delay_secs(c.kind, false, has_preview, 0);
+                            c.preview_probe_at = Some(now + Duration::from_secs(delay));
+                        }
                         c.unread_preview = next_preview.clone();
                         ui_changed = true;
                     }
@@ -2823,6 +3008,7 @@ impl App {
         if changed {
             self.update_badges();
         } else {
+            self.schedule_preview_probes();
             self.taskbar_badge.sync(self.host, self.total_unread());
         }
     }
@@ -2898,6 +3084,9 @@ impl App {
         }) else {
             return;
         };
+        if event == EVENT_OBJECT_NAMECHANGE && self.clients[i].hwnd == hwnd {
+            self.wake_badge_timer();
+        }
         let c = &mut self.clients[i];
         if matches!(
             event,
@@ -3492,6 +3681,7 @@ impl App {
             SetForegroundWindow(self.host);
         }
         if was_hidden_or_iconic {
+            self.wake_badge_timer();
             self.mark_host_reveal();
         }
         self.layout();
@@ -3690,6 +3880,14 @@ impl App {
             }
             desktop::OPEN => self.open_from_tray(),
             desktop::RESTORE_NORMAL => self.show(None),
+            desktop::RESTORE_NATIVE_TRAYS => {
+                self.native_tray.restore_all();
+                self.settings.hide_client_tray = false;
+                self.save();
+                if IsWindowVisible(host) != 0 && IsIconic(host) == 0 {
+                    self.show_toast("已恢复全部原生托盘图标并关闭自动隐藏");
+                }
+            }
             desktop::OPEN_UNREAD => self.open_unread_explicit(),
             desktop::EXIT => {
                 self.save_window_rect();
@@ -3749,10 +3947,23 @@ impl App {
         stops
     }
 
+    unsafe fn quick_switch_account(&mut self, vis_index: usize) -> bool {
+        if let Some(&idx) = self.visible_indices().get(vis_index) {
+            self.select_account(idx);
+            true
+        } else {
+            false
+        }
+    }
+
     unsafe fn handle_keydown(&mut self, vk: u16) -> bool {
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
         let alt = GetKeyState(VK_MENU as i32) < 0;
+        let win = GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0;
+        if let Some(idx) = quick_switch_index(u32::from(vk), ctrl, alt || shift || win) {
+            return self.quick_switch_account(idx);
+        }
         if alt {
             match vk {
                 0x55 /* 'U' */ => {
@@ -3874,7 +4085,22 @@ impl App {
 
     unsafe fn event(&mut self, m: u32, wp: usize, lp: isize) -> Option<isize> {
         let w = self.host;
+        if m != 0 && m == self.shell {
+            self.wake_badge_timer();
+        }
         match m {
+            WM_HOTKEY if wp == BOSS_KEY_HOTKEY_ID as usize && self.boss_key_registered => {
+                if IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
+                    PostMessageW(w, WM_CLOSE, BOSS_KEY_HOTKEY_ID as usize, 0);
+                } else {
+                    self.show(None);
+                }
+            }
+            QUICK_SWITCH_ACCOUNT => {
+                if !self.modal_open {
+                    self.quick_switch_account(wp);
+                }
+            }
             WM_COMMAND => self.command(wp & 0xffff, (wp >> 16) as u32),
             ui::SELECT => self.select_account(wp),
             ui::RAIL_SELECT => {
@@ -4296,6 +4522,7 @@ impl App {
                 );
             }
             WM_TIMER if wp == BADGE_TIMER => {
+                self.sync_badge_timer(IsWindowVisible(w) != 0, IsIconic(w) != 0, false);
                 self.expire_toast_if_due();
                 self.sample();
             }
@@ -4352,6 +4579,7 @@ impl App {
                 }
             }
             notify::TRAY_FLASH_READY => {
+                self.wake_badge_timer();
                 let updates = self.tray_flash.take_updates();
                 let mut changed = false;
                 for (num, active) in updates {
@@ -4478,6 +4706,7 @@ impl App {
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                self.sync_badge_timer(IsWindowVisible(w) != 0, true, false);
                 self.clear_host_reveal();
                 self.clear_qq_curtain();
                 KillTimer(w, FAST_BADGE_TIMER);
@@ -4493,6 +4722,7 @@ impl App {
                 self.taskbar_badge.reapply(w, self.total_unread());
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
+                self.sync_badge_timer(IsWindowVisible(w) != 0, false, false);
                 self.clear_qq_curtain();
                 KillTimer(w, PARK_TIMER);
                 self.expire_toast_if_due();
@@ -4516,6 +4746,7 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
+                self.sync_badge_timer(false, IsIconic(w) != 0, false);
                 self.clear_host_reveal();
                 self.clear_qq_curtain();
                 KillTimer(w, FIT_TIMER);
@@ -4526,6 +4757,7 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW => {
+                self.sync_badge_timer(true, IsIconic(w) != 0, true);
                 KillTimer(w, PARK_TIMER);
                 PostMessageW(w, RESIZE, 0, 0);
                 return None;
@@ -4631,6 +4863,10 @@ impl App {
                     } else {
                         ShowWindow(w, SW_HIDE);
                     }
+                    self.sync_badge_timer(false, IsIconic(w) != 0, false);
+                } else if wp == BOSS_KEY_HOTKEY_ID as usize {
+                    ShowWindow(w, SW_MINIMIZE);
+                    self.sync_badge_timer(true, true, false);
                 } else {
                     self.command(desktop::EXIT, 0);
                 }
@@ -4901,6 +5137,24 @@ unsafe fn run_pending_modal(host: HWND) {
                                 }
                             }
                         }
+                        dialogs::SettingsAction::FixAutostart => {
+                            status_msg = Some(match desktop::fix_autostart_issue() {
+                                Ok(()) => "已修复开机启动项".to_owned(),
+                                Err(e) => format!("无法修复开机启动项（{e}）"),
+                            });
+                        }
+                        dialogs::SettingsAction::ToggleBossKey => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.settings.boss_key_enabled =
+                                            !app.settings.boss_key_enabled;
+                                        app.sync_boss_key();
+                                        app.save();
+                                    }
+                                }
+                            });
+                        }
                         dialogs::SettingsAction::ToggleAutoAttach => {
                             APP.with(|cell| {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
@@ -4988,6 +5242,9 @@ unsafe fn run_pending_modal(host: HWND) {
                             theme,
                             dark,
                             autostart: desktop::autostart(),
+                            autostart_issue: desktop::check_autostart_issue(),
+                            boss_key_enabled: true,
+                            boss_key_conflict: false,
                             auto_attach: true,
                             auto_check_update: true,
                             hide_client_tray: true,
@@ -5502,6 +5759,7 @@ unsafe fn handle_nchittest(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
 unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
     match m {
         WM_DESTROY => {
+            UnregisterHotKey(w, BOSS_KEY_HOTKEY_ID);
             PostQuitMessage(0);
             return 0;
         }
@@ -5674,6 +5932,8 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
             | notify::TRAY_FLASH_READY
             | client::ACCOUNT_READY
             | client::NEXT_UNREAD_MISS
+            | QUICK_SWITCH_ACCOUNT
+            | WM_HOTKEY
             | client::PANE_CLICK
             | client::PANE_INPUT
             | updater::UPDATE_EVENT => {
@@ -5816,24 +6076,64 @@ unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) 
     )
 }
 
+struct InstanceMutex(HANDLE);
+
+impl Drop for InstanceMutex {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
 unsafe fn run() {
+    let startup_args = updater::parse_startup_args(std::env::args());
+    // 原地更新启动的新进程需要等旧进程释放单实例互斥体。
+    if let Some(old_pid) = startup_args.updated_from {
+        if let Ok(exe) = std::env::current_exe() {
+            updater::wait_old_process_and_cleanup(old_pid, &exe);
+        }
+    }
+    let handle = windows_sys::Win32::System::Threading::CreateMutexW(
+        null(),
+        0,
+        w!("Local\\OneChat.SingleInstance"),
+    );
+    let error = GetLastError();
+    if handle.is_null() {
+        alert(
+            null_mut(),
+            &format!("无法确认 OneChat 的运行状态（Windows 错误 {error}）。"),
+        );
+        return;
+    }
+    let _instance = InstanceMutex(handle);
+    if error == ERROR_ALREADY_EXISTS {
+        let start = Instant::now();
+        loop {
+            let existing = FindWindowW(CLASS, null());
+            if !existing.is_null() {
+                PostMessageW(existing, WM_COMMAND, desktop::OPEN, 0);
+                break;
+            }
+            let remaining = Duration::from_millis(500).saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
+        }
+        return;
+    }
+    emergency::install_handlers();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let _ = windows::Win32::System::Com::CoInitializeEx(
         None,
         windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
     );
-    let startup_args = updater::parse_startup_args(std::env::args());
-    if let Some(old_pid) = startup_args.updated_from {
+    if startup_args.updated_from.is_none() {
         if let Ok(exe) = std::env::current_exe() {
-            updater::wait_old_process_and_cleanup(old_pid, &exe);
+            updater::cleanup_old_exe_with_retry(&exe, 1, Duration::ZERO);
         }
-    } else if let Ok(exe) = std::env::current_exe() {
-        updater::cleanup_old_exe_with_retry(&exe, 1, Duration::ZERO);
-    }
-    let existing = FindWindowW(CLASS, null());
-    if !existing.is_null() {
-        PostMessageW(existing, WM_COMMAND, desktop::OPEN, 0);
-        return;
     }
     let Ok(mut canvas) = ui::Canvas::new() else {
         alert(null_mut(), "Direct2D 初始化失败。");
@@ -5901,6 +6201,8 @@ unsafe fn run() {
     app.scan();
     app.layout();
     app.sync_update_timers(true);
+    app.sync_boss_key();
+    app.sync_badge_timer(!hidden, false, false);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     let hooks = [
         EVENT_OBJECT_FOCUS,
@@ -5925,7 +6227,6 @@ unsafe fn run() {
         )
     });
     SetTimer(host, SCAN_TIMER, 1800, None);
-    SetTimer(host, BADGE_TIMER, 450, None);
     if !hidden {
         ShowWindow(host, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         SetFocus(host);
@@ -5949,14 +6250,14 @@ unsafe fn run() {
             });
         }
     }
-    let esc_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(esc_guard_hook), null_mut(), 0);
+    let keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_guard_hook), null_mut(), 0);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    if !esc_hook.is_null() {
-        UnhookWindowsHookEx(esc_hook);
+    if !keyboard_hook.is_null() {
+        UnhookWindowsHookEx(keyboard_hook);
     }
     for hook in hooks {
         if !hook.is_null() {
@@ -5965,6 +6266,7 @@ unsafe fn run() {
     }
     APP.with(|cell| cell.take());
     RENDER.with(|cell| cell.take());
+    emergency::emergency_restore_once();
 }
 
 fn pick_unread_target(candidates: &[(usize, u32)]) -> Option<usize> {
@@ -6132,6 +6434,8 @@ fn test_client(number: usize) -> Client {
         embedded: None,
         unread_preview: None,
         preview_probe_at: None,
+        preview_sig: None,
+        preview_empty_retries: 0,
         last_notified_preview: None,
     }
 }
@@ -6483,4 +6787,52 @@ fn qq_pulse_retry_rules() {
     assert!(!should_retry_qq_pulse(true, false, true, true, false, 40, 40));
     // 全部就绪时不需要延迟重试。
     assert!(!should_retry_qq_pulse(true, false, true, false, false, 0, 40));
+}
+
+#[test]
+fn badge_timer_backs_off_only_when_away_for_over_ten_seconds() {
+    assert_eq!(badge_timer_interval_ms(true, false, 30_000), 450);
+    for (visible, iconic) in [(false, false), (true, true), (false, true)] {
+        assert_eq!(badge_timer_interval_ms(visible, iconic, 0), 450);
+        assert_eq!(badge_timer_interval_ms(visible, iconic, 10_000), 450);
+        assert_eq!(badge_timer_interval_ms(visible, iconic, 10_001), 1500);
+    }
+}
+
+#[test]
+fn preview_probe_policy_reacts_to_signatures_and_backs_off_when_stable() {
+    use Kind::{Qq, WeChat};
+    assert_eq!(next_preview_probe_delay_secs(WeChat, true, true, 6), 0);
+    assert_eq!(next_preview_probe_delay_secs(Qq, true, false, 0), 0);
+    assert_eq!(next_preview_probe_delay_secs(Qq, false, true, 0), 6);
+    assert_eq!(next_preview_probe_delay_secs(Qq, false, false, 4), 2);
+    assert_eq!(next_preview_probe_delay_secs(WeChat, false, true, 0), 60);
+    assert_eq!(
+        [0, 1, 2, 3, 255].map(|n| next_preview_probe_delay_secs(WeChat, false, false, n)),
+        [2, 4, 8, 60, 60]
+    );
+}
+
+#[test]
+fn quick_switch_hook_only_captures_visible_account_shortcuts() {
+    let pick = |vk, ctrl, mods, injected, host, modal, embedded, count| {
+        should_intercept_quick_switch(vk, ctrl, mods, injected, host, modal, embedded, count)
+    };
+    let vk = u32::from(b'3');
+    assert_eq!(pick(vk, true, false, false, true, false, true, 3), Some(2));
+    assert_eq!(
+        pick(u32::from(b'9'), true, false, false, true, false, true, 9),
+        Some(8)
+    );
+    assert_eq!(pick(vk, true, false, false, true, false, true, 2), None);
+    assert_eq!(pick(vk, false, false, false, true, false, true, 3), None);
+    assert_eq!(pick(vk, true, true, false, true, false, true, 3), None);
+    assert_eq!(pick(vk, true, false, true, true, false, true, 3), None);
+    assert_eq!(pick(vk, true, false, false, false, false, true, 3), None);
+    assert_eq!(pick(vk, true, false, false, true, true, true, 3), None);
+    assert_eq!(pick(vk, true, false, false, true, false, false, 3), None);
+    assert_eq!(
+        pick(u32::from(b'0'), true, false, false, true, false, true, 9),
+        None
+    );
 }

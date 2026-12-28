@@ -20,14 +20,14 @@ Windows 11 x64 原生微信 & QQ 多账号聚合窗口管理器 · 零外框透�
 ## 核心特性
 
 - **零外框透明寄生左栏**：接入微信或 QQ 后无多余标题栏与外框，直接叠加一条透明分层左栏（微信 `57 DIP` / QQ `50 DIP`），自动采样底层背景明暗切换配色。采用圆角方形头像，选中指示条贴边直角并跟随客户端主色（微信绿 / QQ 蓝）；底部 `+` 与 `⋯` 按钮仅在悬停左栏或展开菜单时显现。
-- **隐藏已接入应用的原生托盘图标**：默认开启「隐藏已接入应用托盘图标」，接入微信或 QQ 后通过 Windows 原生 `Shell_NotifyIconW(NIM_MODIFY, NIF_STATE, NIS_HIDDEN)` 隐藏其系统托盘图标（跨客户端闪动保持隐藏，多开或经典模式 QQ 共享托盘线程时自动跳过避免误伤）；弹出、关闭至托盘、Explorer 重启或退出 OneChat 时自动恢复，并可在「设置」弹窗中切换开关。
+- **隐藏已接入应用的原生托盘图标**：默认开启「隐藏已接入应用托盘图标」，接入微信或 QQ 后通过 Windows 原生 `Shell_NotifyIconW(NIM_MODIFY, NIF_STATE, NIS_HIDDEN)` 隐藏其系统托盘图标（跨客户端闪动保持隐藏，多开或经典模式 QQ 共享托盘线程时自动跳过避免误伤）；弹出、关闭至托盘、Explorer 重启或退出 OneChat 时自动恢复，也可从 OneChat 托盘右键菜单选「恢复所有原生托盘图标」，同时关闭自动隐藏。
 - **未读消息内容预览与静默系统通知**：
   - 浮窗、托盘悬停未读浮层与系统气泡通知均展示发送者与最新摘要。
-  - QQ 通过 UIA 读取会话列表未读项；微信 4.x 在未开启读屏而禁用 Qt UIA 时，自动回退至**纯内存**会话窄条数字红标定位 + Windows 内置离线 `Windows.Media.Ocr`（`zh-Hans-CN`，回退用户语言），仅识别首条带数字红标的未读行（跳过免打扰纯红点），兼容浅色、深色与微信绿选中背景。
+  - QQ 通过 UIA 读取会话列表未读项；微信 4.x 在未开启读屏而禁用 Qt UIA 时，自动回退至**纯内存**会话窄条数字红标定位 + Windows 内置离线 `Windows.Media.Ocr`（`zh-Hans-CN`，回退用户语言），仅识别首条带数字红标的未读行（跳过免打扰纯红点），兼容浅色、深色与微信绿选中背景。关闭 UIA 时也可从未读通知或「下一个未读」直达首条带数字红标的会话。
 - **QQ NT 效率模式兼容与视觉稳定性**：
-  - 适配 QQ NT「效率模式」PMv1 混合 DPI 容器与 `4 DIP` 内边距；切换或重开时执行完整的顶层激活周期并配合 `ScreenCurtain` 延持遮罩，解决 Chromium TSF 输入法候选框漂移、切号白屏闪烁与从托盘重开瞬间的白框/缩略帧问题。
+  - 适配 QQ NT「效率模式」PMv1 混合 DPI 容器与 `4 DIP` 内边距；只在首次接入尚未完成顶层激活或从离屏恢复时执行顶层激活，并用幕布遮住迁移过程。普通焦点切换走正常焦点消息。
   - 嵌入客户端前台且无弹出菜单/对话框时自动拦截误按 `Esc`，避免微信/QQ 意外隐藏。
-- **单 EXE 绿色便携与安全退出**：静态链接 CRT，零 .NET / WebView 第三方运行时依赖；配置保存在 `%APPDATA%\OneChat\OneChat.json`。支持启动时自动接入、拖拽排序、备注与头像标识（账号头像 / 备注首字 6 色 / 本地头像）、窗口管理（按 PID 查看、逐个弹出/接入/定位）及可选 GitHub Releases 更新检查（默认关闭，仅面向本仓库 `yorushikanbuna/OneChat`）。
+- **单 EXE 绿色便携与安全退出**：静态链接 CRT，零 .NET / WebView 第三方运行时依赖；配置保存在 `%APPDATA%\OneChat\OneChat.json`。支持启动时自动接入、拖拽排序、备注与头像标识（账号头像 / 备注首字 6 色 / 本地头像）、窗口管理（按 PID 查看、逐个弹出/接入/定位）、异常退出时尽力恢复托盘图标与窗口样式，以及可选 GitHub Releases 更新检查（默认关闭，仅面向本仓库 `yorushikanbuna/OneChat`）。
 
 ## 快速上手
 
@@ -51,6 +51,8 @@ Windows 11 x64 原生微信 & QQ 多账号聚合窗口管理器 · 零外框透�
 | <kbd>Tab</kbd> / <kbd>Shift</kbd> + <kbd>Tab</kbd> | 在左侧栏按钮与账号间移动焦点 |
 | <kbd>↑</kbd> / <kbd>↓</kbd> | 移动账号列表键盘焦点（不立即切换会话） |
 | <kbd>Enter</kbd> / <kbd>Space</kbd> | 确认切换、接入或激活当前焦点项 |
+| <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | 全局显示或隐藏 OneChat（可在设置中关闭） |
+| <kbd>Ctrl</kbd> + <kbd>1</kbd>～<kbd>9</kbd> | 快速切换侧栏中当前可见的第 1～9 个账号 |
 | <kbd>Alt</kbd> + <kbd>U</kbd> | 切换「只看未读」筛选 |
 | <kbd>Alt</kbd> + <kbd>↓</kbd> | 跳到下一个有未读的普通会话 / 账号（跳过免打扰） |
 | <kbd>Shift</kbd> + <kbd>F10</kbd> | 打开当前焦点账号的右键菜单 |
@@ -59,7 +61,7 @@ Windows 11 x64 原生微信 & QQ 多账号聚合窗口管理器 · 零外框透�
 | <kbd>F5</kbd> | 刷新发现独立窗口（仅发现，不强接） |
 | <kbd>Esc</kbd> | 关闭弹窗 / 菜单或取消焦点环（在嵌入客户端前台无弹窗时拦截误关） |
 
-> 侧栏导航快捷键仅在焦点位于 OneChat 宿主（非聊天输入区）时生效。
+> 侧栏导航以侧栏为焦点。`Ctrl + 1～9` 在 OneChat 前台的嵌入聊天区也可用。
 
 ## 从源码编译与测试
 
@@ -76,12 +78,12 @@ cargo test --no-run
 cargo build --release
 ```
 
-发布产物位于 `target\release\OneChat.exe`。
+发布产物位于 `target\release\OneChat.exe`。`v*` 标签会触发 Windows 发布流程，将 EXE 和 `OneChat.exe.sha256` 上传到 GitHub Releases。
 
 ## 配置与环境变量
 
 - **配置文件**：`%APPDATA%\OneChat\OneChat.json`（若 `APPDATA` 环境变量为空则退回 EXE 同目录 `OneChat.json`；若同目录存在便携版 `OneChat.json` 且 AppData 尚无配置，首次启动会单向复制迁移并保留原文件）。
-- **开机自启**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OneChat`（附带 `--startup` 参数），移动或删除 EXE 前请先关闭自启。
+- **开机自启**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OneChat`（附带 `--startup` 参数），若设置页检测到旧的 `FocusWindow` 启动项或已移动的 OneChat 路径，可点击「一键修复」迁移到当前 EXE。
 - **调试环境变量**：
   - `ONECHAT_DISABLE_DCOMP=1`：禁用 DirectComposition 路径，回退至 `DCRenderTarget`。
   - `ONECHAT_TEST_FRAMES=<dir>`：运行隔离桌面集成测试 `tests/desktop.rs` 时导出调试帧截图。

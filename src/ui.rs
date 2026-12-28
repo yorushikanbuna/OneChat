@@ -881,8 +881,6 @@ pub struct Layout {
     pub side_px: i32,
     pub embed: RECT,
     pub rail: [f32; 4],
-    #[allow(dead_code)]
-    pub rail_radius: f32,
     pub account_clip: [f32; 4],
     pub account_rows: Vec<[f32; 4]>,
     pub no_unread_btn: Option<[f32; 4]>,
@@ -935,7 +933,6 @@ pub fn compute_layout(
     } else {
         [0.0, 0.0, 0.0, 0.0]
     };
-    let rail_radius = 0.0;
 
     let bot_gap = 4.0;
     let btn_size = 36.0;
@@ -1017,7 +1014,6 @@ pub fn compute_layout(
             bottom: client_h,
         },
         rail,
-        rail_radius,
         account_clip,
         account_rows,
         no_unread_btn,
@@ -3746,9 +3742,35 @@ struct RailOverlayData {
     drag_active: Option<(usize, usize)>,
     scroll_y: f32,
     canvas: Canvas,
+    layered_dc: HDC,
+    layered_dib: HBITMAP,
+    layered_old: HGDIOBJ,
+    layered_bits: *mut u32,
+    layered_size: (i32, i32),
+}
+
+impl Drop for RailOverlayData {
+    fn drop(&mut self) {
+        unsafe {
+            self.release_layered_buffer();
+        }
+    }
 }
 
 impl RailOverlayData {
+    unsafe fn release_layered_buffer(&mut self) {
+        if !self.layered_dc.is_null() {
+            SelectObject(self.layered_dc, self.layered_old);
+            DeleteObject(self.layered_dib);
+            DeleteDC(self.layered_dc);
+            self.layered_dc = null_mut();
+            self.layered_dib = null_mut();
+            self.layered_old = null_mut();
+            self.layered_bits = null_mut();
+            self.layered_size = (0, 0);
+        }
+    }
+
     fn max_scroll(&self, h_dip: f32) -> f32 {
         let clip_h = (h_dip - RAIL_PAD_TOP - RAIL_FOOT_H).max(0.0);
         let content_h = if self.items.is_empty() && self.only_unread {
@@ -4073,40 +4095,54 @@ unsafe fn render_rail_layered(w: HWND, st: &mut RailOverlayData, pos_size: Optio
     if pw <= 0 || ph <= 0 {
         return;
     }
-    let dc = CreateCompatibleDC(null_mut());
-    if dc.is_null() {
-        return;
-    }
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: pw,
-            biHeight: -ph,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let mut ptr = null_mut();
-    let dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
-    if dib.is_null() || ptr.is_null() {
-        if !dib.is_null() {
-            DeleteObject(dib as _);
+    if st.layered_size != (pw, ph) || st.layered_dc.is_null() {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return;
         }
-        DeleteDC(dc);
-        return;
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: pw,
+                biHeight: -ph,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ptr = null_mut();
+        let dib = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if dib.is_null() || ptr.is_null() {
+            if !dib.is_null() {
+                DeleteObject(dib as _);
+            }
+            DeleteDC(dc);
+            return;
+        }
+        let old = SelectObject(dc, dib);
+        if old.is_null() {
+            DeleteObject(dib);
+            DeleteDC(dc);
+            return;
+        }
+        st.release_layered_buffer();
+        st.layered_dc = dc;
+        st.layered_dib = dib;
+        st.layered_old = old;
+        st.layered_bits = ptr.cast();
+        st.layered_size = (pw, ph);
     }
-    let old = SelectObject(dc, dib as _);
-    let byte_len = (pw as usize) * (ph as usize) * 4;
-    std::ptr::write_bytes(ptr.cast::<u8>(), 0, byte_len);
+    let dc = st.layered_dc;
+    let pixel_count = pw as usize * ph as usize;
+    std::ptr::write_bytes(st.layered_bits, 0, pixel_count);
 
     let dpi = GetDpiForWindow(if !st.host.is_null() { st.host } else { w }).max(96);
     draw_rail_contents(w, dc, pw, ph, dpi, st);
     GdiFlush();
 
     // alpha==0 会让 Win32 命中测试穿透到底层客户端；补 alpha=1（0.39% 肉眼全透明）保证悬停/点击/滚轮可靠命中。
-    let pixels = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), (pw * ph) as usize);
+    let pixels = std::slice::from_raw_parts_mut(st.layered_bits, pixel_count);
     for px in pixels {
         if (*px & 0xFF00_0000) == 0 {
             *px = 0x0100_0000;
@@ -4123,10 +4159,6 @@ unsafe fn render_rail_layered(w: HWND, st: &mut RailOverlayData, pos_size: Optio
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
     UpdateLayeredWindow(w, null_mut(), &dst, &size, dc, &src, 0, &blend, ULW_ALPHA);
-
-    SelectObject(dc, old);
-    DeleteObject(dib as _);
-    DeleteDC(dc);
 }
 
 unsafe extern "system" fn rail_overlay_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
@@ -4411,6 +4443,11 @@ impl RailOverlay {
             drag_active: None,
             scroll_y: 0.0,
             canvas,
+            layered_dc: null_mut(),
+            layered_dib: null_mut(),
+            layered_old: null_mut(),
+            layered_bits: null_mut(),
+            layered_size: (0, 0),
         }));
         let w = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -6544,6 +6581,11 @@ fn transparent_rail_overlay_premul_alpha_and_accents() {
             drag_active: None,
             scroll_y: 0.0,
             canvas,
+            layered_dc: null_mut(),
+            layered_dib: null_mut(),
+            layered_old: null_mut(),
+            layered_bits: null_mut(),
+            layered_size: (0, 0),
         };
         draw_rail_contents(dummy, dc, pw, ph, 96, &mut st);
         GdiFlush();

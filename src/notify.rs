@@ -795,7 +795,7 @@ impl PartialEq for TrayIconTarget {
 
 impl Eq for TrayIconTarget {}
 
-unsafe fn set_tray_icon_hidden(target: TrayIconTarget, hidden: bool) -> bool {
+pub(crate) unsafe fn set_tray_icon_hidden(target: TrayIconTarget, hidden: bool) -> bool {
     let (hwnd, uid, guid, flags) = match target {
         TrayIconTarget::Uid { hwnd, uid } => {
             if hwnd == 0 || IsWindow(hwnd as HWND) == 0 {
@@ -991,6 +991,15 @@ impl Default for NativeTrayHider {
     }
 }
 
+unsafe fn set_managed_tray_icon_hidden(target: TrayIconTarget, hidden: bool) -> bool {
+    let newly_recorded = hidden && emergency::record_tray(target);
+    let ok = set_tray_icon_hidden(target, hidden);
+    if (!hidden && ok) || (newly_recorded && !ok) {
+        emergency::forget_tray(target);
+    }
+    ok
+}
+
 impl NativeTrayHider {
     pub fn new() -> Self {
         Self {
@@ -1018,7 +1027,7 @@ impl NativeTrayHider {
         let mut restored = Vec::new();
         for target in removed {
             if !self.hidden.iter().any(|&(_, t)| t == target) && !restored.contains(&target) {
-                set_tray_icon_hidden(target, false);
+                set_managed_tray_icon_hidden(target, false);
                 restored.push(target);
             }
         }
@@ -1028,7 +1037,7 @@ impl NativeTrayHider {
         let mut restored = Vec::new();
         for (_, target) in self.hidden.drain(..) {
             if !restored.contains(&target) {
-                set_tray_icon_hidden(target, false);
+                set_managed_tray_icon_hidden(target, false);
                 restored.push(target);
             }
         }
@@ -1071,7 +1080,7 @@ impl NativeTrayHider {
         let mut restored = Vec::new();
         for target in dropped {
             if !self.hidden.iter().any(|&(_, t)| t == target) && !restored.contains(&target) {
-                set_tray_icon_hidden(target, false);
+                set_managed_tray_icon_hidden(target, false);
                 restored.push(target);
             }
         }
@@ -1081,7 +1090,7 @@ impl NativeTrayHider {
         for &(_, target) in &self.hidden {
             if !rehidden.contains(&target) {
                 if is_tray_icon_visible(target) {
-                    set_tray_icon_hidden(target, true);
+                    set_managed_tray_icon_hidden(target, true);
                 }
                 rehidden.push(target);
             }
@@ -1142,7 +1151,7 @@ impl NativeTrayHider {
             };
             if let Some(target) = target {
                 let already_hidden = self.hidden.iter().any(|&(_, t)| t == target);
-                if already_hidden || set_tray_icon_hidden(target, true) {
+                if already_hidden || set_managed_tray_icon_hidden(target, true) {
                     self.hidden.push((c.id, target));
                 }
             }
@@ -1865,6 +1874,7 @@ fn tray_flash_peak_and_retrigger() {
 
 #[test]
 fn qt_tray_rectangle() {
+    let _tray = desktop::TRAY_TEST_LOCK.lock().unwrap();
     use windows_sys::Win32::UI::Shell::*;
     unsafe {
         let class = w!("OneChatTestTrayIconMessageWindowClass");
@@ -1937,6 +1947,7 @@ fn qt_tray_rectangle() {
 
 #[test]
 fn native_tray_hider_hides_persists_through_flash_and_restores() {
+    let _tray = desktop::TRAY_TEST_LOCK.lock().unwrap();
     use windows_sys::Win32::UI::Shell::{NIF_ICON, NIM_ADD, NIM_DELETE};
     unsafe {
         let class = w!("OneChatTestHideTrayIconWindowClass");

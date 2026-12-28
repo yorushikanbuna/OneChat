@@ -1055,10 +1055,19 @@ fn detect_session_list_right_edge(
 }
 
 // 微信 4.x 关闭 UIA 时，仅内存抓拍会话列表窄条并裁出第一个带数字红标会话的文本区域（不落盘、不读聊天区）。
-pub(crate) unsafe fn capture_wechat_first_unread_row(
+struct WeChatSessionStrip {
+    pixels: Vec<u32>,
+    width: usize,
+    bounds: RECT,
+    dpi: i32,
+    badge_box: (usize, usize, usize, usize),
+    splitter_x: i32,
+}
+
+unsafe fn capture_wechat_session_strip(
     w: HWND,
     templates: &Templates,
-) -> Option<WeChatUnreadRowCapture> {
+) -> Option<WeChatSessionStrip> {
     let mut client = RECT::default();
     if GetClientRect(w, &mut client) == 0 {
         return None;
@@ -1127,6 +1136,7 @@ pub(crate) unsafe fn capture_wechat_first_unread_row(
                 }
             }
         }
+        SelectClipRgn(dc, null_mut());
         SelectObject(dc, old);
         DeleteObject(bmp);
         out
@@ -1143,9 +1153,84 @@ pub(crate) unsafe fn capture_wechat_first_unread_row(
     let strip = strip?;
     let strip_w = (strip_r - strip_l) as usize;
     let strip_h = (strip_b - strip_t) as usize;
-    let (_bx0, by0, bx1, _by1) =
+    let badge_box =
         locate_first_numbered_badge_in_strip(&strip, strip_w, strip_h, (strip_l, strip_t), dpi, templates)?;
     let splitter_x = detect_session_list_right_edge(&strip, strip_w, strip_h, strip_l, dpi);
+    Some(WeChatSessionStrip {
+        pixels: strip,
+        width: strip_w,
+        bounds: RECT {
+            left: strip_l,
+            top: strip_t,
+            right: strip_r,
+            bottom: strip_b,
+        },
+        dpi,
+        badge_box,
+        splitter_x,
+    })
+}
+
+fn wechat_unread_row_click_rect_client(
+    badge_box: (usize, usize, usize, usize),
+    strip_origin: (i32, i32),
+    splitter_x: i32,
+    dpi: i32,
+) -> RECT {
+    let (_, by0, bx1, by1) = badge_box;
+    let px = |n: i32| (n * dpi + 48) / 96;
+    // 数字角标贴近头像右上角，点击位置取会话行的中部。
+    let center_y = strip_origin.1 + ((by0 + by1) / 2) as i32 + px(19);
+    RECT {
+        left: px(122).max(strip_origin.0 + bx1 as i32 + px(6)),
+        top: center_y - px(8),
+        right: splitter_x - px(6),
+        bottom: center_y + px(8),
+    }
+}
+
+pub(crate) unsafe fn locate_wechat_first_unread_click_rect(
+    w: HWND,
+    templates: &Templates,
+) -> Option<RECT> {
+    let strip = capture_wechat_session_strip(w, templates)?;
+    let r = wechat_unread_row_click_rect_client(
+        strip.badge_box,
+        (strip.bounds.left, strip.bounds.top),
+        strip.splitter_x,
+        strip.dpi,
+    );
+    let mut origin = POINT::default();
+    if r.right <= r.left || ClientToScreen(w, &mut origin) == 0 {
+        return None;
+    }
+    Some(RECT {
+        left: origin.x + r.left,
+        top: origin.y + r.top,
+        right: origin.x + r.right,
+        bottom: origin.y + r.bottom,
+    })
+}
+
+pub(crate) unsafe fn capture_wechat_first_unread_row(
+    w: HWND,
+    templates: &Templates,
+) -> Option<WeChatUnreadRowCapture> {
+    let WeChatSessionStrip {
+        pixels: strip,
+        width: strip_w,
+        bounds:
+            RECT {
+                left: strip_l,
+                top: strip_t,
+                right: strip_r,
+                bottom: strip_b,
+            },
+        dpi,
+        badge_box: (_, by0, bx1, _),
+        splitter_x,
+    } = capture_wechat_session_strip(w, templates)?;
+    let px = |n: i32| (n * dpi + 48) / 96;
     let by0_c = strip_t + by0 as i32;
     let bx1_c = strip_l + bx1 as i32;
     let crop_l = px(117).max(bx1_c + px(1)).min(px(126)).clamp(strip_l, strip_r);
@@ -1742,6 +1827,9 @@ fn locate_first_numbered_badge_skips_muted_dot_and_finds_digit() {
         for y in 20..26 {
             strip[y * sw + 46..y * sw + 53].fill(0xfa5151);
         }
+        assert!(
+            locate_first_numbered_badge_in_strip(&strip, sw, sh, origin, 96, &templates).is_none()
+        );
         for (dy, row) in art.iter().enumerate() {
             for (dx, ch) in row.chars().enumerate() {
                 let px = match ch {
@@ -1765,4 +1853,29 @@ fn locate_first_numbered_badge_skips_muted_dot_and_finds_digit() {
         detect_session_list_right_edge(&split_strip, sw, sh, origin.0, 96),
         308
     );
+}
+
+#[test]
+fn wechat_unread_click_rect_centers_on_session_text() {
+    for dpi in [96, 144, 192] {
+        let px = |n: i32| (n * dpi + 48) / 96;
+        let r = wechat_unread_row_click_rect_client(
+            (
+                px(40) as usize,
+                px(85) as usize,
+                px(54) as usize,
+                px(99) as usize,
+            ),
+            (px(58), px(56)),
+            px(308),
+            dpi,
+        );
+        assert!(r.left >= px(122));
+        assert_eq!(r.right, px(308) - px(6));
+        assert_eq!(
+            (r.top + r.bottom) / 2,
+            px(56) + ((px(85) + px(99)) / 2) + px(19)
+        );
+        assert!(r.right > r.left);
+    }
 }

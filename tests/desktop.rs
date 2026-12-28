@@ -4744,7 +4744,7 @@ fn stage7_updater_reattach_cleanup_and_settings_toggle() {
         assert_eq!(sr.right - sr.left, px(432));
         assert_eq!(sr.bottom - sr.top, px(622));
 
-        let toggle_lp = (((px(371) as u16) as isize) << 16) | ((px(380) as u16) as isize);
+        let toggle_lp = (((px(288) as u16) as isize) << 16) | ((px(380) as u16) as isize);
         send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
         wait_for("auto_check_update saved false", || {
             fs::read_to_string(&config)
@@ -4854,7 +4854,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         });
         let dpi = GetDpiForWindow(host).max(96) as i32;
         let px = |n: i32| (n * dpi + 48) / 96;
-        let toggle_lp = (((px(313) as u16) as isize) << 16) | ((px(380) as u16) as isize);
+        let toggle_lp = (((px(240) as u16) as isize) << 16) | ((px(380) as u16) as isize);
         send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
         assert!(
             FindWindowW(w!("OneChat.Confirm"), null()).is_null(),
@@ -8466,7 +8466,7 @@ fn modal_scrim_theme_sync_nested_confirm_and_click_close() {
         wait_for("light scrim alpha", || alpha_of(scrim).0 == 0x47);
 
         // 3) 嵌套确认框（点开机自启）：不叠第二层遮罩，且点击遮罩不会绕过确认框关掉外层设置。
-        PostMessageW(set_dlg, WM_LBUTTONUP, 0, set_lp(300, 255) as isize);
+        PostMessageW(set_dlg, WM_LBUTTONUP, 0, set_lp(300, 192) as isize);
         let mut confirm = null_mut();
         wait_for("nested autostart confirm", || {
             confirm = FindWindowW(w!("OneChat.Confirm"), w!("启用开机自动启动？"));

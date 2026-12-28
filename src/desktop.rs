@@ -19,6 +19,7 @@ pub const LIGHT: usize = 205;
 pub const DARK: usize = 206;
 pub const RESTORE_NORMAL: usize = 207;
 pub const OPEN_UNREAD: usize = 208;
+pub const RESTORE_NATIVE_TRAYS: usize = 209;
 const MENU_UNREAD_BASE: usize = 1000;
 pub const MAX_UNREAD_MENU_ITEMS: usize = 8;
 
@@ -201,6 +202,8 @@ pub struct Settings {
     pub auto_attach_authorized: Option<bool>,
     #[serde(default = "default_true")]
     pub hide_client_tray: bool,
+    #[serde(default = "default_true")]
+    pub boss_key_enabled: bool,
     #[serde(default)]
     pub auto_check_update: bool,
 }
@@ -216,6 +219,7 @@ impl Default for Settings {
             profiles: BTreeMap::new(),
             auto_attach_authorized: None,
             hide_client_tray: true,
+            boss_key_enabled: true,
             // 私有分支默认关闭自动更新检查。
             auto_check_update: false,
         }
@@ -419,6 +423,14 @@ const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 #[cfg(test)]
 const RUN: *const u16 = w!("Software\\OneChat.TestStartup");
 const APP: *const u16 = w!("OneChat");
+const LEGACY_APP: *const u16 = w!("FocusWindow");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutostartIssue {
+    LegacyFocusWindow,
+    MismatchedOneChatPath,
+    Both,
+}
 fn startup_command() -> io::Result<String> {
     Ok(format!(
         "\"{}\" --startup",
@@ -428,37 +440,100 @@ fn startup_command() -> io::Result<String> {
 pub unsafe fn autostart() -> bool {
     string_value(HKEY_CURRENT_USER, RUN, APP).is_some_and(|v| Some(v) == startup_command().ok())
 }
-pub unsafe fn toggle_startup() -> io::Result<()> {
+unsafe fn run_value_exists(name: *const u16) -> io::Result<bool> {
+    let mut bytes = 0;
+    match RegGetValueW(
+        HKEY_CURRENT_USER,
+        RUN,
+        name,
+        RRF_RT_ANY,
+        null_mut(),
+        null_mut(),
+        &mut bytes,
+    ) {
+        ERROR_SUCCESS => Ok(true),
+        ERROR_FILE_NOT_FOUND => Ok(false),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+pub unsafe fn check_autostart_issue() -> Option<AutostartIssue> {
+    let command = startup_command().ok()?;
+    let legacy = run_value_exists(LEGACY_APP).ok()?;
+    let mismatch = run_value_exists(APP).ok()?
+        && string_value(HKEY_CURRENT_USER, RUN, APP).as_deref() != Some(&command);
+    match (legacy, mismatch) {
+        (true, false) => Some(AutostartIssue::LegacyFocusWindow),
+        (false, true) => Some(AutostartIssue::MismatchedOneChatPath),
+        (true, true) => Some(AutostartIssue::Both),
+        (false, false) => None,
+    }
+}
+
+unsafe fn write_startup_value(name: *const u16, command: &str) -> io::Result<()> {
+    let data = wide(command);
+    match RegSetKeyValueW(
+        HKEY_CURRENT_USER,
+        RUN,
+        name,
+        REG_SZ,
+        data.as_ptr().cast(),
+        (data.len() * 2) as u32,
+    ) {
+        ERROR_SUCCESS => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+unsafe fn delete_startup_value(name: *const u16) -> io::Result<()> {
+    match RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, name) {
+        ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+pub unsafe fn fix_autostart_issue() -> io::Result<()> {
     let command = startup_command()?;
-    let result = match string_value(HKEY_CURRENT_USER, RUN, APP) {
-        Some(s) if s == command => RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, APP),
-        Some(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "已有其他路径的同名启动项，请先在原程序关闭自启。",
-            ))
-        }
-        None => {
-            let data = wide(&command);
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN,
-                APP,
-                REG_SZ,
-                data.as_ptr().cast(),
-                (data.len() * 2) as u32,
-            )
-        }
-    };
-    if result != 0 {
-        return Err(io::Error::from_raw_os_error(result as i32));
+    let legacy = run_value_exists(LEGACY_APP)?;
+    if (legacy || run_value_exists(APP)?)
+        && string_value(HKEY_CURRENT_USER, RUN, APP).as_deref() != Some(&command)
+    {
+        // 先写入新路径，写入失败时保留仍可重试的旧启动项。
+        write_startup_value(APP, &command)?;
+    }
+    if legacy {
+        delete_startup_value(LEGACY_APP)?;
     }
     Ok(())
 }
 
-#[test]
-fn startup_round_trip() {
-    unsafe {
+pub unsafe fn toggle_startup() -> io::Result<()> {
+    let command = startup_command()?;
+    match string_value(HKEY_CURRENT_USER, RUN, APP) {
+        Some(s) if s == command => delete_startup_value(APP),
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "已有其他路径的同名启动项，请先在原程序关闭自启。",
+        )),
+        None => write_startup_value(APP, &command),
+    }
+}
+
+#[cfg(test)]
+static STARTUP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub static TRAY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+struct StartupTestKey {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl StartupTestKey {
+    unsafe fn create() -> Self {
+        let lock = STARTUP_TEST_LOCK.lock().unwrap();
         let mut scratch = null_mut();
         let mut disposition = 0;
         assert_eq!(
@@ -471,15 +546,33 @@ fn startup_round_trip() {
                 KEY_ALL_ACCESS,
                 null(),
                 &mut scratch,
-                &mut disposition
+                &mut disposition,
             ),
-            0
+            0,
         );
         RegCloseKey(scratch);
         assert_eq!(
             disposition, REG_CREATED_NEW_KEY,
             "Refusing to touch an existing key"
         );
+        Self { _lock: lock }
+    }
+}
+
+#[cfg(test)]
+impl Drop for StartupTestKey {
+    fn drop(&mut self) {
+        let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, RUN) };
+        if !std::thread::panicking() {
+            assert_eq!(result, ERROR_SUCCESS);
+        }
+    }
+}
+
+#[test]
+fn startup_round_trip() {
+    unsafe {
+        let _scratch = StartupTestKey::create();
         assert!(!autostart());
         toggle_startup().unwrap();
         assert!(autostart());
@@ -488,8 +581,65 @@ fn startup_round_trip() {
             .ends_with("\" --startup"));
         toggle_startup().unwrap();
         assert!(!autostart());
-        assert_eq!(RegDeleteKeyW(HKEY_CURRENT_USER, RUN), 0);
     }
+}
+
+#[test]
+fn startup_issue_detects_and_repairs_legacy_and_mismatched_paths() {
+    unsafe {
+        let _scratch = StartupTestKey::create();
+        assert_eq!(check_autostart_issue(), None);
+        fix_autostart_issue().unwrap();
+        assert!(!autostart());
+
+        write_startup_value(LEGACY_APP, "FocusWindow.exe --startup").unwrap();
+        assert_eq!(
+            check_autostart_issue(),
+            Some(AutostartIssue::LegacyFocusWindow)
+        );
+        assert!(!run_value_exists(APP).unwrap());
+        fix_autostart_issue().unwrap();
+        assert!(autostart());
+        assert!(!run_value_exists(LEGACY_APP).unwrap());
+
+        write_startup_value(APP, "old-OneChat.exe --startup").unwrap();
+        assert_eq!(
+            check_autostart_issue(),
+            Some(AutostartIssue::MismatchedOneChatPath)
+        );
+        fix_autostart_issue().unwrap();
+        assert!(autostart());
+
+        write_startup_value(LEGACY_APP, "FocusWindow.exe --startup").unwrap();
+        write_startup_value(APP, "old-OneChat.exe --startup").unwrap();
+        assert_eq!(check_autostart_issue(), Some(AutostartIssue::Both));
+        fix_autostart_issue().unwrap();
+        assert!(autostart());
+        assert_eq!(check_autostart_issue(), None);
+
+        write_startup_value(LEGACY_APP, "FocusWindow.exe --startup").unwrap();
+        assert_eq!(
+            check_autostart_issue(),
+            Some(AutostartIssue::LegacyFocusWindow)
+        );
+        fix_autostart_issue().unwrap();
+        assert!(autostart());
+        assert_eq!(check_autostart_issue(), None);
+    }
+}
+
+#[test]
+fn boss_key_defaults_on_for_existing_configurations() {
+    assert!(
+        serde_json::from_str::<Settings>("{}")
+            .unwrap()
+            .boss_key_enabled
+    );
+    assert!(
+        !serde_json::from_str::<Settings>(r#"{"boss_key_enabled":false}"#)
+            .unwrap()
+            .boss_key_enabled
+    );
 }
 
 unsafe fn installed_path(kind: Kind) -> Option<PathBuf> {
@@ -645,6 +795,7 @@ pub unsafe fn tray_add(host: HWND, unread: &[ui::ItemView], icon: HICON) -> (boo
 // 隔离桌面通常没有 Explorer。在交互桌面仅使用本测试的隐藏窗口验证托盘 API。
 #[test]
 fn tray_lifecycle() {
+    let _tray = TRAY_TEST_LOCK.lock().unwrap();
     unsafe {
         if FindWindowW(w!("Shell_TrayWnd"), null()).is_null() {
             return;
@@ -761,6 +912,16 @@ pub unsafe fn menu(
         danger: false,
     });
     rows.push(ui::PopoverRow::Divider);
+    if anchor.is_none() {
+        rows.push(ui::PopoverRow::Action {
+            id: RESTORE_NATIVE_TRAYS,
+            label: "恢复所有原生托盘图标",
+            icon: ui::PopoverIcon::Restore,
+            checked: false,
+            toggle: None,
+            danger: false,
+        });
+    }
     rows.push(ui::PopoverRow::Action {
         id: EXIT,
         label: "退出并恢复所有窗口",
@@ -924,6 +1085,8 @@ fn account_notes_persist_across_offline_and_restart() {
         embedded: None,
         unread_preview: None,
         preview_probe_at: None,
+        preview_sig: None,
+        preview_empty_retries: 0,
         last_notified_preview: None,
     };
     let mut s = Settings::default();

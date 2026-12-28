@@ -8,6 +8,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -242,6 +246,15 @@ pub struct ScreenCurtain {
     old: HGDIOBJ,
 }
 
+fn curtain_cover_rect(pane_r: RECT, top_r: RECT) -> RECT {
+    RECT {
+        left: pane_r.left.min(top_r.left),
+        top: pane_r.top.min(top_r.top),
+        right: pane_r.right.max(top_r.right),
+        bottom: pane_r.bottom.max(top_r.bottom),
+    }
+}
+
 impl ScreenCurtain {
     unsafe fn capture_rect(owner: HWND, r: RECT) -> Option<Self> {
         let w = r.right - r.left;
@@ -260,7 +273,7 @@ impl ScreenCurtain {
             };
             RegisterClassW(&wc);
         });
-        let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        let _ = DwmFlush();
         let screen = GetDC(null_mut());
         if screen.is_null() {
             return None;
@@ -320,8 +333,16 @@ impl ScreenCurtain {
         let paint_state = Box::into_raw(Box::new(CurtainPaint { dc, w, h }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
         disable_window_ime_tsf(hwnd);
+        for (attr, value) in [
+            (DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED),
+            (DWMWA_TRANSITIONS_FORCEDISABLED, 1),
+            (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND),
+        ] {
+            DwmSetWindowAttribute(hwnd, attr as u32, (&value as *const i32).cast(), 4);
+        }
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         UpdateWindow(hwnd);
+        let _ = DwmFlush();
         Some(Self { hwnd, dc, bmp, old })
     }
 
@@ -943,6 +964,8 @@ pub struct Client {
     pub embedded: Option<Embedded>,
     pub unread_preview: Option<UnreadPreview>,
     pub preview_probe_at: Option<Instant>,
+    pub preview_sig: Option<(u32, u32, bool, bool)>,
+    pub preview_empty_retries: u8,
     pub last_notified_preview: Option<(String, String)>,
 }
 
@@ -1384,6 +1407,8 @@ pub unsafe fn discover() -> Vec<Client> {
                     embedded: None,
                     unread_preview: None,
                     preview_probe_at: None,
+                    preview_sig: None,
+                    preview_empty_retries: 0,
                     last_notified_preview: None,
                 });
             }
@@ -1533,15 +1558,22 @@ impl Client {
     pub fn notify(&mut self) {
         if self.embedded.is_some() {
             self.pending = Some(Instant::now());
-            self.preview_probe_at = None;
+            if self.kind == Kind::Qq {
+                self.preview_probe_at = None;
+            }
         }
     }
     pub fn acknowledge(&mut self) {
         self.pending = None;
         self.flash = false;
         self.tray_flash = false;
+        self.clear_preview();
+    }
+    pub fn clear_preview(&mut self) {
         self.unread_preview = None;
         self.preview_probe_at = None;
+        self.preview_sig = None;
+        self.preview_empty_retries = 0;
         self.last_notified_preview = None;
     }
     pub fn set_count(&mut self, count: u32) -> bool {
@@ -1794,6 +1826,14 @@ impl Client {
             | WS_CHILD
             | WS_VISIBLE
             | WS_MAXIMIZEBOX;
+        emergency::record_embedded(
+            w,
+            self.pid,
+            orig_parent,
+            style,
+            exstyle,
+            placement.rcNormalPosition,
+        );
         if set_style(w, GWL_STYLE, child)
             && set_style(
                 w,
@@ -1851,6 +1891,7 @@ impl Client {
             }
         }
         saved.restore(w, false);
+        emergency::forget_embedded(w);
         DestroyWindow(pane);
         let msg = "接入失败。请确认两个程序以相同权限运行，且窗口已从其他管理器弹出。";
         self.failed = Some(msg);
@@ -1975,6 +2016,7 @@ impl Client {
                 }
             }
         }
+        emergency::forget_embedded(self.hwnd);
         DestroyWindow(e.pane);
         if !e.surface.is_null() && IsWindow(e.surface) != 0 {
             DestroyWindow(e.surface);
@@ -2039,6 +2081,7 @@ impl Client {
         if self.kind == Kind::Qq && IsWindowVisible(self.hwnd) != 0 {
             taskbar.set_tab(self.hwnd, true);
         }
+        emergency::forget_embedded(self.hwnd);
         DestroyWindow(e.pane);
         if !e.surface.is_null() && IsWindow(e.surface) != 0 {
             DestroyWindow(e.surface);
@@ -2216,6 +2259,7 @@ impl Client {
             if created.is_null() {
                 return SurfaceSync::Unchanged;
             }
+            disable_window_ime_tsf(created);
             if AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(created), dpi) == 0 {
                 DestroyWindow(created);
                 return SurfaceSync::Unchanged;
@@ -2235,9 +2279,6 @@ impl Client {
         e.parked = true;
         e.gpu_child_missing_since = None;
         e.last_screen_pos.set(None);
-        if self.kind == Kind::Qq {
-            e.qq_tsf_dirty.set(true);
-        }
         SetWindowPos(
             e.pane,
             null_mut(),
@@ -2745,8 +2786,6 @@ impl Client {
         if pane_r.right - pane_r.left <= 1 || pane_r.bottom - pane_r.top <= 1 {
             return (QqPulseOutcome::Busy, None);
         }
-        UpdateWindow(host);
-        let curtain = ScreenCurtain::capture_rect(host, pane_r);
         let cur_style = GetWindowLongW(w, GWL_STYLE) as u32;
         let cur_ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
         let ins = nc_insets(w);
@@ -2757,6 +2796,14 @@ impl Client {
         let top_y = pane_r.top - ins.top;
         let top_w = (pane_r.right - pane_r.left) + ins.left + ins.right + 2 * pad;
         let top_h = (pane_r.bottom - pane_r.top) + ins.top + ins.bottom + pad;
+        let top_r = RECT {
+            left: top_x,
+            top: top_y,
+            right: top_x + top_w,
+            bottom: top_y + top_h,
+        };
+        UpdateWindow(host);
+        let curtain = ScreenCurtain::capture_rect(host, curtain_cover_rect(pane_r, top_r));
 
         // 先清除 WS_CHILD 恢复为无任务栏按钮的顶层 popup 再脱离父容器，避免子窗被错误销毁或错序失焦。
         set_style(w, GWL_EXSTYLE, top_ex);
@@ -2824,7 +2871,7 @@ impl Client {
             -ins.top,
             target_w,
             target_h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOREDRAW,
         );
 
         SetForegroundWindow(host);
@@ -2879,14 +2926,8 @@ impl Client {
         }
     }
     pub unsafe fn deactivate(&self) {
-        if let Some(e) = &self.embedded {
-            if self.kind == Kind::Qq {
-                e.qq_tsf_dirty.set(true);
-            }
-        }
         if self.embedded.is_some() && self.valid() && IsHungAppWindow(self.hwnd) == 0 {
-            // Win32 不会给 WS_CHILD 窗口发送 WM_ACTIVATE：异步通知微信/QQ 主窗口失活，
-            // 避免客户端误以为自身仍在活跃前台而吞掉新消息红点、托盘闪烁或通知提示音。
+            // 微信需要显式失活才能恢复未读提醒。QQ 的 TSF 由正常的焦点消息处理。
             PostMessageW(self.hwnd, WM_NCACTIVATE, 0, 0);
             if self.kind != Kind::Qq {
                 PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
@@ -4349,11 +4390,26 @@ unsafe fn focus_wechat_unread(
     if !focus_gen_active(cancel_gen) {
         return None;
     }
-    let Ok(root) = uia.ElementFromHandle(windows::Win32::Foundation::HWND(hwnd)) else {
-        return None;
-    };
-    let Some(list) = ensure_wechat_session_list(uia, &root, scope, cancel_gen) else {
-        return None;
+    let list = uia
+        .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd))
+        .ok()
+        .and_then(|root| ensure_wechat_session_list(uia, &root, scope, cancel_gen));
+    let Some(list) = list else {
+        if (after_current && last_pos.is_some())
+            || !focus_gen_active(cancel_gen)
+            || !is_active_embedded(scope.host, scope.pane, hwnd, scope.pid)
+        {
+            return None;
+        }
+        let tmpl = templates.get_or_insert_with(|| badge::Templates::build());
+        let r = badge::locate_wechat_first_unread_click_rect(hwnd, tmpl)?;
+        let screen_rect = windows::Win32::Foundation::RECT {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        return post_client_click(hwnd, screen_rect, cancel_gen, scope).then_some(0);
     };
     let Ok(list_rect) = list.CurrentBoundingRectangle() else {
         return None;
@@ -6784,4 +6840,59 @@ mod edge_tests {
             assert!(glyph_luma <= 40, "bg={bg:#x} glyph={glyph_luma}");
         }
     }
+}
+
+#[test]
+fn qq_curtain_covers_the_pane_and_protruding_top_level_window() {
+    let pane = RECT {
+        left: -100,
+        top: 20,
+        right: 200,
+        bottom: 500,
+    };
+    let top = RECT {
+        left: -104,
+        top: 21,
+        right: 204,
+        bottom: 504,
+    };
+    let cover = curtain_cover_rect(pane, top);
+    assert_eq!(
+        (cover.left, cover.top, cover.right, cover.bottom),
+        (-104, 20, 204, 504)
+    );
+}
+
+#[test]
+fn qq_deactivate_preserves_existing_tsf_dirty_state() {
+    let mut c = super::test_client(1);
+    c.kind = Kind::Qq;
+    c.embedded = Some(Embedded {
+        pane: null_mut(),
+        surface: null_mut(),
+        overlay: null_mut(),
+        edge_overlay: null_mut(),
+        parked: false,
+        hidden_by_close: false,
+        last_badge_sample: None,
+        gpu_child_missing_since: None,
+        attached_at: 0,
+        orig_parent: null_mut(),
+        was_visible: true,
+        placement: WINDOWPLACEMENT::default(),
+        style: 0,
+        exstyle: 0,
+        last_screen_pos: Cell::new(None),
+        post_attach_sync: Cell::new(PostAttachSync::None),
+        qq_tsf_dirty: Cell::new(false),
+    });
+    unsafe {
+        c.deactivate();
+    }
+    assert!(!c.qq_tsf_dirty());
+    c.embedded.as_ref().unwrap().qq_tsf_dirty.set(true);
+    unsafe {
+        c.deactivate();
+    }
+    assert!(c.qq_tsf_dirty());
 }
