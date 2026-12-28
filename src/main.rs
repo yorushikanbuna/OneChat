@@ -186,6 +186,7 @@ enum PendingModal {
     ShortcutsDialog,
     RenameAccount(u64),
     AccountMenu(u64, Option<RECT>),
+    RailMoreMenu(RECT),
 }
 
 enum UpdateState {
@@ -224,15 +225,14 @@ struct Render {
 }
 
 impl Render {
-    unsafe fn new(dark: bool, collapsed: bool, canvas: ui::Canvas) -> Self {
+    unsafe fn new(dark: bool, canvas: ui::Canvas) -> Self {
         let mut view = ui::HostView::default();
         view.dark = dark;
-        view.collapsed = collapsed;
         Self {
             canvas,
             view,
             layout: ui::Layout::default(),
-            pane_brush_light: CreateSolidBrush(ui::colorref(0xF0F4FB)),
+            pane_brush_light: CreateSolidBrush(ui::colorref(0xFAFAFA)),
             pane_brush_dark: CreateSolidBrush(ui::colorref(0x141414)),
             active_idx: -1,
             focused_vis: -1,
@@ -274,6 +274,8 @@ struct App {
     toast: Option<(String, Instant)>,
     toast_win: ui::ToastWindow,
     hover_card: ui::HoverCard,
+    rail_overlay: ui::RailOverlay,
+    rail_hover_vis: Option<usize>,
     tray_popup: ui::TrayUnreadPopup,
     tile_scales: HashMap<u64, f32>,
     text_alpha: f32,
@@ -342,11 +344,10 @@ impl App {
     ) -> Self {
         let dark = settings.dark();
         client::set_pane_theme(dark);
-        let collapsed = settings.collapsed;
         let glass = desktop::title_style(host, dark, canvas.is_dcomp_active());
         client::set_pane_glass(glass);
         canvas.set_glass_host(glass);
-        RENDER.with(|cell| *cell.borrow_mut() = Some(Render::new(dark, collapsed, canvas)));
+        RENDER.with(|cell| *cell.borrow_mut() = Some(Render::new(dark, canvas)));
         RegisterShellHookWindow(host);
         let pulse = notify::Pulse::new();
         let taskbar_badge = notify::TaskbarBadge::new();
@@ -368,13 +369,15 @@ impl App {
             scroll_y: 0.0,
             hover: ui::Hit::None,
             pressed: ui::Hit::None,
-            focus: ui::Hit::Fold,
+            focus: ui::Hit::Add,
             keyboard_focus: false,
             drag_start: None,
             drag_active: None,
             toast: None,
             toast_win: ui::ToastWindow::new(),
             hover_card: ui::HoverCard::new(),
+            rail_overlay: ui::RailOverlay::new(),
+            rail_hover_vis: None,
             tray_popup: ui::TrayUnreadPopup::new(),
             tile_scales: HashMap::new(),
             text_alpha: 1.0,
@@ -486,7 +489,6 @@ impl App {
         dialogs::SettingsSnap {
             theme: self.settings.theme,
             dark: self.dark,
-            collapsed: self.settings.collapsed,
             autostart: desktop::autostart(),
             auto_attach: self.settings.auto_attach_enabled(),
             auto_check_update: self.settings.auto_check_update,
@@ -927,35 +929,17 @@ impl App {
             }
         }
         self.tile_scales = next_scales;
-        if !self.settings.collapsed && self.text_alpha < 0.995 {
-            self.text_alpha = (self.text_alpha + dt / 0.18).min(1.0);
-            if self.text_alpha < 0.995 {
-                active = true;
-            }
-        } else {
-            self.text_alpha = 1.0;
-        }
+        self.text_alpha = 1.0;
         if !active {
             KillTimer(self.host, ANIM_TIMER);
             self.anim_running = false;
         }
-        let area = ui::embed_area(self.host, self.settings.collapsed);
         self.sync_render();
-        InvalidateRect(
-            self.host,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: area.left,
-                bottom: area.bottom,
-            },
-            0,
-        );
+        self.invalidate_host();
     }
 
     unsafe fn update_hover_card(&mut self) {
-        if !self.settings.collapsed
-            || self.modal_open
+        if self.modal_open
             || self.drag_active.is_some()
             || IsWindowVisible(self.host) == 0
             || IsIconic(self.host) != 0
@@ -963,24 +947,34 @@ impl App {
             self.hover_card.hide();
             return;
         }
-        let target_vis = match self.hover {
-            ui::Hit::Account(i) => Some(i),
-            _ if self.keyboard_focus => match self.focus {
+        let embedded = self.current().is_some_and(|c| c.embedded.is_some());
+        let (target_vis, anchor) = if embedded {
+            let Some(vis_i) = self.rail_hover_vis else {
+                self.hover_card.hide();
+                return;
+            };
+            (vis_i, self.rail_overlay.item_screen_rect(vis_i))
+        } else {
+            let target = match self.hover {
                 ui::Hit::Account(i) => Some(i),
+                _ if self.keyboard_focus => match self.focus {
+                    ui::Hit::Account(i) => Some(i),
+                    _ => None,
+                },
                 _ => None,
-            },
-            _ => None,
+            };
+            let Some(vis_i) = target else {
+                self.hover_card.hide();
+                return;
+            };
+            (vis_i, self.screen_rect_for(ui::Hit::Account(vis_i)))
         };
-        let Some(vis_i) = target_vis else {
+        let Some(anchor) = anchor else {
             self.hover_card.hide();
             return;
         };
         let vis = self.visible_indices();
-        let Some(&idx) = vis.get(vis_i) else {
-            self.hover_card.hide();
-            return;
-        };
-        let Some(anchor) = self.screen_rect_for(ui::Hit::Account(vis_i)) else {
+        let Some(&idx) = vis.get(target_vis) else {
             self.hover_card.hide();
             return;
         };
@@ -1031,7 +1025,6 @@ impl App {
             r.right,
             r.bottom,
             dpi,
-            self.settings.collapsed,
             vis.len(),
             self.only_unread,
             cur_state,
@@ -1054,6 +1047,32 @@ impl App {
         Some(r)
     }
 
+    unsafe fn sync_rail_overlay(&mut self) {
+        let vis = self.visible_indices();
+        let visible_items: Vec<ui::ItemView> = vis
+            .iter()
+            .map(|&i| ui::ItemView::from(&self.clients[i]))
+            .collect();
+        let embedded_kind = self
+            .current()
+            .and_then(|c| c.embedded.as_ref().map(|_| c.kind));
+        let show_rail = embedded_kind.is_some()
+            && IsWindowVisible(self.host) != 0
+            && IsIconic(self.host) == 0;
+        let kind = embedded_kind.unwrap_or(Kind::WeChat);
+        self.rail_overlay.sync(
+            self.host,
+            show_rail,
+            kind,
+            self.dark,
+            self.modal_open,
+            &visible_items,
+            self.active_id,
+            self.only_unread,
+            self.has_available_update(),
+        );
+    }
+
     unsafe fn sync_render(&mut self) {
         self.ensure_active();
         let vis = self.visible_indices();
@@ -1067,7 +1086,6 @@ impl App {
         let pending_free = self.clients.iter().filter(|c| c.embedded.is_none()).count();
         let view = ui::HostView {
             dark: self.dark,
-            collapsed: self.settings.collapsed,
             only_unread: self.only_unread,
             maximized: IsZoomed(self.host) != 0,
             visible_items,
@@ -1106,22 +1124,11 @@ impl App {
                 r.pulse_bits = pulse_bits;
             }
         });
+        self.sync_rail_overlay();
     }
 
     unsafe fn invalidate_host(&self) {
-        if self.current().is_some_and(|c| c.embedded.is_some()) {
-            let area = ui::embed_area(self.host, self.settings.collapsed);
-            InvalidateRect(
-                self.host,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: area.left,
-                    bottom: area.bottom,
-                },
-                0,
-            );
-        } else {
+        if !self.current().is_some_and(|c| c.embedded.is_some()) {
             InvalidateRect(self.host, null(), 0);
         }
     }
@@ -1308,7 +1315,7 @@ impl App {
             && self.current().is_some_and(|c| c.embedded.is_some());
         let mut outcome = SyncOutcome::default();
         let mut probe_parked = false;
-        let area = ui::embed_area(self.host, self.settings.collapsed);
+        let area = ui::embed_area(self.host);
         let active_idx = self.active_index();
         // 先迁回并贴合显示活动窗，再停靠其余窗口，避免短暂暴露主窗 DComp 底色或标脏右侧客户区。
         if live {
@@ -1407,7 +1414,7 @@ impl App {
             KillTimer(self.host, FIT_TIMER);
             return sync.restored;
         }
-        let area = ui::embed_area(self.host, self.settings.collapsed);
+        let area = ui::embed_area(self.host);
         self.position_clients(area, reorder);
         self.invalidate_host();
         sync.restored
@@ -1767,7 +1774,7 @@ impl App {
             }
             self.deferred_work = None;
             let live = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
-            let area = ui::embed_area(self.host, self.settings.collapsed);
+            let area = ui::embed_area(self.host);
             // 先迁回并贴合显示新窗盖住旧窗，再移走旧窗离屏，避免露出 DComp 主窗底色或触发右侧标脏。
             if self.clients[i].embedded.is_some()
                 && self.clients[i].valid()
@@ -1817,19 +1824,6 @@ impl App {
             if !pause.is_drained() {
                 self.deferred_work = Some(DeferredWork::Switch { activate });
                 self.sync_render();
-                if IsIconic(self.host) == 0 {
-                    let area = ui::embed_area(self.host, self.settings.collapsed);
-                    InvalidateRect(
-                        self.host,
-                        &RECT {
-                            left: 0,
-                            top: 0,
-                            right: area.left,
-                            bottom: area.bottom,
-                        },
-                        0,
-                    );
-                }
                 self.schedule_fit_retry(true);
                 return;
             }
@@ -1864,56 +1858,6 @@ impl App {
         if should_focus {
             self.focus_unread(i, false);
         }
-    }
-
-    unsafe fn toggle_sidebar(&mut self) {
-        let want_collapsed = !self.settings.collapsed;
-        if !want_collapsed && IsZoomed(self.host) == 0 {
-            let dpi = GetDpiForWindow(self.host).max(96) as i32;
-            let need_client_w = ui::scale(ui::min_host_width(false), dpi);
-            let cr = ui::rect(self.host);
-            if cr.right < need_client_w {
-                let mut wr = RECT::default();
-                GetWindowRect(self.host, &mut wr);
-                let extra_w = (wr.right - wr.left) - cr.right;
-                let need_outer_w = need_client_w + extra_w;
-                let mon = MonitorFromWindow(self.host, MONITOR_DEFAULTTONEAREST);
-                let mut info = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if GetMonitorInfoW(mon, &mut info) != 0 {
-                    let work = info.rcWork;
-                    if work.right - work.left < need_outer_w {
-                        self.show_toast("窗口过窄，请拉宽后展开");
-                        return;
-                    }
-                    let new_x = wr
-                        .left
-                        .clamp(work.left, (work.right - need_outer_w).max(work.left));
-                    SetWindowPos(
-                        self.host,
-                        null_mut(),
-                        new_x,
-                        wr.top,
-                        need_outer_w,
-                        wr.bottom - wr.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            }
-        }
-        self.settings.collapsed = want_collapsed;
-        self.hover_card.hide();
-        if !want_collapsed && !ui::reduced_motion() {
-            self.text_alpha = 0.0;
-            self.start_anim();
-        } else {
-            self.text_alpha = 1.0;
-        }
-        self.save();
-        self.layout_inner(false);
-        self.focus_current_client(false);
     }
 
     unsafe fn scan(&mut self) -> usize {
@@ -2754,6 +2698,7 @@ impl App {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             drag.last_host = POINT { x: nx, y: ny };
+            self.rail_overlay.sync_pos(self.host);
         }
         if let Some(c) = self.clients.iter().find(|c| c.hwnd == drag.hwnd) {
             if c.move_offset().is_some() {
@@ -3127,7 +3072,6 @@ impl App {
 
     unsafe fn activate_hit(&mut self, hit: ui::Hit) {
         match hit {
-            ui::Hit::Fold => self.toggle_sidebar(),
             ui::Hit::Account(vis_i) => {
                 let vis = self.visible_indices();
                 if let Some(&idx) = vis.get(vis_i) {
@@ -3189,7 +3133,6 @@ impl App {
     unsafe fn command(&mut self, id: usize, _code: u32) {
         let host = self.host;
         match id {
-            ui::TOGGLE_SIDE => self.toggle_sidebar(),
             ui::DOCK_ALL => self.dock_all(),
             ui::LAUNCH => self.queue_modal(PendingModal::AddDialog),
             ui::SCAN => self.manual_scan(),
@@ -3256,6 +3199,7 @@ impl App {
                     DeregisterShellHookWindow(host);
                     self.pulse.sync(host, false);
                     self.taskbar_badge.sync(host, 0);
+                    self.rail_overlay.hide();
                     self.tray_popup.hide();
                     if self.tray {
                         desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
@@ -3278,7 +3222,7 @@ impl App {
     }
 
     fn tab_stops(&self) -> Vec<ui::Hit> {
-        let mut stops = vec![ui::Hit::Fold];
+        let mut stops = Vec::new();
         let vis = self.visible_indices();
         if !vis.is_empty() {
             let focus_vis = self
@@ -3313,10 +3257,6 @@ impl App {
         let alt = GetKeyState(VK_MENU as i32) < 0;
         if alt {
             match vk {
-                0x42 /* 'B' */ => {
-                    self.toggle_sidebar();
-                    return true;
-                }
                 0x55 /* 'U' */ => {
                     self.command(ui::FILTER_UNREAD, 0);
                     return true;
@@ -3439,6 +3379,74 @@ impl App {
         match m {
             WM_COMMAND => self.command(wp & 0xffff, (wp >> 16) as u32),
             ui::SELECT => self.select_account(wp),
+            ui::RAIL_SELECT => {
+                let vis = self.visible_indices();
+                if let Some(&idx) = vis.get(wp) {
+                    self.select_account(idx);
+                }
+            }
+            ui::RAIL_RCLICK => {
+                let pt = POINT {
+                    x: (lp & 0xffff) as i16 as i32,
+                    y: ((lp >> 16) & 0xffff) as i16 as i32,
+                };
+                let anchor = RECT {
+                    left: pt.x,
+                    top: pt.y,
+                    right: pt.x,
+                    bottom: pt.y,
+                };
+                if wp == usize::MAX {
+                    self.queue_modal(PendingModal::RailMoreMenu(anchor));
+                } else {
+                    let vis = self.visible_indices();
+                    if let Some(&idx) = vis.get(wp) {
+                        let cid = self.clients[idx].id;
+                        self.focused_id = Some(cid);
+                        self.queue_modal(PendingModal::AccountMenu(cid, Some(anchor)));
+                    }
+                }
+            }
+            ui::RAIL_ADD => self.queue_modal(PendingModal::AddDialog),
+            ui::RAIL_MORE => {
+                let pt = POINT {
+                    x: (lp & 0xffff) as i16 as i32,
+                    y: ((lp >> 16) & 0xffff) as i16 as i32,
+                };
+                let anchor = RECT {
+                    left: pt.x,
+                    top: pt.y,
+                    right: pt.x,
+                    bottom: pt.y,
+                };
+                self.queue_modal(PendingModal::RailMoreMenu(anchor));
+            }
+            ui::RAIL_RESET_FILTER => {
+                self.only_unread = false;
+                self.redraw_host();
+            }
+            ui::RAIL_REORDER => {
+                if !self.only_unread {
+                    let vis = self.visible_indices();
+                    if let (Some(&from_idx), Some(&to_idx)) = (vis.get(wp), vis.get(lp as usize)) {
+                        if from_idx != to_idx {
+                            let item = self.clients.remove(from_idx);
+                            let id = item.id;
+                            self.clients.insert(to_idx, item);
+                            self.active_id = Some(id);
+                            self.focused_id = Some(id);
+                            self.settings.remember(&self.clients);
+                            self.save();
+                            self.refresh_list();
+                            self.layout();
+                        }
+                    }
+                }
+            }
+            ui::RAIL_HOVER => {
+                self.rail_hover_vis = if wp == usize::MAX { None } else { Some(wp) };
+                self.update_hover_card();
+            }
             ui::MOVE => {
                 let to = lp as usize;
                 if !self.only_unread && wp < self.clients.len() && to < self.clients.len() && wp != to {
@@ -3464,8 +3472,7 @@ impl App {
                         .map_or(-1, |i| i as isize),
                     3 => self.clients.len() as isize,
                     4 => {
-                        (self.settings.collapsed as isize)
-                            | ((self.only_unread as isize) << 1)
+                        ((self.only_unread as isize) << 1)
                             | ((self.dark as isize) << 2)
                             | ((self.toast.is_some() as isize) << 3)
                     }
@@ -3493,7 +3500,6 @@ impl App {
             }
             ui::QUERY_HIT_POINT => {
                 let hit = match wp {
-                    0 => ui::Hit::Fold,
                     1 => ui::Hit::Account(lp as usize),
                     2 => ui::Hit::Add,
                     3 => ui::Hit::Filter,
@@ -3940,6 +3946,8 @@ impl App {
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
+                self.hover_card.hide();
+                self.rail_overlay.hide();
                 if GetFocus() != w {
                     SetFocus(w);
                 }
@@ -3961,11 +3969,18 @@ impl App {
             }
             WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
                 self.sync_client_positions();
+                self.rail_overlay.sync_pos(w);
+                return None;
+            }
+            WM_WINDOWPOSCHANGED => {
+                self.rail_overlay.sync_pos(w);
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
+                self.hover_card.hide();
+                self.rail_overlay.hide();
                 SetTimer(w, PARK_TIMER, 220, None);
                 return None;
             }
@@ -4032,6 +4047,8 @@ impl App {
                     )
                 {
                     self.clear_toast();
+                    self.hover_card.hide();
+                    self.rail_overlay.hide();
                     let cur_focus = GetFocus();
                     let focus_hung = !cur_focus.is_null()
                         && (IsHungAppWindow(cur_focus) != 0
@@ -4201,6 +4218,13 @@ unsafe fn run_pending_modal(host: HWND) {
         let modal = app.pending_modal.take()?;
         app.modal_open = true;
         client::set_pane_modal_open(true);
+        let keep_rail = matches!(
+            modal,
+            PendingModal::TrayMenu | PendingModal::AccountMenu(..) | PendingModal::RailMoreMenu(_)
+        );
+        if !keep_rail {
+            app.rail_overlay.hide();
+        }
         let dark = app.dark;
         let theme = app.settings.theme;
         let unread_items = app.unread_items();
@@ -4285,15 +4309,6 @@ unsafe fn run_pending_modal(host: HWND) {
                                         app.settings.theme = id;
                                         app.theme();
                                         app.save();
-                                    }
-                                }
-                            });
-                        }
-                        dialogs::SettingsAction::ToggleSidebar => {
-                            APP.with(|cell| {
-                                if let Ok(mut s) = cell.try_borrow_mut() {
-                                    if let Some(app) = s.as_mut() {
-                                        app.toggle_sidebar();
                                     }
                                 }
                             });
@@ -4394,7 +4409,6 @@ unsafe fn run_pending_modal(host: HWND) {
                         dialogs::SettingsSnap {
                             theme,
                             dark,
-                            collapsed: false,
                             autostart: desktop::autostart(),
                             auto_attach: true,
                             auto_check_update: true,
@@ -4724,11 +4738,85 @@ unsafe fn run_pending_modal(host: HWND) {
                                     }
                                     _ => {}
                                 }
+                                app.sync_rail_overlay();
                             }
                         }
                     });
                     return;
                 }
+            }
+        }
+        PendingModal::RailMoreMenu(anchor) => {
+            APP.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if let Some(app) = state.as_mut() {
+                        app.rail_overlay.set_more_open(true);
+                    }
+                }
+            });
+            let rows = vec![
+                ui::PopoverRow::Action {
+                    id: ui::FILTER_UNREAD,
+                    label: if only_unread { "显示全部账号" } else { "只看未读" },
+                    icon: ui::PopoverIcon::None,
+                    checked: only_unread,
+                    toggle: Some(only_unread),
+                    danger: false,
+                },
+                ui::PopoverRow::Action {
+                    id: ui::NEXT_UNREAD,
+                    label: "下一个未读",
+                    icon: ui::PopoverIcon::Switch,
+                    checked: false,
+                    toggle: None,
+                    danger: false,
+                },
+                ui::PopoverRow::Divider,
+                ui::PopoverRow::Action {
+                    id: ui::LAUNCH,
+                    label: "添加账号",
+                    icon: ui::PopoverIcon::Dock,
+                    checked: false,
+                    toggle: None,
+                    danger: false,
+                },
+                ui::PopoverRow::Action {
+                    id: ui::MANAGE_WINDOWS,
+                    label: "窗口管理",
+                    icon: ui::PopoverIcon::Restore,
+                    checked: false,
+                    toggle: None,
+                    danger: false,
+                },
+                ui::PopoverRow::Action {
+                    id: ui::MENU,
+                    label: "设置",
+                    icon: ui::PopoverIcon::Edit,
+                    checked: false,
+                    toggle: None,
+                    danger: false,
+                },
+            ];
+            let choice = ui::show_popover_sized(host, dark, "更多操作", rows, Some(anchor), 184, true);
+            APP.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if let Some(app) = state.as_mut() {
+                        app.rail_overlay.set_more_open(false);
+                    }
+                }
+            });
+            if let Some(act) = choice {
+                APP.with(|cell| {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if let Some(app) = state.as_mut() {
+                            app.modal_open = false;
+                            client::set_pane_modal_open(false);
+                            app.command(act, 0);
+                            app.sync_rail_overlay();
+                        }
+                    }
+                });
+                return;
             }
         }
     }
@@ -4737,6 +4825,7 @@ unsafe fn run_pending_modal(host: HWND) {
             if let Some(app) = state.as_mut() {
                 app.modal_open = false;
                 client::set_pane_modal_open(false);
+                app.sync_rail_overlay();
                 if app.pending_apply.is_some() {
                     app.apply_staged_update();
                 } else if do_exit {
@@ -4868,12 +4957,6 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
         }
         WM_NCHITTEST => return handle_nchittest(w, m, wp, lp),
         WM_GETMINMAXINFO => {
-            let collapsed = RENDER.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|s| s.as_ref().map(|r| r.view.collapsed))
-                    .unwrap_or(false)
-            });
             let dpi = GetDpiForWindow(w).max(96) as i32;
             let fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi as u32)
                 + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi as u32);
@@ -4881,7 +4964,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                 + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi as u32);
             let info = &mut *(lp as *mut MINMAXINFO);
             info.ptMinTrackSize = POINT {
-                x: ui::scale(ui::min_host_width(collapsed), dpi),
+                x: ui::scale(ui::min_host_width(), dpi),
                 y: ui::scale(ui::MIN_HOST_H, dpi),
             };
             let mon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
@@ -4975,8 +5058,7 @@ unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isize) -> isiz
                     2 => r.focused_vis,
                     3 => r.total_clients as isize,
                     4 => {
-                        (r.view.collapsed as isize)
-                            | ((r.view.only_unread as isize) << 1)
+                        ((r.view.only_unread as isize) << 1)
                             | ((r.view.dark as isize) << 2)
                             | ((r.toast_active as isize) << 3)
                     }
@@ -5114,7 +5196,7 @@ unsafe extern "system" fn client_win_event(
 }
 
 unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) {
-    let min_w = ui::scale(ui::min_host_width(settings.collapsed), dpi);
+    let min_w = ui::scale(ui::min_host_width(), dpi);
     let min_h = ui::scale(ui::MIN_HOST_H, dpi);
     if let Some([l, t, r, b]) = settings.window {
         let saved = RECT {

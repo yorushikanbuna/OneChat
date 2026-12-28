@@ -19,7 +19,6 @@ pub struct ManageRow {
 pub struct SettingsSnap {
     pub theme: usize,
     pub dark: bool,
-    pub collapsed: bool,
     pub autostart: bool,
     pub auto_attach: bool,
     pub auto_check_update: bool,
@@ -31,7 +30,6 @@ pub struct SettingsSnap {
 pub enum SettingsAction {
     Refresh,
     SetTheme(usize),
-    ToggleSidebar,
     ToggleAutostart,
     ToggleAutoAttach,
     ToggleAutoCheckUpdate,
@@ -330,7 +328,7 @@ unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
 
 // hit codes:
 // 1=close, 2=done, 3=exit, 10=system, 11=light, 12=dark,
-// 20=toggle sidebar, 21=toggle autostart, 22=toggle auto_attach, 23=toggle auto_check_update,
+// 21=toggle autostart, 22=toggle auto_attach, 23=toggle auto_check_update,
 // 30=manage windows, 31=shortcuts,
 // 40=check update, 41=start/retry download, 42=cancel download, 43=open release page
 fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
@@ -349,18 +347,15 @@ fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
         }
     }
     if (168.0..=226.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
-        return 20;
-    }
-    if (226.0..=284.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
         return 21;
     }
-    if (284.0..=342.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
+    if (226.0..=284.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
         return 22;
     }
-    if (342.0..=400.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
+    if (284.0..=342.0).contains(&dy) && (24.0..=408.0).contains(&dx) {
         return 23;
     }
-    if (416.0..=444.0).contains(&dy) {
+    if (358.0..=386.0).contains(&dy) {
         match update {
             updater::UpdateView::Idle | updater::UpdateView::UpToDate => {
                 if (312.0..=396.0).contains(&dx) {
@@ -393,7 +388,7 @@ fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
             updater::UpdateView::Checking | updater::UpdateView::Applying { .. } => {}
         }
     }
-    if (498.0..=530.0).contains(&dy) {
+    if (440.0..=472.0).contains(&dy) {
         if (24.0..=112.0).contains(&dx) {
             return 30;
         }
@@ -401,7 +396,7 @@ fn settings_hit(update: &updater::UpdateView, dx: f32, dy: f32) -> i32 {
             return 31;
         }
     }
-    if (564.0..=602.0).contains(&dy) {
+    if (506.0..=544.0).contains(&dy) {
         if (24.0..=110.0).contains(&dx) {
             return 3;
         }
@@ -467,18 +462,17 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
     }
 
     for (hit, y, title, desc, on) in [
-        (20, 168.0, "展开账号侧栏", "显示备注、平台与窗口状态", !st.snap.collapsed),
-        (21, 226.0, "开机自动启动", "登录 Windows 时在后台启动 Focus Window", st.snap.autostart),
+        (21, 168.0, "开机自动启动", "登录 Windows 时在后台启动 Focus Window", st.snap.autostart),
         (
             22,
-            284.0,
+            226.0,
             "启动时自动接入候选窗口",
             "打开或开机自启时一次性接入已有微信和 QQ",
             st.snap.auto_attach,
         ),
         (
             23,
-            342.0,
+            284.0,
             "自动检查更新",
             "启动后静默检查并每 6 小时自动检测新版本",
             st.snap.auto_check_update,
@@ -494,7 +488,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
     }
 
     // 版本与原地更新区块
-    let card = [24.0, 410.0, cw - 48.0, 78.0];
+    let card = [24.0, 352.0, cw - 48.0, 78.0];
     st.canvas.fill(card, 14.0, p.muted);
     if !p.dark || p.high_contrast {
         st.canvas.stroke(
@@ -505,60 +499,60 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         );
     }
     let ver_title = format!("Focus Window v{}", st.snap.current_version);
-    st.canvas.text(&ver_title, [36.0, 419.0, 198.0, 22.0], F_MENU, p.ink);
+    st.canvas.text(&ver_title, [36.0, 361.0, 198.0, 22.0], F_MENU, p.ink);
 
     match &st.snap.update {
         updater::UpdateView::Idle => {
             st.canvas.fill(
-                [312.0, 416.0, 84.0, 28.0],
+                [312.0, 358.0, 84.0, 28.0],
                 14.0,
                 if st.hover == 40 { p.hover } else { p.paper },
             );
-            st.canvas.text("检查更新", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.ink);
+            st.canvas.text("检查更新", [312.0, 358.0, 84.0, 28.0], F_SUB_C, p.ink);
             st.canvas.text(
                 "仅请求 GitHub Releases，不上传用户数据。",
-                [36.0, 449.0, 360.0, 20.0],
+                [36.0, 391.0, 360.0, 20.0],
                 F_SUB,
                 p.minor,
             );
         }
         updater::UpdateView::Checking => {
-            st.canvas.text("检查中…", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.minor);
+            st.canvas.text("检查中…", [312.0, 358.0, 84.0, 28.0], F_SUB_C, p.minor);
             st.canvas.text(
                 "正在检查更新…",
-                [36.0, 449.0, 360.0, 20.0],
+                [36.0, 391.0, 360.0, 20.0],
                 F_SUB,
                 p.minor,
             );
         }
         updater::UpdateView::UpToDate => {
             st.canvas.fill(
-                [312.0, 416.0, 84.0, 28.0],
+                [312.0, 358.0, 84.0, 28.0],
                 14.0,
                 if st.hover == 40 { p.hover } else { p.paper },
             );
-            st.canvas.text("检查更新", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.ink);
+            st.canvas.text("检查更新", [312.0, 358.0, 84.0, 28.0], F_SUB_C, p.ink);
             st.canvas.text(
                 "当前已是最新版本",
-                [36.0, 449.0, 360.0, 20.0],
+                [36.0, 391.0, 360.0, 20.0],
                 F_SUB,
                 p.accent,
             );
         }
         updater::UpdateView::Available { version, .. } => {
             if st.hover == 43 {
-                st.canvas.fill([242.0, 416.0, 56.0, 28.0], 12.0, p.hover);
+                st.canvas.fill([242.0, 358.0, 56.0, 28.0], 12.0, p.hover);
             }
-            st.canvas.text("发布页", [242.0, 416.0, 56.0, 28.0], F_SUB_C, p.accent);
+            st.canvas.text("发布页", [242.0, 358.0, 56.0, 28.0], F_SUB_C, p.accent);
             st.canvas.fill(
-                [304.0, 416.0, 92.0, 28.0],
+                [304.0, 358.0, 92.0, 28.0],
                 14.0,
                 if st.hover == 41 { p.indicator } else { p.accent },
             );
             st.canvas
-                .text("立即更新", [304.0, 416.0, 92.0, 28.0], F_SUB_C, p.on_accent);
+                .text("立即更新", [304.0, 358.0, 92.0, 28.0], F_SUB_C, p.on_accent);
             let msg = format!("发现新版本 v{version}，支持原地更新并自动恢复窗口");
-            st.canvas.text(&msg, [36.0, 449.0, 360.0, 20.0], F_SUB, p.accent);
+            st.canvas.text(&msg, [36.0, 391.0, 360.0, 20.0], F_SUB, p.accent);
         }
         updater::UpdateView::Downloading {
             version,
@@ -566,11 +560,11 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             total,
         } => {
             st.canvas.fill(
-                [332.0, 416.0, 64.0, 28.0],
+                [332.0, 358.0, 64.0, 28.0],
                 14.0,
                 if st.hover == 42 { p.hover } else { p.paper },
             );
-            st.canvas.text("取消", [332.0, 416.0, 64.0, 28.0], F_SUB_C, p.ink);
+            st.canvas.text("取消", [332.0, 358.0, 64.0, 28.0], F_SUB_C, p.ink);
             let d_mb = *downloaded as f64 / (1024.0 * 1024.0);
             let (msg, frac) = if *total > 0 {
                 let t_mb = *total as f64 / (1024.0 * 1024.0);
@@ -583,59 +577,59 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             } else {
                 (format!("正在下载 v{version} · {d_mb:.1} MB"), 0.25)
             };
-            st.canvas.text(&msg, [36.0, 446.0, 360.0, 18.0], F_SUB, p.minor);
-            st.canvas.fill([36.0, 471.0, 360.0, 6.0], 3.0, p.divider);
+            st.canvas.text(&msg, [36.0, 388.0, 360.0, 18.0], F_SUB, p.minor);
+            st.canvas.fill([36.0, 413.0, 360.0, 6.0], 3.0, p.divider);
             let fill_w = (360.0 * frac).max(6.0).min(360.0);
-            st.canvas.fill([36.0, 471.0, fill_w, 6.0], 3.0, p.accent);
+            st.canvas.fill([36.0, 413.0, fill_w, 6.0], 3.0, p.accent);
         }
         updater::UpdateView::Applying { version } => {
-            st.canvas.text("重启中…", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.accent);
+            st.canvas.text("重启中…", [312.0, 358.0, 84.0, 28.0], F_SUB_C, p.accent);
             let msg = format!("v{version} 校验通过，正在安全恢复窗口并重启…");
-            st.canvas.text(&msg, [36.0, 449.0, 360.0, 20.0], F_SUB, p.accent);
+            st.canvas.text(&msg, [36.0, 391.0, 360.0, 20.0], F_SUB, p.accent);
         }
         updater::UpdateView::Error { message, .. } => {
             if st.hover == 43 {
-                st.canvas.fill([242.0, 416.0, 56.0, 28.0], 12.0, p.hover);
+                st.canvas.fill([242.0, 358.0, 56.0, 28.0], 12.0, p.hover);
             }
-            st.canvas.text("下载页", [242.0, 416.0, 56.0, 28.0], F_SUB_C, p.accent);
+            st.canvas.text("下载页", [242.0, 358.0, 56.0, 28.0], F_SUB_C, p.accent);
             st.canvas.fill(
-                [308.0, 416.0, 88.0, 28.0],
+                [308.0, 358.0, 88.0, 28.0],
                 14.0,
                 if st.hover == 40 || st.hover == 41 { p.hover } else { p.paper },
             );
-            st.canvas.text("重试", [308.0, 416.0, 88.0, 28.0], F_SUB_C, p.ink);
-            st.canvas.text(message, [36.0, 449.0, 360.0, 24.0], F_SUB, p.danger);
+            st.canvas.text("重试", [308.0, 358.0, 88.0, 28.0], F_SUB_C, p.ink);
+            st.canvas.text(message, [36.0, 391.0, 360.0, 24.0], F_SUB, p.danger);
         }
     }
 
     for (hit, x, w_, label) in [(30, 24.0, 88.0, "窗口管理"), (31, 156.0, 80.0, "快捷键")] {
         if st.hover == hit {
-            st.canvas.fill([x - 8.0, 498.0, w_ + 16.0, 32.0], 14.0, p.hover);
+            st.canvas.fill([x - 8.0, 440.0, w_ + 16.0, 32.0], 14.0, p.hover);
         }
-        st.canvas.text(label, [x, 498.0, w_, 32.0], F_MENU, p.accent);
+        st.canvas.text(label, [x, 440.0, w_, 32.0], F_MENU, p.accent);
     }
 
     if let Some(msg) = &st.snap.status {
-        st.canvas.text(msg, [24.0, 534.0, cw - 48.0, 20.0], F_SUB, p.danger);
+        st.canvas.text(msg, [24.0, 476.0, cw - 48.0, 20.0], F_SUB, p.danger);
     } else {
         st.canvas.text(
             "配置保存于程序同目录 FocusWindow.json，不含聊天内容。",
-            [24.0, 534.0, cw - 48.0, 20.0],
+            [24.0, 476.0, cw - 48.0, 20.0],
             F_SUB,
             p.minor,
         );
     }
 
     if st.hover == 3 {
-        st.canvas.fill([18.0, 564.0, 96.0, 38.0], 19.0, p.hover);
+        st.canvas.fill([18.0, 506.0, 96.0, 38.0], 19.0, p.hover);
     }
-    st.canvas.text("退出应用", [24.0, 564.0, 84.0, 38.0], F_MENU, p.danger);
+    st.canvas.text("退出应用", [24.0, 506.0, 84.0, 38.0], F_MENU, p.danger);
     st.canvas.fill(
-        [324.0, 564.0, 84.0, 38.0],
+        [324.0, 506.0, 84.0, 38.0],
         19.0,
         if st.hover == 2 { p.indicator } else { p.accent },
     );
-    st.canvas.text("完成", [324.0, 564.0, 84.0, 38.0], F_BTN, p.on_accent);
+    st.canvas.text("完成", [324.0, 506.0, 84.0, 38.0], F_BTN, p.on_accent);
     st.canvas.finish(w);
 }
 
@@ -730,10 +724,6 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                     st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
-                20 => {
-                    st.snap = (st.on_action)(w, SettingsAction::ToggleSidebar);
-                    InvalidateRect(w, null(), 0);
-                }
                 21 => {
                     st.snap = (st.on_action)(w, SettingsAction::ToggleAutostart);
                     InvalidateRect(w, null(), 0);
@@ -809,7 +799,7 @@ pub unsafe fn show_settings(
     };
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
-    let (dw, dh) = (scale(432, dpi), scale(622, dpi));
+    let (dw, dh) = (scale(432, dpi), scale(564, dpi));
     let mut hr = RECT::default();
     GetWindowRect(host, &mut hr);
     let (x, y) = clamp_to_monitor(

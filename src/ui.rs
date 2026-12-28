@@ -23,9 +23,6 @@ pub const LOCATE: usize = 106;
 pub const DOCK: usize = 107;
 pub const POP: usize = 108;
 pub const DOCK_ALL: usize = 109;
-pub const TOGGLE_SIDE: usize = 111;
-pub const FILTER_UNREAD: usize = 112;
-pub const NEXT_UNREAD: usize = 113;
 pub const MANAGE_WINDOWS: usize = 114;
 pub const SHORTCUTS: usize = 115;
 pub const WIN_MIN: usize = 116;
@@ -34,6 +31,16 @@ pub const WIN_CLOSE: usize = 118;
 pub const PIN_FIRST: usize = 119;
 pub const DIALOG_REFRESH: u32 = WM_APP + 20;
 
+pub const RAIL_SELECT: u32 = WM_APP + 31;
+pub const RAIL_RCLICK: u32 = WM_APP + 32;
+pub const RAIL_ADD: u32 = WM_APP + 33;
+pub const RAIL_MORE: u32 = WM_APP + 34;
+pub const RAIL_RESET_FILTER: u32 = WM_APP + 35;
+pub const RAIL_REORDER: u32 = WM_APP + 36;
+pub const RAIL_HOVER: u32 = WM_APP + 37;
+
+pub const FILTER_UNREAD: usize = 112;
+pub const NEXT_UNREAD: usize = 113;
 pub const MOVE: u32 = WM_APP + 3;
 pub const SELECT: u32 = WM_APP + 4;
 pub const QUERY_STATE: u32 = WM_APP + 10;
@@ -555,8 +562,8 @@ fn downsample_premul(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> 
 }
 
 // 通过系统自带 gdiplus.dll 动态加载解码本地图片（零外部 crate 依赖，绝不截取客户端画面），
-// 居中裁剪方形缩放为 80×80 并做圆形抗锯齿 alpha 预乘，输出 BGRA 字节供 Direct2D CreateBitmap 使用。
-unsafe fn load_circular_avatar_bgra(path: &str, out_dim: u32) -> Option<Vec<u8>> {
+// 居中裁剪方形缩放并做圆角方形抗锯齿 alpha 预乘，输出 BGRA 字节供 Direct2D CreateBitmap 使用。
+unsafe fn load_rounded_avatar_bgra(path: &str, out_dim: u32, radius_ratio: f32) -> Option<Vec<u8>> {
     let api = gdiplus_api()?;
     let wpath = wide(path);
     let mut img = null_mut();
@@ -607,11 +614,15 @@ unsafe fn load_circular_avatar_bgra(path: &str, out_dim: u32) -> Option<Vec<u8>>
     let mut out = downsample_premul(&sq, side as u32, side as u32, out_dim, out_dim);
     let d = out_dim as usize;
     let center = out_dim as f32 * 0.5;
-    let radius = center - 0.5;
+    let half = center - 0.5;
+    let r = (out_dim as f32 * radius_ratio).clamp(2.0, half);
+    let inner_half = (half - r).max(0.0);
     for y in 0..d {
         for x in 0..d {
-            let dist = (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center);
-            let mask = (radius - dist + 0.5).clamp(0.0, 1.0);
+            let qx = (x as f32 + 0.5 - center).abs() - inner_half;
+            let qy = (y as f32 + 0.5 - center).abs() - inner_half;
+            let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            let mask = (0.5 - sdf).clamp(0.0, 1.0);
             let dst = (y * d + x) * 4;
             if mask <= 0.0 {
                 out[dst..dst + 4].fill(0);
@@ -626,33 +637,117 @@ unsafe fn load_circular_avatar_bgra(path: &str, out_dim: u32) -> Option<Vec<u8>>
     Some(out)
 }
 
-pub const SIDE_COLLAPSED: i32 = 88;
-pub const SIDE_OPEN: i32 = 216;
+pub const VACANT_SIDE_W: i32 = 56;
 pub const MIN_CLIENT_W: i32 = 696;
 pub const MIN_HOST_H: i32 = 560;
+const AVATAR_RADIUS_RATIO: f32 = 0.20;
 
 pub const TONES: [u32; 6] = [0x137956, 0x4764AA, 0xA75C3F, 0x9367AD, 0xA03963, 0x3D5363];
 
+pub fn kind_accent(kind: Kind) -> u32 {
+    match kind {
+        Kind::WeChat => 0x07C160,
+        Kind::Qq => 0x0099FF,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RailSurface {
+    pub bg: u32,
+    pub active_bg: u32,
+    pub hover_bg: u32,
+    pub divider: u32,
+    pub icon: u32,
+    pub width_dip: f32,
+    pub top_safe_dip: f32,
+    pub bot_reserve_dip: f32,
+}
+
+pub fn rail_surface(kind: Kind, dark: bool) -> RailSurface {
+    match (kind, dark) {
+        (Kind::WeChat, false) => RailSurface {
+            bg: 0xE0E0E0,
+            active_bg: 0xD0D0D0,
+            hover_bg: 0xD6D6D6,
+            divider: 0xC6C6C6,
+            icon: 0x555555,
+            width_dip: 57.0,
+            top_safe_dip: 278.0,
+            bot_reserve_dip: 112.0,
+        },
+        (Kind::WeChat, true) => RailSurface {
+            bg: 0x262626,
+            active_bg: 0x343434,
+            hover_bg: 0x2E2E2E,
+            divider: 0x3A3A3A,
+            icon: 0xB8B8B8,
+            width_dip: 57.0,
+            top_safe_dip: 278.0,
+            bot_reserve_dip: 112.0,
+        },
+        (Kind::Qq, false) => RailSurface {
+            bg: 0xF5F5F5,
+            active_bg: 0xE7E7E7,
+            hover_bg: 0xEDEDED,
+            divider: 0xDCDCDC,
+            icon: 0x555555,
+            width_dip: 50.0,
+            top_safe_dip: 295.0,
+            bot_reserve_dip: 132.0,
+        },
+        (Kind::Qq, true) => RailSurface {
+            bg: 0x1B1B1B,
+            active_bg: 0x2A2A2A,
+            hover_bg: 0x232323,
+            divider: 0x303030,
+            icon: 0xB8B8B8,
+            width_dip: 50.0,
+            top_safe_dip: 295.0,
+            bot_reserve_dip: 132.0,
+        },
+    }
+}
+
+const RAIL_PAD_TOP: f32 = 10.0;
+const RAIL_ROW_H: f32 = 38.0;
+const RAIL_ROW_STRIDE: f32 = 40.0;
+const RAIL_FOOT_H: f32 = 28.0;
+const RAIL_AV_SIZE: f32 = 30.0;
+const RAIL_AV_RAD: f32 = 6.0;
+
+pub fn compute_rail_overlay_dip_rect(
+    client_h_dip: f32,
+    kind: Kind,
+    item_count: usize,
+    only_unread: bool,
+) -> [f32; 4] {
+    let surf = rail_surface(kind, false);
+    let n = item_count.max(if only_unread { 1 } else { 0 });
+    // 始终预留底部 28 DIP 供悬停才显示的 + / ⋯ 按钮使用，避免鼠标移入时头像跳动。
+    let desired_h = RAIL_PAD_TOP + (n as f32) * RAIL_ROW_STRIDE + RAIL_FOOT_H;
+    let avail_bot = (client_h_dip - surf.bot_reserve_dip).max(surf.top_safe_dip + 44.0);
+    let avail_h = (avail_bot - surf.top_safe_dip).max(44.0);
+    let dock_h = desired_h.min(avail_h);
+    let dock_top = (avail_bot - dock_h).max(surf.top_safe_dip);
+    [0.0, dock_top, surf.width_dip, dock_h]
+}
+
 const D2DERR_RECREATE_TARGET: windows::core::HRESULT = windows::core::HRESULT(0x8899000Cu32 as i32);
 
-pub fn side_width(collapsed: bool) -> i32 {
-    if collapsed {
-        SIDE_COLLAPSED
+pub fn side_width(show_vacant: bool) -> i32 {
+    if show_vacant {
+        VACANT_SIDE_W
     } else {
-        SIDE_OPEN
+        0
     }
 }
 
-pub fn min_host_width(collapsed: bool) -> i32 {
-    MIN_CLIENT_W + side_width(collapsed)
+pub fn min_host_width() -> i32 {
+    MIN_CLIENT_W
 }
 
-pub fn item_height(collapsed: bool) -> i32 {
-    if collapsed {
-        56
-    } else {
-        60
-    }
+pub fn item_height() -> i32 {
+    44
 }
 
 pub fn scale(n: i32, dpi: i32) -> i32 {
@@ -669,11 +764,10 @@ pub unsafe fn rect(w: HWND) -> RECT {
     r
 }
 
-pub unsafe fn embed_area(host: HWND, collapsed: bool) -> RECT {
+pub unsafe fn embed_area(host: HWND) -> RECT {
     let r = rect(host);
-    let dpi = GetDpiForWindow(host).max(96) as i32;
     RECT {
-        left: scale(side_width(collapsed), dpi),
+        left: 0,
         top: 0,
         right: r.right,
         bottom: r.bottom,
@@ -685,7 +779,6 @@ pub enum Hit {
     #[default]
     None,
     Caption,
-    Fold,
     Account(usize),
     NoUnreadReset,
     Add,
@@ -711,6 +804,7 @@ pub struct ItemView {
     #[allow(dead_code)]
     pub pid: u32,
     pub name: String,
+    #[allow(dead_code)]
     pub status: String,
     pub badge_text: String,
     pub embedded: bool,
@@ -785,9 +879,8 @@ pub struct Layout {
     pub side_px: i32,
     pub embed: RECT,
     pub rail: [f32; 4],
+    #[allow(dead_code)]
     pub rail_radius: f32,
-    pub fold_btn: [f32; 4],
-    pub rail_title: [f32; 4],
     pub account_clip: [f32; 4],
     pub account_rows: Vec<[f32; 4]>,
     pub no_unread_btn: Option<[f32; 4]>,
@@ -824,59 +917,49 @@ pub fn compute_layout(
     client_w: i32,
     client_h: i32,
     dpi: i32,
-    collapsed: bool,
     visible_count: usize,
     only_unread: bool,
     current_state: Option<(bool, usize)>, // None = empty, Some((embedded, pending_free))
     scroll_y: f32,
 ) -> Layout {
     let dpi = dpi.max(96);
-    let side_px = scale(side_width(collapsed), dpi);
+    let show_vacant = !current_state.is_some_and(|(embedded, _)| embedded);
+    let side_dip = side_width(show_vacant) as f32;
+    let side_px = scale(side_width(show_vacant), dpi);
     let w_dip = client_w as f32 * 96.0 / dpi as f32;
     let h_dip = client_h as f32 * 96.0 / dpi as f32;
-    let rail_w = if collapsed { 64.0 } else { 192.0 };
-    let rail = [12.0, 12.0, rail_w, (h_dip - 24.0).max(160.0)];
-    let rail_radius = if collapsed { 32.0 } else { 24.0 };
-    let top_h = if h_dip < 480.0 { 44.0 } else { 64.0 };
-    let fold_btn = if collapsed {
-        [rail[0] + (rail_w - 40.0) / 2.0, rail[1] + (top_h - 40.0) / 2.0, 40.0, 40.0]
+    let rail = if show_vacant {
+        [0.0, 0.0, side_dip, h_dip.max(0.0)]
     } else {
-        [rail[0] + rail_w - 10.0 - 40.0, rail[1] + (top_h - 40.0) / 2.0, 40.0, 40.0]
+        [0.0, 0.0, 0.0, 0.0]
     };
-    let rail_title = [rail[0] + 20.0, rail[1], rail_w - 72.0, top_h];
+    let rail_radius = 0.0;
 
-    let compact_h = h_dip < 520.0;
-    let bot_gap = if compact_h { 2.0 } else { 6.0 };
-    let bot_pad_top = if compact_h { 4.0 } else { 10.0 };
-    let bot_pad_end = if compact_h { 8.0 } else { 14.0 };
-    let btn_h = 40.0;
+    let bot_gap = 4.0;
+    let btn_size = 36.0;
     let div_h = 9.0;
-    let bot_total = bot_pad_top + btn_h * 3.0 + bot_gap * 3.0 + div_h + bot_pad_end;
-    let bot_top = (rail[1] + rail[3] - bot_total).max(rail[1] + top_h + 56.0);
+    let bot_total = 8.0 + btn_size * 3.0 + bot_gap * 2.0 + div_h + 10.0;
+    let bot_top = (h_dip - bot_total).max(60.0);
 
     let bot_btn = |y: f32| -> [f32; 4] {
-        if collapsed {
-            [rail[0] + (rail_w - 40.0) / 2.0, y, 40.0, btn_h]
-        } else {
-            [rail[0] + 8.0, y, rail_w - 16.0, btn_h]
-        }
+        [(side_dip - btn_size) / 2.0, y, btn_size, btn_size]
     };
-    let filter_y = bot_top + bot_pad_top;
-    let next_y = filter_y + btn_h + bot_gap;
-    let divider_y = next_y + btn_h + bot_gap + 4.0;
+    let filter_y = bot_top + 8.0;
+    let next_y = filter_y + btn_size + bot_gap;
+    let divider_y = next_y + btn_size + 4.0;
     let settings_y = divider_y + 5.0 + bot_gap;
 
-    let account_clip = [rail[0], rail[1] + top_h, rail_w, (bot_top - (rail[1] + top_h)).max(0.0)];
-    let row_h = item_height(collapsed) as f32;
-    let row_gap = if h_dip < 620.0 { 4.0 } else { 8.0 };
+    let account_clip = [0.0, 12.0, side_dip, (bot_top - 12.0).max(0.0)];
+    let row_h = item_height() as f32;
+    let row_gap = 4.0;
 
     let mut content_h = 0.0f32;
     if visible_count == 0 && only_unread {
-        content_h += 72.0;
+        content_h += 56.0;
     } else if visible_count > 0 {
         content_h += visible_count as f32 * row_h + (visible_count.saturating_sub(1)) as f32 * row_gap;
     }
-    let add_gap = if content_h > 0.0 { 8.0 } else { 0.0 };
+    let add_gap = if content_h > 0.0 { 6.0 } else { 0.0 };
     let add_y_unscrolled = content_h + add_gap;
     let total_content = add_y_unscrolled + row_h + 8.0;
     let max_scroll = (total_content - account_clip[3]).max(0.0);
@@ -885,39 +968,37 @@ pub fn compute_layout(
     let mut account_rows = Vec::with_capacity(visible_count);
     for i in 0..visible_count {
         let y = account_clip[1] + i as f32 * (row_h + row_gap) - scroll;
-        account_rows.push([rail[0], y, rail_w, row_h]);
+        account_rows.push([0.0, y, side_dip, row_h]);
     }
     let no_unread_btn = if visible_count == 0 && only_unread {
-        Some([rail[0] + 6.0, account_clip[1] + 8.0 - scroll, rail_w - 12.0, 56.0])
+        Some([6.0, account_clip[1] + 6.0 - scroll, (side_dip - 12.0).max(0.0), 44.0])
     } else {
         None
     };
-    let add_btn = [rail[0], account_clip[1] + add_y_unscrolled - scroll, rail_w, row_h];
+    let add_btn = [0.0, account_clip[1] + add_y_unscrolled - scroll, side_dip, row_h];
 
-    let show_vacant = !current_state.is_some_and(|(embedded, _)| embedded);
-    let win_y = 14.0;
-    let win_close = [(w_dip - 16.0 - 40.0).max(side_width(collapsed) as f32), win_y, 40.0, 36.0];
-    let win_max = [win_close[0] - 42.0, win_y, 40.0, 36.0];
-    let win_min = [win_max[0] - 42.0, win_y, 40.0, 36.0];
+    let win_y = 0.0;
+    let win_close = [(w_dip - 46.0).max(side_dip), win_y, 46.0, 32.0];
+    let win_max = [win_close[0] - 46.0, win_y, 46.0, 32.0];
+    let win_min = [win_max[0] - 46.0, win_y, 46.0, 32.0];
 
-    let side_dip = side_width(collapsed) as f32;
     let cx = side_dip + (w_dip - side_dip).max(0.0) / 2.0;
     let cy = h_dip / 2.0;
     let (hero_primary, hero_secondary, hero_link) = if !show_vacant {
         (None, None, None)
     } else if let Some((_, pending_free)) = current_state {
-        let primary = Some([cx - 85.0, cy + 28.0, 170.0, 38.0]);
+        let primary = Some([cx - 82.0, cy + 28.0, 164.0, 36.0]);
         let secondary = if pending_free > 1 {
-            Some([cx - 85.0, cy + 76.0, 170.0, 38.0])
+            Some([cx - 82.0, cy + 72.0, 164.0, 36.0])
         } else {
             None
         };
-        let link_y = if secondary.is_some() { cy + 124.0 } else { cy + 76.0 };
-        (primary, secondary, Some([cx - 72.0, link_y, 144.0, 30.0]))
+        let link_y = if secondary.is_some() { cy + 118.0 } else { cy + 72.0 };
+        (primary, secondary, Some([cx - 68.0, link_y, 136.0, 30.0]))
     } else {
         (
-            Some([cx - 85.0, cy + 28.0, 170.0, 38.0]),
-            Some([cx - 85.0, cy + 76.0, 170.0, 38.0]),
+            Some([cx - 82.0, cy + 28.0, 164.0, 36.0]),
+            Some([cx - 82.0, cy + 72.0, 164.0, 36.0]),
             None,
         )
     };
@@ -935,8 +1016,6 @@ pub fn compute_layout(
         },
         rail,
         rail_radius,
-        fold_btn,
-        rail_title,
         account_clip,
         account_rows,
         no_unread_btn,
@@ -958,28 +1037,26 @@ pub fn compute_layout(
 
 impl Layout {
     pub fn hit_test_dip(&self, x: f32, y: f32) -> Hit {
-        if self.show_vacant {
-            if contains(self.win_close, x, y) {
-                return Hit::WinClose;
-            }
-            if contains(self.win_max, x, y) {
-                return Hit::WinMax;
-            }
-            if contains(self.win_min, x, y) {
-                return Hit::WinMin;
-            }
-            if self.hero_primary.is_some_and(|r| contains(r, x, y)) {
-                return Hit::HeroPrimary;
-            }
-            if self.hero_secondary.is_some_and(|r| contains(r, x, y)) {
-                return Hit::HeroSecondary;
-            }
-            if self.hero_link.is_some_and(|r| contains(r, x, y)) {
-                return Hit::HeroLink;
-            }
+        if !self.show_vacant {
+            return Hit::None;
         }
-        if contains(self.fold_btn, x, y) {
-            return Hit::Fold;
+        if contains(self.win_close, x, y) {
+            return Hit::WinClose;
+        }
+        if contains(self.win_max, x, y) {
+            return Hit::WinMax;
+        }
+        if contains(self.win_min, x, y) {
+            return Hit::WinMin;
+        }
+        if self.hero_primary.is_some_and(|r| contains(r, x, y)) {
+            return Hit::HeroPrimary;
+        }
+        if self.hero_secondary.is_some_and(|r| contains(r, x, y)) {
+            return Hit::HeroSecondary;
+        }
+        if self.hero_link.is_some_and(|r| contains(r, x, y)) {
+            return Hit::HeroLink;
         }
         if contains(self.filter_btn, x, y) {
             return Hit::Filter;
@@ -1007,7 +1084,7 @@ impl Layout {
         if x < self.side_px as f32 * 96.0 / self.dpi as f32 {
             return Hit::Caption;
         }
-        if self.show_vacant && y < 68.0 {
+        if y < 48.0 {
             return Hit::Caption;
         }
         Hit::None
@@ -1015,7 +1092,6 @@ impl Layout {
 
     pub fn hit_rect(&self, hit: Hit) -> Option<[f32; 4]> {
         match hit {
-            Hit::Fold => Some(self.fold_btn),
             Hit::Account(i) => self.account_rows.get(i).copied(),
             Hit::NoUnreadReset => self.no_unread_btn,
             Hit::Add => Some(self.add_btn),
@@ -1116,47 +1192,47 @@ pub fn palette(dark: bool) -> Palette {
     }
     if dark {
         Palette {
-            frame: 0x101010,
-            rail: 0x292929,
+            frame: 0x1B1B1B,
+            rail: 0x222222,
             ground: 0x141414,
             paper: 0x242424,
-            muted: 0x2A2A2A,
-            rail_hover: 0x3B3B3B,
-            hover: 0x343434,
-            ink: 0xF2F2F2,
-            minor: 0xBDBDBD,
-            rail_icon: 0xD0D0D0,
-            accent: 0xAABFFF,
-            on_accent: 0x171717,
-            indicator: 0xAABFFF,
-            focus: 0xAABFFF,
-            badge: 0xCA244C,
-            divider: 0x383838,
-            danger: 0xFF9BAD,
-            close_hover: 0xC52640,
+            muted: 0x2B2B2B,
+            rail_hover: 0x353535,
+            hover: 0x323232,
+            ink: 0xECECEC,
+            minor: 0xA0A0A0,
+            rail_icon: 0xC8C8C8,
+            accent: 0x4CC2FF,
+            on_accent: 0x141414,
+            indicator: 0x07C160,
+            focus: 0x4CC2FF,
+            badge: 0xFA5151,
+            divider: 0x333333,
+            danger: 0xFF8A93,
+            close_hover: 0xC42B1C,
             dark: true,
             high_contrast: false,
         }
     } else {
         Palette {
-            frame: 0xE2EBFA,
-            rail: 0xFFFFFF,
-            ground: 0xF0F4FB,
+            frame: 0xEAEAEA,
+            rail: 0xE6E6E6,
+            ground: 0xFAFAFA,
             paper: 0xFFFFFF,
-            muted: 0xE9EFF9,
-            rail_hover: 0xE5EDFF,
-            hover: 0xE4EDFF,
-            ink: 0x1C2B4E,
-            minor: 0x586987,
-            rail_icon: 0x455477,
-            accent: 0x315ECA,
+            muted: 0xEFEFEF,
+            rail_hover: 0xDCDCDC,
+            hover: 0xEAEAEA,
+            ink: 0x1F1F1F,
+            minor: 0x6E6E6E,
+            rail_icon: 0x555555,
+            accent: 0x0078D4,
             on_accent: 0xFFFFFF,
-            indicator: 0x3566D7,
-            focus: 0x344FBB,
-            badge: 0xC62948,
-            divider: 0xDCE3F0,
-            danger: 0xC62948,
-            close_hover: 0xC52640,
+            indicator: 0x07C160,
+            focus: 0x0078D4,
+            badge: 0xFA5151,
+            divider: 0xDCDCDC,
+            danger: 0xD13438,
+            close_hover: 0xC42B1C,
             dark: false,
             high_contrast: false,
         }
@@ -1170,6 +1246,18 @@ pub unsafe fn apply_rounded_window(w: HWND, dark: bool, _p: Palette) {
     let corner = 2i32; // DWMWCP_ROUND
     DwmSetWindowAttribute(w, 33, (&corner as *const i32).cast(), 4);
     let border = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE，禁止深色模式白边
+    DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
+}
+
+pub unsafe fn apply_flat_overlay_window(w: HWND, dark: bool) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    let ncrp = 1i32; // DWMNCRP_DISABLED，去除 DWM 投影与非客户区装饰
+    DwmSetWindowAttribute(w, 2, (&ncrp as *const i32).cast(), 4);
+    let dark_v = dark as i32;
+    DwmSetWindowAttribute(w, 20, (&dark_v as *const i32).cast(), 4);
+    let corner = 1i32; // DWMWCP_DONOTROUND，直角贴合客户端左栏
+    DwmSetWindowAttribute(w, 33, (&corner as *const i32).cast(), 4);
+    let border = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE，零外边框
     DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
 }
 
@@ -1362,7 +1450,6 @@ pub(crate) fn color(value: u32) -> D2D1_COLOR_F {
 #[derive(Clone, Default)]
 pub struct HostView {
     pub dark: bool,
-    pub collapsed: bool,
     pub only_unread: bool,
     pub maximized: bool,
     pub visible_items: Vec<ItemView>,
@@ -1374,8 +1461,11 @@ pub struct HostView {
     pub focus: Hit,
     pub keyboard_focus: bool,
     pub drag: Option<(u64, usize)>,
+    #[allow(dead_code)]
     pub tile_scales: HashMap<u64, f32>,
+    #[allow(dead_code)]
     pub text_alpha: f32,
+    #[allow(dead_code)]
     pub reduced_motion: bool,
     pub update_available: bool,
     pub qq_classic_count: usize,
@@ -1413,6 +1503,7 @@ pub(crate) const F_BTN: usize = 4;       // 14.0 半粗 居中
 const F_HERO: usize = 5;                 // 21.0 粗体 居中
 pub(crate) const F_SUB_C: usize = 6;     // 13.5 常规 居中
 const F_TITLE: usize = 7;                // 16.0 常规 左对齐（YaHei UI 无原生 600）
+#[allow(dead_code)]
 const F_AVATAR: usize = 8;               // 14.5 半粗 居中
 const F_BADGE: usize = 9;                // 11.5 粗体 居中
 pub(crate) const F_HEAD: usize = 10;     // 18.0 半粗 左对齐
@@ -1909,7 +2000,6 @@ pub struct Canvas {
     dcomp_retried: bool,
     active_dcomp: std::cell::Cell<bool>,
     glass_host: bool,
-    dashed: Option<ID2D1StrokeStyle>,
     fonts: Vec<IDWriteTextFormat>,
     vectors: Option<PlatformVectors>,
     current_dpi: std::cell::Cell<u32>,
@@ -1999,16 +2089,6 @@ impl Canvas {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let (dc, dc_cache) = Self::create_target(&factory)?;
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            dashCap: D2D1_CAP_STYLE_ROUND,
-            dashStyle: D2D1_DASH_STYLE_CUSTOM,
-            ..Default::default()
-        };
-        let dashed = factory
-            .CreateStrokeStyle(&stroke_props, Some(&[3.0f32, 3.0f32]))
-            .ok();
 
         let specs = [
             (12.5, DWRITE_FONT_WEIGHT_NORMAL, false, true),    // F_SUB
@@ -2062,7 +2142,6 @@ impl Canvas {
             dcomp_retried: false,
             active_dcomp: std::cell::Cell::new(false),
             glass_host: false,
-            dashed,
             fonts,
             vectors,
             current_dpi: std::cell::Cell::new(96),
@@ -2145,7 +2224,7 @@ impl Canvas {
         if let Some(entry) = cache.avatars.get(&key) {
             return entry.clone();
         }
-        let bmp = load_circular_avatar_bgra(path, dim).and_then(|bytes| {
+        let bmp = load_rounded_avatar_bgra(path, dim, AVATAR_RADIUS_RATIO).and_then(|bytes| {
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2178,7 +2257,7 @@ impl Canvas {
         if let Some((_, bmp)) = cache.mem_avatars.get(&key) {
             return Some(bmp.clone());
         }
-        let pixels = avatar.circle(bw as usize);
+        let pixels = avatar.rounded_square(bw as usize, AVATAR_RADIUS_RATIO);
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -2531,10 +2610,10 @@ impl Canvas {
             let pressed = v.pressed == hit;
             let mut fg = p.ink;
             if kind == 2 && (hovered || pressed) {
-                self.fill(rect, 18.0, p.close_hover);
+                self.fill(rect, 0.0, p.close_hover);
                 fg = 0xFFFFFF;
             } else if hovered || pressed {
-                self.fill(rect, 18.0, p.muted);
+                self.fill(rect, 0.0, p.muted);
             }
             let cx = rect[0] + rect[2] / 2.0;
             let cy = rect[1] + rect[3] / 2.0;
@@ -2669,144 +2748,98 @@ impl Canvas {
     }
 
     unsafe fn draw_host_body(&mut self, v: &HostView, l: &Layout, p: Palette) {
-
-        // 右侧承载区（空态或独立/失败态）从 (side_dip, 0) 铺满，左侧带 20 DIP 圆角衔接外框
-        let side_dip = side_width(v.collapsed) as f32;
-        if l.show_vacant {
-            let gw = (l.w_dip - side_dip).max(0.0);
-            if gw > 0.0 {
-                self.fill([side_dip, 0.0, gw + 24.0, l.h_dip], 20.0, p.ground);
-            }
-            self.draw_win_buttons(l, v, p);
-            let cx = side_dip + gw / 2.0;
-            let cy = l.h_dip / 2.0;
-            if let Some(item) = &v.active_item {
-                self.draw_platform_badge(cx - 22.0, cy - 96.0, 44.0, item.kind);
-                self.text(&item.name, [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
-                if let Some(err) = item.failed {
-                    self.text(err, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
-                } else {
-                    let msg = format!("{} 正在独立运行。接入后，可以在侧栏切换到这个窗口。", item.kind.label());
-                    self.text(&msg, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.minor);
-                }
-                if let Some(btn) = l.hero_primary {
-                    let bg = if v.hover == Hit::HeroPrimary { p.indicator } else { p.accent };
-                    self.fill(btn, 19.0, bg);
-                    self.text(
-                        if item.failed.is_some() { "重新接入" } else { "接入窗口" },
-                        btn,
-                        F_BTN,
-                        p.on_accent,
-                    );
-                    if v.keyboard_focus && v.focus == Hit::HeroPrimary {
-                        self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 21.0, 2.0, p.focus);
-                    }
-                }
-                if let Some(btn) = l.hero_secondary {
-                    let bg = if v.hover == Hit::HeroSecondary { p.hover } else { p.muted };
-                    self.fill(btn, 19.0, bg);
-                    let label = format!("一键接入全部 ({})", v.pending_free);
-                    self.text(&label, btn, F_BTN, p.ink);
-                    if v.keyboard_focus && v.focus == Hit::HeroSecondary {
-                        self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 21.0, 2.0, p.focus);
-                    }
-                }
-                if let Some(btn) = l.hero_link {
-                    if v.hover == Hit::HeroLink {
-                        self.fill(btn, 15.0, p.hover);
-                    }
-                    self.text("定位独立窗口", btn, F_BTN, p.accent);
-                    if v.keyboard_focus && v.focus == Hit::HeroLink {
-                        self.stroke(btn, 15.0, 2.0, p.focus);
-                    }
-                }
+        if !l.show_vacant {
+            return;
+        }
+        // 平面直边中性灰空态承载区：0 外边距、0 投影、0 大圆角，与客户端原生风格一致。
+        let side_dip = side_width(true) as f32;
+        let gw = (l.w_dip - side_dip).max(0.0);
+        if gw > 0.0 {
+            self.fill([side_dip, 0.0, gw, l.h_dip], 0.0, p.ground);
+        }
+        self.draw_win_buttons(l, v, p);
+        let cx = side_dip + gw / 2.0;
+        let cy = l.h_dip / 2.0;
+        if let Some(item) = &v.active_item {
+            self.draw_platform_badge(cx - 22.0, cy - 96.0, 44.0, item.kind);
+            self.text(&item.name, [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
+            if let Some(err) = item.failed {
+                self.text(err, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.danger);
             } else {
-                self.draw_app_emblem(cx, cy - 82.0, p);
-                self.text("添加第一个窗口", [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
+                let msg = format!("{} 正在独立运行。接入后，可以在左栏切换到这个窗口。", item.kind.label());
+                self.text(&msg, [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0], F_SUB_C, p.minor);
+            }
+            if let Some(btn) = l.hero_primary {
+                let btn_accent = kind_accent(item.kind);
+                let bg = if v.hover == Hit::HeroPrimary { p.accent } else { btn_accent };
+                self.fill(btn, 6.0, bg);
                 self.text(
-                    "选择微信或 QQ，把已登录的窗口放到这里。",
-                    [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0],
-                    F_SUB_C,
-                    p.minor,
+                    if item.failed.is_some() { "重新接入" } else { "接入窗口" },
+                    btn,
+                    F_BTN,
+                    0xFFFFFF,
                 );
-                if let Some(btn) = l.hero_primary {
-                    let bg = if v.hover == Hit::HeroPrimary { p.indicator } else { p.accent };
-                    self.fill(btn, 19.0, bg);
-                    self.text("添加账号", btn, F_BTN, p.on_accent);
-                    if v.keyboard_focus && v.focus == Hit::HeroPrimary {
-                        self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 21.0, 2.0, p.focus);
-                    }
-                }
-                if let Some(btn) = l.hero_secondary {
-                    let bg = if v.hover == Hit::HeroSecondary { p.hover } else { p.muted };
-                    self.fill(btn, 19.0, bg);
-                    self.text("重新查找窗口", btn, F_BTN, p.ink);
-                    if v.keyboard_focus && v.focus == Hit::HeroSecondary {
-                        self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 21.0, 2.0, p.focus);
-                    }
-                }
-                if v.qq_classic_count > 0 {
-                    let bw = (gw - 48.0).min(388.0).max(0.0);
-                    let bh = 52.0;
-                    let by = (cy + 134.0).min(l.h_dip - bh - 12.0).max(cy + 122.0);
-                    self.draw_qq_classic_banner([cx - bw / 2.0, by, bw, bh], v.qq_classic_count, p);
+                if v.keyboard_focus && v.focus == Hit::HeroPrimary {
+                    self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 8.0, 2.0, p.focus);
                 }
             }
-        }
-
-        // 悬浮栏柔和投影（浅色 0 8 16 #3B5D8B19，深色 0 10 20 #00000066；绝不画白色描边）
-        if !p.high_contrast {
-            let shadow_rgb = if p.dark { 0x000000 } else { 0x3B5D8B };
-            let layers: &[(f32, f32, f32)] = if p.dark {
-                &[(3.0, 5.0, 0.14), (6.0, 8.0, 0.10), (9.0, 10.0, 0.06)]
-            } else {
-                &[(2.0, 3.0, 0.05), (4.0, 6.0, 0.035), (7.0, 9.0, 0.02)]
-            };
-            for &(spread, dy, alpha) in layers {
-                self.fill_a(
-                    [
-                        l.rail[0] - spread * 0.4,
-                        l.rail[1] + dy - spread * 0.2,
-                        l.rail[2] + spread * 0.8,
-                        l.rail[3] + spread * 0.5,
-                    ],
-                    l.rail_radius + spread * 0.3,
-                    shadow_rgb,
-                    alpha,
-                );
+            if let Some(btn) = l.hero_secondary {
+                let bg = if v.hover == Hit::HeroSecondary { p.hover } else { p.muted };
+                self.fill(btn, 6.0, bg);
+                self.stroke([btn[0] + 0.5, btn[1] + 0.5, btn[2] - 1.0, btn[3] - 1.0], 5.5, 1.0, p.divider);
+                let label = format!("一键接入全部 ({})", v.pending_free);
+                self.text(&label, btn, F_BTN, p.ink);
+                if v.keyboard_focus && v.focus == Hit::HeroSecondary {
+                    self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 8.0, 2.0, p.focus);
+                }
             }
-        }
-
-        // 悬浮栏主体（无白色描边/内高光）
-        self.fill(l.rail, l.rail_radius, p.rail);
-        if p.high_contrast {
-            self.stroke(l.rail, l.rail_radius, 1.5, p.divider);
-        }
-
-        // 顶部折叠按钮与展开标题
-        let ta = if v.reduced_motion { 1.0 } else { v.text_alpha.clamp(0.0, 1.0) };
-        if !v.collapsed {
-            self.text_a("我的账号", l.rail_title, F_TITLE, p.ink, ta);
-        }
-        if v.hover == Hit::Fold || v.pressed == Hit::Fold {
-            self.fill(l.fold_btn, 20.0, p.rail_hover);
-        }
-        self.draw_fold_icon(
-            l.fold_btn[0] + l.fold_btn[2] / 2.0,
-            l.fold_btn[1] + l.fold_btn[3] / 2.0,
-            v.collapsed,
-            p.rail_icon,
-        );
-        if v.keyboard_focus && v.focus == Hit::Fold {
-            self.stroke(
-                [l.fold_btn[0] + 1.5, l.fold_btn[1] + 1.5, l.fold_btn[2] - 3.0, l.fold_btn[3] - 3.0],
-                18.5,
-                2.0,
-                p.focus,
+            if let Some(btn) = l.hero_link {
+                if v.hover == Hit::HeroLink {
+                    self.fill(btn, 6.0, p.hover);
+                }
+                self.text("定位独立窗口", btn, F_BTN, p.accent);
+                if v.keyboard_focus && v.focus == Hit::HeroLink {
+                    self.stroke(btn, 6.0, 2.0, p.focus);
+                }
+            }
+        } else {
+            self.draw_app_emblem(cx, cy - 82.0, p);
+            self.text("添加第一个窗口", [side_dip + 24.0, cy - 40.0, (gw - 48.0).max(0.0), 30.0], F_HERO, p.ink);
+            self.text(
+                "选择微信或 QQ，把已登录的窗口放到这里。",
+                [side_dip + 24.0, cy - 6.0, (gw - 48.0).max(0.0), 26.0],
+                F_SUB_C,
+                p.minor,
             );
+            if let Some(btn) = l.hero_primary {
+                let bg = if v.hover == Hit::HeroPrimary { p.focus } else { p.accent };
+                self.fill(btn, 6.0, bg);
+                self.text("添加账号", btn, F_BTN, p.on_accent);
+                if v.keyboard_focus && v.focus == Hit::HeroPrimary {
+                    self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 8.0, 2.0, p.focus);
+                }
+            }
+            if let Some(btn) = l.hero_secondary {
+                let bg = if v.hover == Hit::HeroSecondary { p.hover } else { p.muted };
+                self.fill(btn, 6.0, bg);
+                self.stroke([btn[0] + 0.5, btn[1] + 0.5, btn[2] - 1.0, btn[3] - 1.0], 5.5, 1.0, p.divider);
+                self.text("重新查找窗口", btn, F_BTN, p.ink);
+                if v.keyboard_focus && v.focus == Hit::HeroSecondary {
+                    self.stroke([btn[0] - 2.0, btn[1] - 2.0, btn[2] + 4.0, btn[3] + 4.0], 8.0, 2.0, p.focus);
+                }
+            }
+            if v.qq_classic_count > 0 {
+                let bw = (gw - 48.0).min(388.0).max(0.0);
+                let bh = 52.0;
+                let by = (cy + 134.0).min(l.h_dip - bh - 12.0).max(cy + 122.0);
+                self.draw_qq_classic_banner([cx - bw / 2.0, by, bw, bh], v.qq_classic_count, p);
+            }
         }
 
-        // 账号滚动区裁剪绘制
+        // 左侧直边贴靠中性窄轨（0 外边距、0 投影、1px 右侧分割线）
+        self.fill(l.rail, 0.0, p.rail);
+        self.fill([side_dip - 1.0, 0.0, 1.0, l.h_dip], 0.0, p.divider);
+
         self.active_target().0.PushAxisAlignedClip(
             &D2D_RECT_F {
                 left: l.account_clip[0],
@@ -2826,205 +2859,154 @@ impl Canvas {
             }
             let is_active = v.active_id == Some(item.id);
             let is_hover = v.hover == Hit::Account(idx);
-            let is_pressed = v.pressed == Hit::Account(idx);
             let is_dragging = v.drag.is_some_and(|(id, _)| id == item.id);
             let drop_target = v.drag.is_some_and(|(id, target)| id != item.id && target == idx);
 
-            if !v.collapsed && (is_active || is_hover || drop_target) {
-                self.fill(row, 0.0, p.rail_hover);
+            let row_bg = if is_active {
+                p.rail_hover
+            } else if is_hover {
+                p.hover
+            } else {
+                p.rail
+            };
+            if is_active || is_hover {
+                self.fill([0.0, row[1], side_dip - 1.0, row[3]], 0.0, row_bg);
+            }
+            if is_active {
+                self.fill([0.0, row[1] + 11.0, 3.0, row[3] - 22.0], 0.0, kind_accent(item.kind));
             }
             if drop_target {
-                self.fill([row[0] + 8.0, row[1], row[2] - 16.0, 2.5], 1.2, p.indicator);
+                self.fill([8.0, row[1], side_dip - 16.0, 2.0], 0.0, kind_accent(item.kind));
             }
 
-            let tile_base = 40.0f32;
-            let scale_k = if v.reduced_motion {
-                1.0
-            } else if let Some(&anim_s) = v.tile_scales.get(&item.id) {
-                anim_s
-            } else if is_pressed {
-                0.97
-            } else if is_hover {
-                1.09
-            } else {
-                1.0
-            };
-            let tile_s = tile_base * scale_k;
-            let tile_cx = if v.collapsed {
-                row[0] + row[2] / 2.0
-            } else {
-                row[0] + 16.0 + tile_base / 2.0
-            };
-            let tile_cy = row[1] + row[3] / 2.0;
-            let tile = [tile_cx - tile_s / 2.0, tile_cy - tile_s / 2.0, tile_s, tile_s];
-
-            if is_active {
-                let ring = [tile[0] - 1.5, tile[1] - 1.5, tile[2] + 3.0, tile[3] + 3.0];
-                self.stroke(ring, (tile_s + 3.0) / 2.0, 3.0, p.indicator);
-            }
-
+            let tile_s = 30.0f32;
+            let tile = [
+                (side_dip - 1.0 - tile_s) / 2.0,
+                row[1] + (row[3] - tile_s) / 2.0,
+                tile_s,
+                tile_s,
+            ];
             let tile_alpha = if is_dragging {
                 0.48
             } else if !item.embedded {
-                0.68
+                0.76
             } else {
                 1.0
             };
-            self.draw_item_avatar(item, tile, tile_base, tile_alpha);
+            self.draw_item_avatar(item, tile, tile_s, tile_alpha);
+            let outline_rgb = if p.dark { 0xFFFFFF } else { 0x000000 };
+            let outline_a = if p.dark { 0.10 } else { 0.08 };
+            self.stroke_a([tile[0] + 0.5, tile[1] + 0.5, tile_s - 1.0, tile_s - 1.0], 5.5, 1.0, outline_rgb, outline_a);
 
-            // 右下角 17 DIP 平台小标
-            self.draw_platform_badge(tile[0] + tile[2] - 14.0, tile[1] + tile[3] - 14.0, 17.0, item.kind);
+            // 右下角精简平台微标（带与行底同色外描边）
+            let pb = 12.0;
+            let px = tile[0] + tile_s - pb + 3.0;
+            let py = tile[1] + tile_s - pb + 3.0;
+            self.fill([px - 1.5, py - 1.5, pb + 3.0, pb + 3.0], 4.0, row_bg);
+            self.draw_platform_badge(px, py, pb, item.kind);
 
-            // 独立窗口右上角 ↗ 标记；已接入有未读时右上角红数字角标(高18)或红点(9)
             if !item.embedded {
-                let mark = [tile[0] + tile[2] - 14.0, tile[1] - 5.0, 18.0, 18.0];
-                self.fill(mark, 9.0, p.muted);
+                let mark = [tile[0] + tile_s - 10.0, tile[1] - 4.0, 14.0, 14.0];
+                self.fill([mark[0] - 1.5, mark[1] - 1.5, mark[2] + 3.0, mark[3] + 3.0], 8.5, row_bg);
+                self.fill(mark, 7.0, p.muted);
                 self.text("↗", mark, F_TINY_C, p.ink);
             } else if item.unread {
-                if item.count > 0 {
-                    let label = if item.count > 99 {
-                        "99+".to_owned()
-                    } else {
-                        item.count.to_string()
-                    };
-                    let bw = if label.len() >= 3 {
-                        28.0
-                    } else if label.len() == 2 {
-                        22.0
-                    } else {
-                        18.0
-                    };
-                    let bx = (tile[0] + tile[2] - bw + 6.0).min(row[0] + row[2] - bw - 2.0);
-                    let by = (tile[1] - 5.0).max(row[1] + 1.0);
-                    self.fill([bx, by, bw, 18.0], 9.0, p.badge);
-                    self.text(&label, [bx, by, bw, 18.0], F_BADGE, 0xFFFFFF);
-                } else {
-                    let cx = (tile[0] + tile[2] - 1.5).min(row[0] + row[2] - 6.0);
-                    let cy = (tile[1] + 2.5).max(row[1] + 5.5);
-                    self.dot(cx, cy, 4.5, p.badge);
-                }
-            }
-
-            if !v.collapsed {
-                let tx = row[0] + 16.0 + 40.0 + 11.0;
-                let tw = (row[0] + row[2] - tx - 12.0).max(0.0);
-                self.text_a(
-                    &item.name,
-                    [tx, row[1] + 9.0, tw, 22.0],
-                    if is_active { F_ACC_BOLD } else { F_ACC },
-                    p.ink,
-                    ta,
-                );
-                self.text_a(
-                    &item.status,
-                    [tx, row[1] + 32.0, tw, 18.0],
-                    F_SUB,
-                    if item.failed.is_some() { p.danger } else { p.minor },
-                    ta,
-                );
+                draw_unread_badge(self, tile, side_dip - 1.0, item.count, row_bg, p.badge);
             }
 
             if v.keyboard_focus && v.focus == Hit::Account(idx) {
-                self.stroke([row[0] + 3.0, row[1] + 2.0, row[2] - 6.0, row[3] - 4.0], 14.0, 2.0, p.focus);
+                self.stroke([3.0, row[1] + 2.0, side_dip - 7.0, row[3] - 4.0], 5.0, 1.5, p.focus);
             }
         }
 
         if let Some(btn) = l.no_unread_btn {
             if v.hover == Hit::NoUnreadReset {
-                self.fill(btn, 14.0, p.rail_hover);
+                self.fill(btn, 5.0, p.rail_hover);
             }
-            self.text("✓ 无未读", btn, F_SUB_C, p.rail_icon);
+            self.text("✓", btn, F_SUB_C, p.rail_icon);
             if v.keyboard_focus && v.focus == Hit::NoUnreadReset {
-                self.stroke(btn, 14.0, 2.0, p.focus);
+                self.stroke(btn, 5.0, 1.5, p.focus);
             }
         }
 
-        // 添加账号按钮（虚线圆 + 符号，可滚达）
         let add_r = l.add_btn;
         if add_r[1] + add_r[3] >= l.account_clip[1] && add_r[1] <= l.account_clip[1] + l.account_clip[3] {
-            if !v.collapsed && v.hover == Hit::Add {
-                self.fill(add_r, 0.0, p.rail_hover);
-            }
-            let cx = if v.collapsed {
-                add_r[0] + add_r[2] / 2.0
-            } else {
-                add_r[0] + 16.0 + 20.0
-            };
+            let cx = (side_dip - 1.0) / 2.0;
             let cy = add_r[1] + add_r[3] / 2.0;
-            if v.collapsed && v.hover == Hit::Add {
-                self.fill([cx - 20.0, cy - 20.0, 40.0, 40.0], 20.0, p.rail_hover);
-            }
-            let (rt, cache) = self.active_target();
-            cache.brush.SetColor(&color_a(p.rail_icon, 0.5));
-            let mut center = D2D1_ELLIPSE::default().point;
-            center.X = cx;
-            center.Y = cy;
-            rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: center,
-                    radiusX: 19.2,
-                    radiusY: 19.2,
-                },
-                &cache.brush,
-                1.5,
-                self.dashed.as_ref(),
-            );
-            self.draw_plus_icon(cx, cy, 6.5, p.rail_icon);
-            if !v.collapsed {
-                self.text_a("添加账号", [add_r[0] + 67.0, add_r[1], add_r[2] - 78.0, add_r[3]], F_MENU, p.rail_icon, ta);
-            }
+            let sq = [cx - 15.0, cy - 15.0, 30.0, 30.0];
+            self.fill(sq, 6.0, if v.hover == Hit::Add { p.rail_hover } else { p.muted });
+            self.draw_plus_icon(cx, cy, 5.5, p.rail_icon);
             if v.keyboard_focus && v.focus == Hit::Add {
-                self.stroke([add_r[0] + 3.0, add_r[1] + 2.0, add_r[2] - 6.0, add_r[3] - 4.0], 14.0, 2.0, p.focus);
+                self.stroke([sq[0] - 2.0, sq[1] - 2.0, sq[2] + 4.0, sq[3] + 4.0], 8.0, 1.5, p.focus);
             }
         }
 
         self.active_target().0.PopAxisAlignedClip();
 
-        // 底部固定操作区：只看未读、下一个未读、分隔线、设置
-        for (hit, btn, active_on, label) in [
-            (Hit::Filter, l.filter_btn, v.only_unread, if v.only_unread { "显示全部" } else { "只看未读" }),
-            (Hit::NextUnread, l.next_btn, false, "下一个未读"),
-            (Hit::Settings, l.settings_btn, false, "设置"),
+        for (hit, btn, active_on) in [
+            (Hit::Filter, l.filter_btn, v.only_unread),
+            (Hit::NextUnread, l.next_btn, false),
+            (Hit::Settings, l.settings_btn, false),
         ] {
             let hovered = v.hover == hit;
             if active_on || hovered {
-                self.fill(btn, 20.0, p.rail_hover);
+                self.fill(btn, 5.0, p.rail_hover);
             }
-            if active_on {
-                self.stroke(
-                    [btn[0] + 0.75, btn[1] + 0.75, btn[2] - 1.5, btn[3] - 1.5],
-                    19.25,
-                    1.5,
-                    p.indicator,
-                );
-            }
-            let icon_rgb = if active_on { p.indicator } else { p.rail_icon };
-            let icx = if v.collapsed { btn[0] + btn[2] / 2.0 } else { btn[0] + 26.0 };
+            let icon_rgb = if active_on { p.accent } else { p.rail_icon };
+            let icx = btn[0] + btn[2] / 2.0;
             let icy = btn[1] + btn[3] / 2.0;
             match hit {
-                Hit::Filter => self.draw_inbox_icon(icx, icy, icon_rgb, if active_on { 2.2 } else { 1.65 }),
+                Hit::Filter => self.draw_inbox_icon(icx, icy, icon_rgb, if active_on { 2.0 } else { 1.5 }),
                 Hit::NextUnread => self.draw_next_icon(icx, icy, icon_rgb),
                 Hit::Settings => self.draw_settings_icon(icx, icy, icon_rgb),
                 _ => {}
             }
-            if !v.collapsed {
-                self.text_a(label, [btn[0] + 49.0, btn[1], btn[2] - 58.0, btn[3]], F_MENU, if active_on { p.indicator } else { p.ink }, ta);
-            }
             if hit == Hit::Settings && v.update_available {
-                let (dx, dy) = if v.collapsed {
-                    (btn[0] + btn[2] - 9.0, btn[1] + 9.0)
-                } else {
-                    (btn[0] + btn[2] - 12.0, btn[1] + 10.0)
-                };
+                let (dx, dy) = (btn[0] + btn[2] - 7.0, btn[1] + 7.0);
                 let ring = if hovered { p.rail_hover } else { p.rail };
-                self.dot(dx, dy, 4.8, ring);
-                self.dot(dx, dy, 3.4, p.badge);
+                self.dot(dx, dy, 4.2, ring);
+                self.dot(dx, dy, 2.8, p.badge);
             }
             if v.keyboard_focus && v.focus == hit {
-                self.stroke([btn[0] + 1.5, btn[1] + 1.5, btn[2] - 3.0, btn[3] - 3.0], 18.5, 2.0, p.focus);
+                self.stroke([btn[0] + 1.0, btn[1] + 1.0, btn[2] - 2.0, btn[3] - 2.0], 5.0, 1.5, p.focus);
             }
         }
-        self.fill([l.rail[0] + 14.0, l.divider_y, l.rail[2] - 28.0, 1.0], 0.0, p.divider);
+        self.fill([12.0, l.divider_y, (side_dip - 25.0).max(0.0), 1.0], 0.0, p.divider);
+    }
+}
+
+unsafe fn draw_unread_badge(
+    canvas: &Canvas,
+    tile: [f32; 4],
+    bound_w: f32,
+    count: u32,
+    ring_bg: u32,
+    badge_rgb: u32,
+) {
+    if count > 0 {
+        let label = if count > 99 {
+            "99+".to_owned()
+        } else {
+            count.to_string()
+        };
+        let bw = if label.len() >= 3 {
+            24.0
+        } else if label.len() == 2 {
+            19.0
+        } else {
+            14.0
+        };
+        let bh = 14.0;
+        let bx = (tile[0] + tile[2] - bw + 5.0).min(bound_w - bw - 1.5).max(1.0);
+        let by = (tile[1] - 4.0).max(1.0);
+        canvas.fill([bx - 1.5, by - 1.5, bw + 3.0, bh + 3.0], (bh + 3.0) / 2.0, ring_bg);
+        canvas.fill([bx, by, bw, bh], bh / 2.0, badge_rgb);
+        canvas.text(&label, [bx, by - 0.5, bw, bh], F_TINY_C, 0xFFFFFF);
+    } else {
+        let cx = (tile[0] + tile[2] - 1.0).min(bound_w - 5.0);
+        let cy = (tile[1] + 1.5).max(5.0);
+        canvas.dot(cx, cy, 5.0, ring_bg);
+        canvas.dot(cx, cy, 3.5, badge_rgb);
     }
 }
 
@@ -3078,8 +3060,8 @@ impl Canvas {
             );
             return;
         }
-        self.fill_a(box_, box_[2] / 2.0, item.tint, alpha);
-        let font = if box_[2] >= 36.0 { F_AVATAR } else { F_BADGE };
+        self.fill_a(box_, (box_[2] * AVATAR_RADIUS_RATIO).clamp(4.0, 8.0), item.tint, alpha);
+        let font = if box_[2] >= 28.0 { F_BADGE } else { F_TINY_C };
         self.text_a(&item.badge_text, box_, font, 0xFFFFFF, alpha);
     }
 
@@ -3700,6 +3682,739 @@ impl HoverCard {
 }
 
 impl Drop for HoverCard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 方案 1 寄生左栏切换层：无边框、无圆角、无投影的 owned popup，精准贴合
+// 微信 4.x 与 QQ NT 左侧导航栏中下段纯色空白区，实现 0px 外壳切换体验。
+// =========================================================================
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum RailHit {
+    #[default]
+    None,
+    Account(usize),
+    NoUnreadReset,
+    Add,
+    More,
+}
+
+struct RailOverlayData {
+    host: HWND,
+    kind: Kind,
+    dark: bool,
+    shown: bool,
+    items: Vec<ItemView>,
+    active_id: Option<u64>,
+    only_unread: bool,
+    update_available: bool,
+    hovered_rail: bool,
+    more_open: bool,
+    hover: RailHit,
+    pressed: RailHit,
+    drag_start: Option<(usize, i32)>,
+    drag_active: Option<(usize, usize)>,
+    scroll_y: f32,
+    canvas: Canvas,
+}
+
+impl RailOverlayData {
+    fn max_scroll(&self, h_dip: f32) -> f32 {
+        let clip_h = (h_dip - RAIL_PAD_TOP - RAIL_FOOT_H).max(0.0);
+        let content_h = if self.items.is_empty() && self.only_unread {
+            34.0
+        } else {
+            self.items.len() as f32 * RAIL_ROW_STRIDE
+        };
+        (content_h - clip_h).max(0.0)
+    }
+
+    fn foot_buttons(&self, w_dip: f32, h_dip: f32) -> ([f32; 4], [f32; 4]) {
+        let gap = 4.0;
+        let btn = 20.0;
+        let total = btn * 2.0 + gap;
+        let x0 = ((w_dip - total) / 2.0).round();
+        let y0 = (h_dip - 24.0).max(RAIL_PAD_TOP);
+        ([x0, y0, btn, btn], [x0 + btn + gap, y0, btn, btn])
+    }
+
+    fn hit_test_dip(&self, w_dip: f32, h_dip: f32, x: f32, y: f32) -> RailHit {
+        if x < 0.0 || x >= w_dip || y < 0.0 || y >= h_dip {
+            return RailHit::None;
+        }
+        if self.hovered_rail || self.more_open {
+            let (add_r, more_r) = self.foot_buttons(w_dip, h_dip);
+            if contains(add_r, x, y) {
+                return RailHit::Add;
+            }
+            if contains(more_r, x, y) {
+                return RailHit::More;
+            }
+        }
+        let clip_bot = (h_dip - RAIL_FOOT_H).max(RAIL_PAD_TOP);
+        if y >= RAIL_PAD_TOP && y < clip_bot {
+            if self.items.is_empty() && self.only_unread {
+                return RailHit::NoUnreadReset;
+            }
+            let scroll = self.scroll_y.clamp(0.0, self.max_scroll(h_dip));
+            for i in 0..self.items.len() {
+                let ry = RAIL_PAD_TOP + i as f32 * RAIL_ROW_STRIDE - scroll;
+                if y >= ry && y < ry + RAIL_ROW_H {
+                    return RailHit::Account(i);
+                }
+            }
+        }
+        RailHit::None
+    }
+
+    fn row_dip_rect(&self, w_dip: f32, h_dip: f32, vis_i: usize) -> Option<[f32; 4]> {
+        if vis_i >= self.items.len() {
+            return None;
+        }
+        let clip_bot = (h_dip - RAIL_FOOT_H).max(RAIL_PAD_TOP);
+        let scroll = self.scroll_y.clamp(0.0, self.max_scroll(h_dip));
+        let ry = RAIL_PAD_TOP + vis_i as f32 * RAIL_ROW_STRIDE - scroll;
+        if ry + RAIL_ROW_H < RAIL_PAD_TOP || ry > clip_bot {
+            return None;
+        }
+        Some([0.0, ry, w_dip, RAIL_ROW_H])
+    }
+}
+
+fn pack_screen_pt(pt: POINT) -> isize {
+    (((pt.y as u16) as isize) << 16) | ((pt.x as u16) as isize)
+}
+
+unsafe fn paint_rail_overlay(w: HWND, dc: HDC, st: &mut RailOverlayData) {
+    let r = rect(w);
+    let dpi = GetDpiForWindow(w).max(96);
+    if !st.canvas.begin(dc, r, dpi) {
+        return;
+    }
+    let s = 96.0 / dpi as f32;
+    let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+    let surf = rail_surface(st.kind, st.dark);
+    let accent = kind_accent(st.kind);
+    let badge_rgb = 0xFA5151u32;
+
+    st.canvas.clear(surf.bg);
+    // 顶部极细中性分割线，将寄生切换区与客户端原生导航图标柔和隔开。
+    st.canvas
+        .fill([((cw - 24.0) / 2.0).max(0.0), 4.0, 24.0, 1.0], 0.0, surf.divider);
+
+    let clip_h = (ch - RAIL_PAD_TOP - RAIL_FOOT_H).max(0.0);
+    st.canvas.active_target().0.PushAxisAlignedClip(
+        &D2D_RECT_F {
+            left: 0.0,
+            top: RAIL_PAD_TOP,
+            right: cw,
+            bottom: RAIL_PAD_TOP + clip_h,
+        },
+        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    );
+
+    let max_scroll = st.max_scroll(ch);
+    st.scroll_y = st.scroll_y.clamp(0.0, max_scroll);
+
+    for (idx, item) in st.items.iter().enumerate() {
+        let ry = RAIL_PAD_TOP + idx as f32 * RAIL_ROW_STRIDE - st.scroll_y;
+        if ry + RAIL_ROW_H < RAIL_PAD_TOP || ry > RAIL_PAD_TOP + clip_h {
+            continue;
+        }
+        let is_active = st.active_id == Some(item.id);
+        let is_hover = st.hover == RailHit::Account(idx);
+        let is_dragging = st.drag_active.is_some_and(|(from, _)| from == idx);
+        let drop_target = st
+            .drag_active
+            .is_some_and(|(from, to)| from != idx && to == idx);
+
+        let row_bg = if is_active {
+            surf.active_bg
+        } else if is_hover {
+            surf.hover_bg
+        } else {
+            surf.bg
+        };
+        if is_active || is_hover {
+            st.canvas.fill([0.0, ry, cw, RAIL_ROW_H], 0.0, row_bg);
+        }
+        if is_active {
+            // 贴左边缘 3px 竖条，严格直角无卷边，颜色随当前客户端（微信绿 / QQ 蓝）。
+            st.canvas
+                .fill([0.0, ry + 8.0, 3.0, RAIL_ROW_H - 16.0], 0.0, kind_accent(item.kind));
+        }
+        if drop_target {
+            st.canvas
+                .fill([8.0, ry, (cw - 16.0).max(0.0), 2.0], 0.0, accent);
+        }
+
+        let av_x = ((cw - RAIL_AV_SIZE) / 2.0).round();
+        let av_y = ry + (RAIL_ROW_H - RAIL_AV_SIZE) / 2.0;
+        let tile = [av_x, av_y, RAIL_AV_SIZE, RAIL_AV_SIZE];
+        let alpha = if is_dragging {
+            0.48
+        } else if is_active || is_hover {
+            1.0
+        } else {
+            0.82
+        };
+        st.canvas.draw_item_avatar(item, tile, RAIL_AV_SIZE, alpha);
+        let outline_rgb = if st.dark { 0xFFFFFF } else { 0x000000 };
+        let outline_a = if st.dark { 0.10 } else { 0.08 };
+        st.canvas.stroke_a(
+            [av_x + 0.5, av_y + 0.5, RAIL_AV_SIZE - 1.0, RAIL_AV_SIZE - 1.0],
+            RAIL_AV_RAD - 0.5,
+            1.0,
+            outline_rgb,
+            outline_a,
+        );
+
+        // 右下角平台微标（带与行背景同色 1.5 DIP 隔离描边）
+        let pb = 12.0;
+        let px = av_x + RAIL_AV_SIZE - pb + 3.0;
+        let py = av_y + RAIL_AV_SIZE - pb + 3.0;
+        st.canvas
+            .fill([px - 1.5, py - 1.5, pb + 3.0, pb + 3.0], 4.0, row_bg);
+        st.canvas.draw_platform_badge(px, py, pb, item.kind);
+
+        if !item.embedded {
+            let mark = [av_x + RAIL_AV_SIZE - 10.0, av_y - 4.0, 14.0, 14.0];
+            st.canvas.fill(
+                [mark[0] - 1.5, mark[1] - 1.5, mark[2] + 3.0, mark[3] + 3.0],
+                8.5,
+                row_bg,
+            );
+            st.canvas.fill(mark, 7.0, if st.dark { 0x3A3A3A } else { 0xE8E8E8 });
+            st.canvas
+                .text("↗", mark, F_TINY_C, if st.dark { 0xEAEAEA } else { 0x222222 });
+        } else if item.unread {
+            draw_unread_badge(&st.canvas, tile, cw, item.count, row_bg, badge_rgb);
+        }
+    }
+
+    if st.items.is_empty() && st.only_unread {
+        let rr = [6.0, RAIL_PAD_TOP + 2.0, (cw - 12.0).max(0.0), 30.0];
+        if st.hover == RailHit::NoUnreadReset {
+            st.canvas.fill(rr, 5.0, surf.hover_bg);
+        }
+        st.canvas.text("✓", rr, F_SUB_C, surf.icon);
+    }
+
+    st.canvas.active_target().0.PopAxisAlignedClip();
+
+    // + 与 ⋯ 仅在鼠标悬停于切换层或菜单展开时淡现，默认完全隐藏保持极简。
+    if st.hovered_rail || st.more_open {
+        let (add_r, more_r) = st.foot_buttons(cw, ch);
+        if st.hover == RailHit::Add || st.pressed == RailHit::Add {
+            st.canvas.fill(add_r, 4.0, surf.hover_bg);
+        }
+        let acx = add_r[0] + add_r[2] / 2.0;
+        let acy = add_r[1] + add_r[3] / 2.0;
+        st.canvas.line(acx - 4.5, acy, acx + 4.5, acy, 1.5, surf.icon);
+        st.canvas.line(acx, acy - 4.5, acx, acy + 4.5, 1.5, surf.icon);
+
+        if st.hover == RailHit::More || st.pressed == RailHit::More || st.more_open {
+            st.canvas.fill(more_r, 4.0, surf.hover_bg);
+        }
+        let mcx = more_r[0] + more_r[2] / 2.0;
+        let mcy = more_r[1] + more_r[3] / 2.0;
+        for dx in [-4.5f32, 0.0, 4.5] {
+            st.canvas.dot(mcx + dx, mcy, 1.25, surf.icon);
+        }
+        if st.update_available {
+            st.canvas.dot(more_r[0] + more_r[2] - 3.0, more_r[1] + 3.0, 3.2, surf.bg);
+            st.canvas.dot(more_r[0] + more_r[2] - 3.0, more_r[1] + 3.0, 2.2, badge_rgb);
+        }
+    }
+
+    st.canvas.finish(w);
+}
+
+unsafe extern "system" fn rail_overlay_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut RailOverlayData;
+    if ptr.is_null() {
+        return DefWindowProcW(w, m, wp, lp);
+    }
+    let st = &mut *ptr;
+    match m {
+        WM_ERASEBKGND => return 1,
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
+        WM_WINDOWPOSCHANGING => {
+            if !st.shown {
+                let pos = &mut *(lp as *mut WINDOWPOS);
+                pos.flags = (pos.flags & !SWP_SHOWWINDOW) | SWP_HIDEWINDOW;
+            }
+            return 0;
+        }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(w, &mut pt);
+            let dpi = GetDpiForWindow(w).max(96) as i32;
+            let border = scale(4, dpi).max(4);
+            if !st.host.is_null() && IsZoomed(st.host) == 0 && pt.x >= 0 && pt.x < border {
+                return HTLEFT as isize;
+            }
+            return HTCLIENT as isize;
+        }
+        WM_SETCURSOR => {
+            if (lp & 0xffff) as u32 == HTLEFT {
+                SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
+                return 1;
+            }
+            return DefWindowProcW(w, m, wp, lp);
+        }
+        WM_NCLBUTTONDOWN if wp == HTLEFT as usize => {
+            if !st.host.is_null() && IsWindow(st.host) != 0 {
+                ReleaseCapture();
+                SendMessageW(st.host, WM_SYSCOMMAND, (SC_SIZE | 1) as usize, lp);
+            }
+            return 0;
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(w, &mut ps);
+            paint_rail_overlay(w, dc, st);
+            EndPaint(w, &ps);
+            return 0;
+        }
+        WM_PRINTCLIENT => {
+            paint_rail_overlay(w, wp as HDC, st);
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            let mut ev = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: w,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut ev);
+            let r = rect(w);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (cw, ch) = (r.right as f32 * 96.0 / dpi, r.bottom as f32 * 96.0 / dpi);
+            let px = (lp & 0xffff) as i16 as i32;
+            let py = ((lp >> 16) & 0xffff) as i16 as i32;
+            let hit = st.hit_test_dip(cw, ch, px as f32 * 96.0 / dpi, py as f32 * 96.0 / dpi);
+            let mut dirty = false;
+            if !st.hovered_rail {
+                st.hovered_rail = true;
+                dirty = true;
+            }
+            if let Some((from_idx, start_y)) = st.drag_start {
+                if GetCapture() == w && !st.only_unread && (py - start_y).abs() > 4 {
+                    if let RailHit::Account(to_idx) = hit {
+                        if st.drag_active != Some((from_idx, to_idx)) {
+                            st.drag_active = Some((from_idx, to_idx));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            if st.hover != hit {
+                let prev_acc = match st.hover {
+                    RailHit::Account(i) => Some(i),
+                    _ => None,
+                };
+                let next_acc = match hit {
+                    RailHit::Account(i) => Some(i),
+                    _ => None,
+                };
+                st.hover = hit;
+                dirty = true;
+                if prev_acc != next_acc && !st.host.is_null() {
+                    PostMessageW(st.host, RAIL_HOVER, next_acc.unwrap_or(usize::MAX), 0);
+                }
+            }
+            if dirty {
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            let mut dirty = false;
+            if st.hovered_rail {
+                st.hovered_rail = false;
+                dirty = true;
+            }
+            if st.hover != RailHit::None {
+                let had_acc = matches!(st.hover, RailHit::Account(_));
+                st.hover = RailHit::None;
+                dirty = true;
+                if had_acc && !st.host.is_null() {
+                    PostMessageW(st.host, RAIL_HOVER, usize::MAX, 0);
+                }
+            }
+            if dirty {
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_LBUTTONDOWN => {
+            let r = rect(w);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (cw, ch) = (r.right as f32 * 96.0 / dpi, r.bottom as f32 * 96.0 / dpi);
+            let px = (lp & 0xffff) as i16 as i32;
+            let py = ((lp >> 16) & 0xffff) as i16 as i32;
+            let hit = st.hit_test_dip(cw, ch, px as f32 * 96.0 / dpi, py as f32 * 96.0 / dpi);
+            st.pressed = hit;
+            if let RailHit::Account(idx) = hit {
+                st.drag_start = Some((idx, py));
+                SetCapture(w);
+            } else if hit != RailHit::None {
+                SetCapture(w);
+            }
+            InvalidateRect(w, null(), 0);
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let r = rect(w);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (cw, ch) = (r.right as f32 * 96.0 / dpi, r.bottom as f32 * 96.0 / dpi);
+            let px = (lp & 0xffff) as i16 as i32;
+            let py = ((lp >> 16) & 0xffff) as i16 as i32;
+            let hit = st.hit_test_dip(cw, ch, px as f32 * 96.0 / dpi, py as f32 * 96.0 / dpi);
+            let pressed = std::mem::replace(&mut st.pressed, RailHit::None);
+            let drag_start = st.drag_start.take();
+            let drag_active = st.drag_active.take();
+            if GetCapture() == w {
+                ReleaseCapture();
+            }
+            if !st.host.is_null() {
+                if let Some((from_idx, to_idx)) = drag_active {
+                    if !st.only_unread && from_idx != to_idx {
+                        PostMessageW(st.host, RAIL_REORDER, from_idx, to_idx as isize);
+                    }
+                } else if let Some((from_idx, _)) = drag_start {
+                    if matches!(hit, RailHit::Account(_)) {
+                        PostMessageW(st.host, RAIL_SELECT, from_idx, 0);
+                    }
+                } else if pressed == hit {
+                    match hit {
+                        RailHit::Add => {
+                            PostMessageW(st.host, RAIL_ADD, 0, 0);
+                        }
+                        RailHit::More => {
+                            let (_, more_r) = st.foot_buttons(cw, ch);
+                            let mut pt = POINT {
+                                x: ((more_r[0] + more_r[2]) * dpi / 96.0).round() as i32,
+                                y: (more_r[1] * dpi / 96.0).round() as i32,
+                            };
+                            ClientToScreen(w, &mut pt);
+                            PostMessageW(st.host, RAIL_MORE, 0, pack_screen_pt(pt));
+                        }
+                        RailHit::NoUnreadReset => {
+                            PostMessageW(st.host, RAIL_RESET_FILTER, 0, 0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            InvalidateRect(w, null(), 0);
+            return 0;
+        }
+        WM_RBUTTONUP => {
+            let r = rect(w);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (cw, ch) = (r.right as f32 * 96.0 / dpi, r.bottom as f32 * 96.0 / dpi);
+            let px = (lp & 0xffff) as i16 as i32;
+            let py = ((lp >> 16) & 0xffff) as i16 as i32;
+            let hit = st.hit_test_dip(cw, ch, px as f32 * 96.0 / dpi, py as f32 * 96.0 / dpi);
+            let mut pt = POINT { x: px, y: py };
+            ClientToScreen(w, &mut pt);
+            let target = match hit {
+                RailHit::Account(idx) => idx,
+                _ => usize::MAX,
+            };
+            if !st.host.is_null() {
+                PostMessageW(st.host, RAIL_RCLICK, target, pack_screen_pt(pt));
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            st.pressed = RailHit::None;
+            st.drag_start = None;
+            st.drag_active = None;
+            InvalidateRect(w, null(), 0);
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let r = rect(w);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let ch = r.bottom as f32 * 96.0 / dpi;
+            let max_scroll = st.max_scroll(ch);
+            if max_scroll > 0.0 {
+                let delta = ((wp >> 16) as i16) as f32;
+                st.scroll_y = (st.scroll_y - delta * 0.35).clamp(0.0, max_scroll);
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(w, m, wp, lp)
+}
+
+pub struct RailOverlay {
+    hwnd: HWND,
+    last_rect: Option<[i32; 4]>,
+    last_kind: Option<Kind>,
+    last_count: usize,
+    last_only_unread: bool,
+}
+
+impl RailOverlay {
+    pub fn new() -> Self {
+        Self {
+            hwnd: null_mut(),
+            last_rect: None,
+            last_kind: None,
+            last_count: 0,
+            last_only_unread: false,
+        }
+    }
+
+    unsafe fn ensure_created(&mut self, host: HWND, kind: Kind, dark: bool) -> bool {
+        if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+            return true;
+        }
+        let Ok(canvas) = Canvas::new() else {
+            return false;
+        };
+        let module = GetModuleHandleW(null());
+        let cls = w!("FocusWindow.RailOverlay");
+        let wc = WNDCLASSW {
+            hInstance: module,
+            lpfnWndProc: Some(rail_overlay_proc),
+            lpszClassName: cls,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let data = Box::into_raw(Box::new(RailOverlayData {
+            host,
+            kind,
+            dark,
+            shown: false,
+            items: Vec::new(),
+            active_id: None,
+            only_unread: false,
+            update_available: false,
+            hovered_rail: false,
+            more_open: false,
+            hover: RailHit::None,
+            pressed: RailHit::None,
+            drag_start: None,
+            drag_active: None,
+            scroll_y: 0.0,
+            canvas,
+        }));
+        let w = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            cls,
+            w!("账号切换"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            1,
+            1,
+            host,
+            null_mut(),
+            module,
+            null(),
+        );
+        if w.is_null() {
+            drop(Box::from_raw(data));
+            return false;
+        }
+        SetWindowLongPtrW(w, GWLP_USERDATA, data as isize);
+        apply_flat_overlay_window(w, dark);
+        self.hwnd = w;
+        self.last_rect = None;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn sync(
+        &mut self,
+        host: HWND,
+        visible: bool,
+        kind: Kind,
+        dark: bool,
+        modal_open: bool,
+        items: &[ItemView],
+        active_id: Option<u64>,
+        only_unread: bool,
+        update_available: bool,
+    ) {
+        if !visible || modal_open || IsWindowVisible(host) == 0 || IsIconic(host) != 0 {
+            self.hide();
+            return;
+        }
+        if !self.ensure_created(host, kind, dark) {
+            return;
+        }
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut RailOverlayData;
+        if ptr.is_null() {
+            return;
+        }
+        let st = &mut *ptr;
+        if st.dark != dark {
+            st.dark = dark;
+            apply_flat_overlay_window(self.hwnd, dark);
+        }
+        st.host = host;
+        st.kind = kind;
+        st.shown = true;
+        st.items = items.to_vec();
+        st.active_id = active_id;
+        st.only_unread = only_unread;
+        st.update_available = update_available;
+        self.last_kind = Some(kind);
+        self.last_count = items.len();
+        self.last_only_unread = only_unread;
+
+        let cr = rect(host);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let ch_dip = (cr.bottom - cr.top).max(1) as f32 * 96.0 / dpi as f32;
+        let dip_r = compute_rail_overlay_dip_rect(ch_dip, kind, items.len(), only_unread);
+        let px_r = dip_to_px_rect(dip_r, dpi);
+        let mut tl = POINT { x: px_r.left, y: px_r.top };
+        ClientToScreen(host, &mut tl);
+        let target = [tl.x, tl.y, (px_r.right - px_r.left).max(1), (px_r.bottom - px_r.top).max(1)];
+        let need_show = IsWindowVisible(self.hwnd) == 0;
+        if self.last_rect != Some(target) || need_show {
+            let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            if need_show {
+                flags |= SWP_SHOWWINDOW;
+            }
+            SetWindowPos(self.hwnd, null_mut(), target[0], target[1], target[2], target[3], flags);
+            self.last_rect = Some(target);
+        }
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+
+    pub unsafe fn sync_pos(&mut self, host: HWND) {
+        if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 || IsWindowVisible(self.hwnd) == 0 {
+            return;
+        }
+        let Some(kind) = self.last_kind else {
+            return;
+        };
+        if IsWindowVisible(host) == 0 || IsIconic(host) != 0 {
+            self.hide();
+            return;
+        }
+        let cr = rect(host);
+        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let ch_dip = (cr.bottom - cr.top).max(1) as f32 * 96.0 / dpi as f32;
+        let dip_r = compute_rail_overlay_dip_rect(ch_dip, kind, self.last_count, self.last_only_unread);
+        let px_r = dip_to_px_rect(dip_r, dpi);
+        let mut tl = POINT { x: px_r.left, y: px_r.top };
+        ClientToScreen(host, &mut tl);
+        let target = [tl.x, tl.y, (px_r.right - px_r.left).max(1), (px_r.bottom - px_r.top).max(1)];
+        if self.last_rect != Some(target) {
+            let size_same = self
+                .last_rect
+                .is_some_and(|prev| prev[2] == target[2] && prev[3] == target[3]);
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER | if size_same { SWP_NOSIZE } else { 0 };
+            SetWindowPos(self.hwnd, null_mut(), target[0], target[1], target[2], target[3], flags);
+            self.last_rect = Some(target);
+        }
+    }
+
+    pub unsafe fn set_more_open(&mut self, open: bool) {
+        if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
+            return;
+        }
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut RailOverlayData;
+        if ptr.is_null() {
+            return;
+        }
+        let st = &mut *ptr;
+        st.more_open = open;
+        if !open {
+            let mut pt = POINT::default();
+            let mut wr = RECT::default();
+            if GetCursorPos(&mut pt) != 0 && GetWindowRect(self.hwnd, &mut wr) != 0 {
+                st.hovered_rail = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+            } else {
+                st.hovered_rail = false;
+            }
+            if !st.hovered_rail {
+                st.hover = RailHit::None;
+            }
+        }
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+
+    pub unsafe fn item_screen_rect(&self, vis_i: usize) -> Option<RECT> {
+        if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 || IsWindowVisible(self.hwnd) == 0 {
+            return None;
+        }
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut RailOverlayData;
+        if ptr.is_null() {
+            return None;
+        }
+        let st = &*ptr;
+        let r = rect(self.hwnd);
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
+        let (cw, ch) = (r.right as f32 * 96.0 / dpi as f32, r.bottom as f32 * 96.0 / dpi as f32);
+        let dip_r = st.row_dip_rect(cw, ch, vis_i)?;
+        let mut px_r = dip_to_px_rect(dip_r, dpi);
+        let mut tl = POINT { x: px_r.left, y: px_r.top };
+        let mut br = POINT { x: px_r.right, y: px_r.bottom };
+        ClientToScreen(self.hwnd, &mut tl);
+        ClientToScreen(self.hwnd, &mut br);
+        px_r.left = tl.x;
+        px_r.top = tl.y;
+        px_r.right = br.x;
+        px_r.bottom = br.y;
+        Some(px_r)
+    }
+
+    pub unsafe fn hide(&mut self) {
+        self.last_rect = None;
+        if self.hwnd.is_null() {
+            return;
+        }
+        if IsWindow(self.hwnd) == 0 {
+            self.hwnd = null_mut();
+            return;
+        }
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut RailOverlayData;
+        if !ptr.is_null() {
+            let st = &mut *ptr;
+            st.shown = false;
+            st.hovered_rail = false;
+            st.hover = RailHit::None;
+            st.pressed = RailHit::None;
+            st.drag_start = None;
+            st.drag_active = None;
+        }
+        if IsWindowVisible(self.hwnd) != 0 {
+            ShowWindow(self.hwnd, SW_HIDE);
+        } else {
+            DestroyWindow(self.hwnd);
+            self.hwnd = null_mut();
+        }
+    }
+}
+
+impl Drop for RailOverlay {
     fn drop(&mut self) {
         unsafe {
             if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
@@ -5272,11 +5987,11 @@ fn dcomp_font_and_fallback_contracts() {
             let old = SelectObject(mem_dc, dib as _);
 
             // 空态 -> 嵌入态 side_only -> 深色主题 -> 放大尺寸 -> WM_PRINTCLIENT(DC) 路径
-            let l_vacant = compute_layout(960, 600, 96, false, 0, false, None, 0.0);
+            let l_vacant = compute_layout(960, 600, 96, 0, false, None, 0.0);
             canvas.paint_host(tmp, mem_dc, &view, &l_vacant, false);
             assert!(canvas.is_dcomp_active(), "DComp fell back on vacant paint");
 
-            let l_emb = compute_layout(960, 600, 96, false, 1, false, Some((true, 0)), 0.0);
+            let l_emb = compute_layout(960, 600, 96, 1, false, Some((true, 0)), 0.0);
             canvas.paint_host(tmp, mem_dc, &view, &l_emb, true);
             assert!(canvas.is_dcomp_active(), "DComp fell back on embedded side paint");
 
@@ -5285,7 +6000,7 @@ fn dcomp_font_and_fallback_contracts() {
             assert!(canvas.is_dcomp_active(), "DComp fell back on dark theme paint");
 
             SetWindowPos(tmp, null_mut(), 0, 0, 1120, 720, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-            let l_big = compute_layout(1120, 720, 96, false, 1, false, Some((true, 0)), 0.0);
+            let l_big = compute_layout(1120, 720, 96, 1, false, Some((true, 0)), 0.0);
             canvas.paint_host(tmp, mem_dc, &view, &l_big, true);
             assert!(canvas.is_dcomp_active(), "DComp fell back on resized side paint");
 
@@ -5430,43 +6145,35 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
 
         let mut view = HostView::default();
         // 空态：全不透明
-        let l_vac = compute_layout(960, 600, 96, false, 0, false, None, 0.0);
+        let l_vac = compute_layout(960, 600, 96, 0, false, None, 0.0);
         canvas.paint_host(tmp, mem_dc, &view, &l_vac, false);
         assert_eq!(
             canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
             None
         );
 
-        // 切入微信嵌入态（即使仅 side_only 标脏左侧，表面也必须同步打出透明孔）
+        // 切入微信嵌入态（0px 左侧外壳，透明孔从 x=0 开始）
         view.active_id = Some(wx_emb.id);
         view.active_item = Some(wx_emb.clone());
-        let l_wx_open = compute_layout(960, 600, 96, false, 1, false, Some((true, 0)), 0.0);
-        canvas.paint_host(tmp, mem_dc, &view, &l_wx_open, true);
+        let l_wx_emb = compute_layout(960, 600, 96, 1, false, Some((true, 0)), 0.0);
+        assert_eq!(l_wx_emb.side_px, 0);
+        canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, true);
         assert_eq!(
             canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
-            Some(SIDE_OPEN)
-        );
-
-        // 侧栏折叠：透明孔起点同步左移到 SIDE_COLLAPSED
-        view.collapsed = true;
-        let l_wx_fold = compute_layout(960, 600, 96, true, 1, false, Some((true, 0)), 0.0);
-        canvas.paint_host(tmp, mem_dc, &view, &l_wx_fold, true);
-        assert_eq!(
-            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
-            Some(SIDE_COLLAPSED)
+            Some(0)
         );
 
         // 切深色主题：frame_rgb 同步更新且保留微信透明孔
         view.dark = true;
-        canvas.paint_host(tmp, mem_dc, &view, &l_wx_fold, false);
+        canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, false);
         let bg_dark = canvas.dcomp.as_ref().unwrap().filled_bg.unwrap();
         assert_eq!(bg_dark.frame_rgb, palette(true).frame);
-        assert_eq!(bg_dark.transparent_from_x, Some(SIDE_COLLAPSED));
+        assert_eq!(bg_dark.transparent_from_x, Some(0));
 
         // 微信 -> QQ：必须清除透明孔恢复全不透明
         view.active_id = Some(qq_emb.id);
         view.active_item = Some(qq_emb);
-        canvas.paint_host(tmp, mem_dc, &view, &l_wx_fold, true);
+        canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, true);
         assert_eq!(
             canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
             None
@@ -5475,13 +6182,14 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
         // QQ -> 微信：重新打透明孔
         view.active_id = Some(wx_emb.id);
         view.active_item = Some(wx_emb);
-        canvas.paint_host(tmp, mem_dc, &view, &l_wx_fold, true);
+        canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, true);
         assert_eq!(
             canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
-            Some(SIDE_COLLAPSED)
+            Some(0)
         );
 
-        // 微信 -> 空态：恢复全不透明
+        // 微信 -> 空态：恢复全不透明且侧栏宽 VACANT_SIDE_W
+        assert_eq!(l_vac.side_px, VACANT_SIDE_W);
         view.active_id = None;
         view.active_item = None;
         canvas.paint_host(tmp, mem_dc, &view, &l_vac, false);
@@ -5496,4 +6204,24 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
         DeleteDC(mem_dc);
         DestroyWindow(tmp);
     }
+}
+
+#[test]
+fn rail_overlay_geometry_respects_safe_zones() {
+    for (kind, expect_w) in [(Kind::WeChat, 57.0f32), (Kind::Qq, 50.0f32)] {
+        let surf = rail_surface(kind, false);
+        for (h, count) in [(770.0, 2), (770.0, 4), (560.0, 2), (560.0, 8)] {
+            let r = compute_rail_overlay_dip_rect(h, kind, count, false);
+            assert_eq!(r[0], 0.0);
+            assert_eq!(r[2], expect_w);
+            assert!(r[1] >= surf.top_safe_dip, "top overlaps client icons: {r:?} (h={h}, n={count})");
+            assert!(
+                r[1] + r[3] <= h - surf.bot_reserve_dip + 0.01,
+                "bottom overlaps client icons: {r:?} (h={h}, n={count})"
+            );
+            assert!(r[3] >= 44.0, "rail height collapsed too small: {r:?}");
+        }
+    }
+    assert_eq!(kind_accent(Kind::WeChat), 0x07C160);
+    assert_eq!(kind_accent(Kind::Qq), 0x0099FF);
 }

@@ -149,7 +149,7 @@ unsafe fn fill_pane_bg(w: HWND, dc: HDC, r: &RECT) {
     let rgb = if PANE_DARK.load(Ordering::Relaxed) {
         0x141414
     } else {
-        0xF0F4FB
+        0xFAFAFA
     };
     let brush = CreateSolidBrush(ui::colorref(rgb));
     FillRect(dc, r, brush);
@@ -166,7 +166,7 @@ const EDGE_OVERLAY_CLASS: *const u16 = w!("FocusWindow.EdgeOverlay");
 const EDGE_BORDER_DIP: i32 = 6;
 const EDGE_CORNER_DIP: i32 = 12;
 
-// 嵌入区覆盖宿主上/右/下外边缘与右上、右下角；左侧是宿主侧栏，不设缩放条带。
+// 嵌入区铺满宿主客户区，覆盖四条 6 DIP 外边缘与四个 12 DIP 角落缩放热区。
 fn edge_resize_code(x: i32, y: i32, width: i32, height: i32, dpi: i32) -> Option<usize> {
     if x < 0 || y < 0 || x >= width || y >= height || width <= 0 || height <= 0 {
         return None;
@@ -175,27 +175,43 @@ fn edge_resize_code(x: i32, y: i32, width: i32, height: i32, dpi: i32) -> Option
     let corner = ui::scale(EDGE_CORNER_DIP, dpi).max(EDGE_CORNER_DIP);
     let top = y < border;
     let bottom = y >= height - border;
+    let left = x < border;
     let right = x >= width - border;
+    if top && x < corner {
+        return Some(HTTOPLEFT as usize);
+    }
     if top && x >= width - corner {
         return Some(HTTOPRIGHT as usize);
+    }
+    if bottom && x < corner {
+        return Some(HTBOTTOMLEFT as usize);
     }
     if bottom && x >= width - corner {
         return Some(HTBOTTOMRIGHT as usize);
     }
-    if right && y < corner {
-        return Some(HTTOPRIGHT as usize);
+    if left {
+        return Some(if y < corner {
+            HTTOPLEFT
+        } else if y >= height - corner {
+            HTBOTTOMLEFT
+        } else {
+            HTLEFT
+        } as usize);
     }
-    if right && y >= height - corner {
-        return Some(HTBOTTOMRIGHT as usize);
+    if right {
+        return Some(if y < corner {
+            HTTOPRIGHT
+        } else if y >= height - corner {
+            HTBOTTOMRIGHT
+        } else {
+            HTRIGHT
+        } as usize);
     }
     if top {
         return Some(HTTOP as usize);
     }
     if bottom {
         return Some(HTBOTTOM as usize);
-    }
-    if right {
-        return Some(HTRIGHT as usize);
     }
     None
 }
@@ -2339,7 +2355,7 @@ impl Client {
             }
             return;
         }
-        let inner = CreateRectRgn(0, border, cr.right - border, cr.bottom - border);
+        let inner = CreateRectRgn(border, border, cr.right - border, cr.bottom - border);
         if inner.is_null() || CombineRgn(outer, outer, inner, RGN_DIFF) == 0 {
             if !inner.is_null() {
                 DeleteObject(inner);
@@ -2785,19 +2801,23 @@ impl Avatar {
         total == 0 || colorful * 20 <= total
     }
 
-    pub fn circle(&self, dim: usize) -> Vec<u8> {
+    pub fn rounded_square(&self, dim: usize, radius_ratio: f32) -> Vec<u8> {
         let src_w = self.side;
         let src = &self.pixels;
         let side = src_w as f32 * 0.96;
         let inset = (src_w as f32 - side) * 0.5;
         let center = dim as f32 * 0.5;
-        let radius = center - 0.5;
+        let half = center - 0.5;
+        let r = (dim as f32 * radius_ratio).clamp(2.0, half);
+        let inner_half = (half - r).max(0.0);
         let mut out = vec![0u8; dim * dim * 4];
         let last = src_w as isize - 1;
         for y in 0..dim {
             for x in 0..dim {
-                let dist = (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center);
-                let mask = (radius - dist + 0.5).clamp(0.0, 1.0);
+                let qx = (x as f32 + 0.5 - center).abs() - inner_half;
+                let qy = (y as f32 + 0.5 - center).abs() - inner_half;
+                let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+                let mask = (0.5 - sdf).clamp(0.0, 1.0);
                 if mask <= 0.0 {
                     continue;
                 }
@@ -4103,8 +4123,12 @@ fn avatar_circle_extraction_fills_wechat_and_excludes_qq_status() {
     }
     // 传入带 2px 外边距的 40x40 按钮矩形 (12..52)
     let wx_out = extract_avatar(&wx_buf, w, h, 12, 12, 40, 40, Kind::WeChat)
-        .expect("wechat avatar should extract").circle(80);
-    // 检查内切圆边缘（r=37）不含导航栏灰底
+        .expect("wechat avatar should extract").rounded_square(80, 0.20);
+    // 圆角方形四角透明，直边中点与中心不透明，且边缘不含导航栏灰底
+    assert_eq!(wx_out[3], 0, "rounded-square top-left corner should be transparent");
+    assert_eq!(wx_out[(79 * 80 + 79) * 4 + 3], 0, "rounded-square bottom-right corner should be transparent");
+    assert_eq!(wx_out[(40 * 80 + 40) * 4 + 3], 255, "center should be opaque");
+    assert_eq!(wx_out[(40 * 80 + 1) * 4 + 3], 255, "left edge midpoint should be opaque");
     let mut nav_leaks = 0;
     for deg in (0..360).step_by(10) {
         let rad = (deg as f32).to_radians();
@@ -4115,7 +4139,7 @@ fn avatar_circle_extraction_fills_wechat_and_excludes_qq_status() {
             nav_leaks += 1;
         }
     }
-    assert_eq!(nav_leaks, 0, "wechat circular fill leaked nav background");
+    assert_eq!(nav_leaks, 0, "wechat rounded-square fill leaked nav background");
 
     // 2) 模拟 QQ 36x36 圆形头像（蓝紫渐变）+ 右下角纯亮绿在线状态点 (B=0,G=255,R=0)
     let mut qq_buf = vec![0u8; w * h * 4];
@@ -4146,7 +4170,7 @@ fn avatar_circle_extraction_fills_wechat_and_excludes_qq_status() {
         }
     }
     let qq_out = extract_avatar(&qq_buf, w, h, 12, 12, 36, 36, Kind::Qq)
-        .expect("qq avatar should extract").circle(80);
+        .expect("qq avatar should extract").rounded_square(80, 0.20);
     let green_status_pixels = qq_out
         .chunks_exact(4)
         .filter(|px| px[3] > 200 && px[1] > 200 && px[0] < 80 && px[2] < 80)
@@ -4183,7 +4207,7 @@ fn avatar_circle_extraction_fills_wechat_and_excludes_qq_status() {
     }
     let avatar = extract_avatar(&qq24, w24, h24, 68, 8, 24, 24, Kind::Qq)
         .expect("qq 24x24 avatar should extract");
-    let qq24_out = avatar.circle(40);
+    let qq24_out = avatar.rounded_square(40, 0.20);
     // 中心仍是源图中心，右侧细节未被旧的 76% 偏左裁剪框切掉。
     assert_eq!(qq24_out.len(), 40 * 40 * 4);
     assert!(qq24_out[(20 * 40 + 20) * 4 + 2].abs_diff(146) <= 1);
@@ -4852,18 +4876,61 @@ mod edge_tests {
             let (w, h) = (800, 600);
             let border = ui::scale(EDGE_BORDER_DIP, dpi).max(EDGE_BORDER_DIP);
             let corner = ui::scale(EDGE_CORNER_DIP, dpi).max(EDGE_CORNER_DIP);
-            // 无左侧条带、正文内部不拦截
-            assert_eq!(edge_resize_code(0, h / 2, w, h, dpi), None);
-            assert_eq!(edge_resize_code(2, h / 2, w, h, dpi), None);
+            // 正文内部不拦截
+            assert_eq!(edge_resize_code(border, h / 2, w, h, dpi), None);
             assert_eq!(edge_resize_code(w / 2, h / 2, w, h, dpi), None);
+            // 左侧条带与左上/左下角按 DPI 缩放
+            assert_eq!(
+                edge_resize_code(0, h / 2, w, h, dpi),
+                Some(HTLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(border - 1, h / 2, w, h, dpi),
+                Some(HTLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(0, 0, w, h, dpi),
+                Some(HTTOPLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(corner - 1, border - 1, w, h, dpi),
+                Some(HTTOPLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(corner, border - 1, w, h, dpi),
+                Some(HTTOP as usize)
+            );
+            assert_eq!(
+                edge_resize_code(border - 1, corner - 1, w, h, dpi),
+                Some(HTTOPLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(border - 1, corner, w, h, dpi),
+                Some(HTLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(corner - 1, h - border, w, h, dpi),
+                Some(HTBOTTOMLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(corner, h - border, w, h, dpi),
+                Some(HTBOTTOM as usize)
+            );
+            assert_eq!(
+                edge_resize_code(border - 1, h - corner, w, h, dpi),
+                Some(HTBOTTOMLEFT as usize)
+            );
+            assert_eq!(
+                edge_resize_code(border - 1, h - corner - 1, w, h, dpi),
+                Some(HTLEFT as usize)
+            );
             // 右侧条带按 DPI 缩放
             assert_eq!(
                 edge_resize_code(w - border, h / 2, w, h, dpi),
                 Some(HTRIGHT as usize)
             );
             assert_eq!(edge_resize_code(w - border - 1, h / 2, w, h, dpi), None);
-            // 顶部条带：嵌入区左上角是宿主顶部中间，不是宿主左上角
-            assert_eq!(edge_resize_code(0, 0, w, h, dpi), Some(HTTOP as usize));
+            // 顶部条带
             assert_eq!(
                 edge_resize_code(w / 2, border - 1, w, h, dpi),
                 Some(HTTOP as usize)
@@ -4996,7 +5063,7 @@ mod edge_tests {
             fill_pane_bg(wx_pane, dc, &rc);
             assert_eq!(sample_rgb(), 0x000000);
             fill_pane_bg(qq_pane, dc, &rc);
-            assert_eq!(sample_rgb(), 0xF0F4FB);
+            assert_eq!(sample_rgb(), 0xFAFAFA);
 
             // 2) 玻璃宿主开启 + 深色：微信仍刷纯黑，QQ 保持深色实体刷
             set_pane_theme(true);
@@ -5009,7 +5076,7 @@ mod edge_tests {
             set_pane_glass(false);
             set_pane_theme(false);
             fill_pane_bg(wx_pane, dc, &rc);
-            assert_eq!(sample_rgb(), 0xF0F4FB);
+            assert_eq!(sample_rgb(), 0xFAFAFA);
 
             set_pane_glass(prev_glass);
             set_pane_theme(prev_dark);
