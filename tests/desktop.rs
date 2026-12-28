@@ -4675,98 +4675,45 @@ fn qq_ime_focus_activation_and_unpark_order() {
 }
 
 #[test]
-fn stage7_updater_reattach_cleanup_and_settings_toggle() {
-    test_desktop("stage7-updater", |exe, mock, label| unsafe {
-        let wx1_proc = spawn(mock, "--exact mock_window", label);
-        let wx2_proc = spawn(mock, "--exact mock_window", label);
-        let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
-        let wx2 = find(&wx2_proc, w!("Qt51514QWindowIcon"));
-
-        let mut start = FILETIME::default();
-        assert_ne!(
-            GetProcessTimes(
-                wx1_proc.0.hProcess,
-                &mut start,
-                &mut FILETIME::default(),
-                &mut FILETIME::default(),
-                &mut FILETIME::default(),
-            ),
-            0
-        );
-        let wx1_start = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
-        let wx1_pid = wx1_proc.0.dwProcessId;
-
-        // 1) 模拟旧版 OneChat 正在退出，同目录残留 OneChat.exe.old，验证新版等待旧进程并仅重接 wx1。
+fn compact_settings_hide_client_tray_toggle() {
+    test_desktop("compact-settings", |exe, _, label| unsafe {
         let config = exe.with_extension("json");
-        let _ = fs::remove_file(&config);
-        let old_exe = {
-            let mut n = exe.file_name().unwrap().to_os_string();
-            n.push(".old");
-            exe.with_file_name(n)
-        };
-        fs::write(&old_exe, b"stale-old-exe").unwrap();
+        fs::write(&config, r#"{"auto_check_update": true, "hide_client_tray": true}"#).unwrap();
 
-        let prev_app = spawn(exe, "", label);
-        let prev_host = find(&prev_app, w!("OneChat.Host"));
-        wait_for("prev host ready", || IsWindowVisible(prev_host) != 0);
-        let prev_pid = prev_app.0.dwProcessId;
-
-        // 触发旧实例退出，并立刻拉起携带 --updated-from 与 --reattach（仅包含 wx1）的新实例。
-        PostMessageW(prev_host, WM_COMMAND, 202, 0);
-        let args = format!(
-            "--updated-from {prev_pid} --reattach {}:{wx1_pid}:{wx1_start}",
-            wx1 as usize
-        );
-        let new_app = spawn(exe, &args, label);
-        assert_eq!(WaitForSingleObject(prev_app.0.hProcess, 5000), WAIT_OBJECT_0);
-        let host = find(&new_app, w!("OneChat.Host"));
-        wait_for("new host ready with both clients", || {
-            IsWindowVisible(host) != 0 && list_count(host) == 2
-        });
-        wait_for("old exe cleaned up", || !old_exe.exists());
-        wait_for("wx1 strictly reattached", || GetAncestor(wx1, GA_ROOT) == host);
-        thread::sleep(Duration::from_millis(200));
-        assert!(
-            GetParent(wx2).is_null(),
-            "unrelated wx2 must stay detached after --reattach"
-        );
-
-        // 2) 打开 432x622 DIP 设置弹窗，切换「自动检查更新」开关并验证配置持久化。
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("OneChat.Host"));
         PostMessageW(host, WM_COMMAND, 104, 0);
-        let mut set_dlg = null_mut();
-        wait_for("stage7 settings dialog", || {
-            set_dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
-            !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
+        let mut dlg = null_mut();
+        wait_for("settings dialog visible", || {
+            dlg = FindWindowW(w!("OneChat.Settings"), w!("设置"));
+            !dlg.is_null() && IsWindowVisible(dlg) != 0
         });
-        let dpi = GetDpiForWindow(host).max(96) as i32;
+        let dpi = GetDpiForWindow(dlg).max(96) as i32;
         let px = |n: i32| (n * dpi + 48) / 96;
-        let sr = rect(set_dlg);
-        assert_eq!(sr.right - sr.left, px(432));
-        assert_eq!(sr.bottom - sr.top, px(622));
+        let bounds = rect(dlg);
+        assert_eq!(bounds.right - bounds.left, px(432));
+        assert_eq!(bounds.bottom - bounds.top, px(488));
 
-        let toggle_lp = (((px(288) as u16) as isize) << 16) | ((px(380) as u16) as isize);
-        send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
-        wait_for("auto_check_update saved false", || {
-            fs::read_to_string(&config)
-                .ok()
-                .is_some_and(|s| s.contains("\"auto_check_update\": false"))
-        });
-        send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
-        wait_for("auto_check_update saved true", || {
-            fs::read_to_string(&config)
-                .ok()
-                .is_some_and(|s| s.contains("\"auto_check_update\": true"))
-        });
-        send(set_dlg, WM_KEYDOWN, VK_ESCAPE as usize, 0);
-        wait_for("stage7 settings closed", || IsWindow(set_dlg) == 0);
+        let toggle_lp = ((px(288) as isize) << 16) | px(380) as isize;
+        for enabled in [false, true] {
+            send(dlg, WM_LBUTTONUP, 0, toggle_lp);
+            wait_for("hide_client_tray persisted", || {
+                fs::read(&config)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|settings| {
+                        settings["hide_client_tray"].as_bool() == Some(enabled)
+                            && settings.get("auto_check_update").is_none()
+                    })
+            });
+        }
+        let done_lp = ((px(449) as isize) << 16) | px(380) as isize;
+        send(dlg, WM_LBUTTONUP, 0, done_lp);
+        wait_for("settings dialog closed", || IsWindow(dlg) == 0);
 
         send(host, WM_COMMAND, 202, 0);
-        assert_eq!(WaitForSingleObject(new_app.0.hProcess, 4000), WAIT_OBJECT_0);
-        assert!(GetParent(wx1).is_null());
-        drop(wx1_proc);
-        drop(wx2_proc);
-        let _ = fs::remove_file(config);
-        println!("PASS: stage7 --updated-from wait & .old cleanup, strict --reattach triplet, auto_check_update toggle");
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        fs::remove_file(config).unwrap();
     });
 }
 
@@ -4885,55 +4832,12 @@ fn startup_auto_attach_policy_and_boundaries() {
             assert_eq!(WaitForSingleObject(p.0.hProcess, 4000), WAIT_OBJECT_0);
         }
 
-        // 4) 无配置（默认开启）下携带 --updated-from + --reattach：仅精确恢复 wx1，绝不吸取 wx2 与 q。
-        let _ = fs::remove_file(&config);
-        let mut start = FILETIME::default();
-        assert_ne!(
-            GetProcessTimes(
-                wx1_proc.0.hProcess,
-                &mut start,
-                &mut FILETIME::default(),
-                &mut FILETIME::default(),
-                &mut FILETIME::default(),
-            ),
-            0
-        );
-        let wx1_start = ((start.dwHighDateTime as u64) << 32) | start.dwLowDateTime as u64;
-        let wx1_pid = wx1_proc.0.dwProcessId;
-        let prev_app = spawn(exe, "", label);
-        let prev_host = find(&prev_app, w!("OneChat.Host"));
-        wait_for("prev host visible before simulated update", || {
-            IsWindowVisible(prev_host) != 0 && GetAncestor(wx1, GA_ROOT) == prev_host
-        });
-        let prev_pid = prev_app.0.dwProcessId;
-        PostMessageW(prev_host, WM_COMMAND, 202, 0);
-        let upd_args = format!(
-            "--updated-from {prev_pid} --reattach {}:{wx1_pid}:{wx1_start}",
-            wx1 as usize
-        );
-        let upd_app = spawn(exe, &upd_args, label);
-        assert_eq!(WaitForSingleObject(prev_app.0.hProcess, 5000), WAIT_OBJECT_0);
-        let upd_host = find(&upd_app, w!("OneChat.Host"));
-        wait_for("updated host reattaches wx1 only", || {
-            IsWindowVisible(upd_host) != 0
-                && list_count(upd_host) == 3
-                && GetAncestor(wx1, GA_ROOT) == upd_host
-        });
-        thread::sleep(Duration::from_millis(2200));
-        assert!(
-            GetParent(wx2).is_null() && GetParent(q).is_null(),
-            "updated restart must not auto-attach windows outside --reattach"
-        );
-        send(upd_host, WM_COMMAND, 202, 0);
-        assert_eq!(WaitForSingleObject(upd_app.0.hProcess, 4000), WAIT_OBJECT_0);
-        assert!(GetParent(wx1).is_null());
-
         drop(qq_proc);
         drop(wx1_proc);
         drop(wx2_proc);
         fs::remove_file(qq).unwrap();
         let _ = fs::remove_file(config);
-        println!("PASS: startup auto-attach default on (with QQ TSF), one-shot boundary, direct toggle, explicit false, and --updated-from isolation");
+        println!("PASS: startup auto-attach default on (with QQ TSF), one-shot boundary, direct toggle, and explicit false");
     });
 }
 

@@ -674,7 +674,6 @@ impl App {
             }
             keep
         });
-        let reattach = std::mem::take(&mut self.pending_reattach);
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
         let mut changed = self.clients.len() != n;
         let mut added = 0usize;
@@ -685,10 +684,7 @@ impl App {
             if let Some(name) = self.settings.note_for(&c) {
                 c.note = name;
             }
-            let exact_reattach = reattach
-                .iter()
-                .any(|t| t.matches(c.hwnd as usize, c.pid, c.start_time));
-            if exact_reattach || startup_auto_attach {
+            if startup_auto_attach {
                 let _ = c.attach(self.host);
             }
             self.clients.push(c);

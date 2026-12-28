@@ -1014,8 +1014,7 @@ pub(crate) unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isi
             | QUICK_SWITCH_ACCOUNT
             | WM_HOTKEY
             | client::PANE_CLICK
-            | client::PANE_INPUT
-            | updater::UPDATE_EVENT => {
+            | client::PANE_INPUT => {
                 PostMessageW(w, m, wp, lp);
                 Some(0)
             }

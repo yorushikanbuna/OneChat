@@ -656,14 +656,26 @@ pub fn palette(dark: bool) -> Palette {
     }
 }
 
-pub unsafe fn apply_rounded_window(w: HWND, dark: bool, _p: Palette) {
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    let dark_v = dark as i32;
-    DwmSetWindowAttribute(w, 20, (&dark_v as *const i32).cast(), 4);
-    let corner = 2i32; // DWMWCP_ROUND
-    DwmSetWindowAttribute(w, 33, (&corner as *const i32).cast(), 4);
-    let border = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE，禁止深色模式白边
-    DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
+pub unsafe fn apply_rounded_window(w: HWND, dark: bool, p: Palette) {
+    // 外轮廓和描边均交给 DWM，避免客户区描边与系统圆角分离。
+    let border = (!p.dark || p.high_contrast).then(|| colorref(p.divider));
+    apply_window_outline(w, dark, border);
+}
+
+unsafe fn apply_window_outline(w: HWND, dark: bool, border: Option<u32>) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    let dark_v = i32::from(dark);
+    let border = border.unwrap_or(DWMWA_COLOR_NONE);
+    for (attribute, value) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark_v as *const i32).cast()),
+        (DWMWA_WINDOW_CORNER_PREFERENCE, (&DWMWCP_ROUND as *const i32).cast()),
+        (DWMWA_BORDER_COLOR, (&border as *const u32).cast()),
+    ] {
+        DwmSetWindowAttribute(w, attribute as u32, value, 4);
+    }
 }
 
 pub unsafe fn apply_flat_overlay_window(w: HWND, dark: bool) {
@@ -726,7 +738,6 @@ pub struct HostView {
     pub text_alpha: f32,
     #[allow(dead_code)]
     pub reduced_motion: bool,
-    pub update_available: bool,
     pub qq_classic_count: usize,
 }
 

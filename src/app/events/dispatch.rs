@@ -463,18 +463,6 @@ impl App {
                 self.refit_embedded();
                 self.hide_qq_tabs();
             }
-            WM_TIMER if wp == UPDATE_DELAY_TIMER => {
-                KillTimer(w, UPDATE_DELAY_TIMER);
-                if self.settings.auto_check_update {
-                    self.start_update_check(false);
-                }
-            }
-            WM_TIMER if wp == UPDATE_PERIOD_TIMER => {
-                if self.settings.auto_check_update {
-                    self.start_update_check(false);
-                }
-            }
-            updater::UPDATE_EVENT => self.handle_update_events(),
             WM_TIMER if wp == notify::PULSE => {
                 self.pulse.tick();
                 let bits = self.pulse.state_bits() | ((self.total_unread() as isize) << 8);

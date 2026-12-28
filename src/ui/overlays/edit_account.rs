@@ -126,12 +126,9 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
         return;
     }
     let scale_dip = 96.0 / dpi as f32;
-    let (cw, ch) = (r.right as f32 * scale_dip, r.bottom as f32 * scale_dip);
+    let cw = r.right as f32 * scale_dip;
     let p = palette(st.dark);
     st.canvas.clear(p.paper);
-    if !p.dark || p.high_contrast {
-        st.canvas.stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 16.0, 1.0, p.divider);
-    }
     st.canvas.text("修改备注与标识", [24.0, 20.0, 290.0, 28.0], F_HEAD, p.ink);
     if st.hover == 1 {
         st.canvas.fill([352.0, 18.0, 32.0, 32.0], 16.0, p.hover);

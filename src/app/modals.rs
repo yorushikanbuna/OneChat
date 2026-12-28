@@ -12,6 +12,19 @@ impl App {
         PostMessageW(self.host, MODAL_TRIGGER, 0, 0);
     }
 
+    pub(super) unsafe fn settings_snap(&self, status: Option<String>) -> dialogs::SettingsSnap {
+        dialogs::SettingsSnap {
+            theme: self.settings.theme,
+            dark: self.dark,
+            autostart: desktop::autostart(),
+            boss_key_enabled: self.settings.boss_key_enabled,
+            boss_key_conflict: self.boss_key_conflict,
+            auto_attach: self.settings.auto_attach_enabled(),
+            hide_client_tray: self.settings.hide_client_tray,
+            status,
+        }
+    }
+
     fn manage_rows(&self) -> Vec<dialogs::ManageRow> {
         self.clients
             .iter()
@@ -167,12 +180,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                 }
                             }
                         }
-                        dialogs::SettingsAction::FixAutostart => {
-                            status_msg = Some(match desktop::fix_autostart_issue() {
-                                Ok(()) => "已修复开机启动项".to_owned(),
-                                Err(e) => format!("无法修复开机启动项（{e}）"),
-                            });
-                        }
                         dialogs::SettingsAction::ToggleBossKey => {
                             APP.with(|cell| {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
@@ -196,18 +203,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                 }
                             });
                         }
-                        dialogs::SettingsAction::ToggleAutoCheckUpdate => {
-                            APP.with(|cell| {
-                                if let Ok(mut s) = cell.try_borrow_mut() {
-                                    if let Some(app) = s.as_mut() {
-                                        app.settings.auto_check_update =
-                                            !app.settings.auto_check_update;
-                                        app.sync_update_timers(false);
-                                        app.save();
-                                    }
-                                }
-                            });
-                        }
                         dialogs::SettingsAction::ToggleHideClientTray => {
                             APP.with(|cell| {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
@@ -224,42 +219,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                 }
                             });
                         }
-                        dialogs::SettingsAction::CheckUpdate => {
-                            APP.with(|cell| {
-                                if let Ok(mut s) = cell.try_borrow_mut() {
-                                    if let Some(app) = s.as_mut() {
-                                        app.start_update_check(true);
-                                    }
-                                }
-                            });
-                        }
-                        dialogs::SettingsAction::StartUpdate => {
-                            APP.with(|cell| {
-                                if let Ok(mut s) = cell.try_borrow_mut() {
-                                    if let Some(app) = s.as_mut() {
-                                        app.start_update_download();
-                                    }
-                                }
-                            });
-                        }
-                        dialogs::SettingsAction::CancelUpdate => {
-                            APP.with(|cell| {
-                                if let Ok(mut s) = cell.try_borrow_mut() {
-                                    if let Some(app) = s.as_mut() {
-                                        app.cancel_update_download();
-                                    }
-                                }
-                            });
-                        }
-                        dialogs::SettingsAction::OpenReleasePage => {
-                            let url = APP.with(|cell| {
-                                cell.try_borrow()
-                                    .ok()
-                                    .and_then(|s| s.as_ref().map(|a| a.current_release_url()))
-                                    .unwrap_or_else(|| updater::DEFAULT_RELEASE_PAGE.to_owned())
-                            });
-                            updater::open_release_page(dlg, &url);
-                        }
                         _ => {}
                     }
                     APP.with(|cell| {
@@ -272,14 +231,10 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                             theme,
                             dark,
                             autostart: desktop::autostart(),
-                            autostart_issue: desktop::check_autostart_issue(),
                             boss_key_enabled: true,
                             boss_key_conflict: false,
                             auto_attach: true,
-                            auto_check_update: true,
                             hide_client_tray: true,
-                            current_version: updater::CURRENT_VERSION.to_owned(),
-                            update: updater::UpdateView::Idle,
                             status: status_msg,
                         }
                     })
@@ -695,9 +650,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 app.keep_rail_during_modal = false;
                 client::set_pane_modal_open(false);
                 app.sync_rail_overlay();
-                if app.pending_apply.is_some() {
-                    app.apply_staged_update();
-                } else if do_exit {
+                if do_exit {
                     app.command(desktop::EXIT, 0);
                 } else if let Some(next_modal) = followup {
                     app.queue_modal(next_modal);

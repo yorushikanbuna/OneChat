@@ -129,7 +129,7 @@ impl Scrim {
         }
         SetLayeredWindowAttributes(hwnd, 0, scrim_alpha(dark), LWA_ALPHA);
         if !zoomed {
-            apply_rounded_window(hwnd, dark, palette(dark));
+            apply_window_outline(hwnd, dark, None);
         }
         let mut state = Box::new(ScrimState {
             dlg,
@@ -266,14 +266,9 @@ unsafe fn paint_popover(w: HWND, dc: HDC, st: &mut PopoverState) {
         return;
     }
     let scale_dip = 96.0 / dpi as f32;
-    let (cw, ch) = (r.right as f32 * scale_dip, r.bottom as f32 * scale_dip);
+    let cw = r.right as f32 * scale_dip;
     let p = palette(st.dark);
     st.canvas.clear(p.paper);
-    if p.high_contrast {
-        st.canvas.stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.5, p.divider);
-    } else if !p.dark {
-        st.canvas.stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.0, p.divider);
-    }
     let mut y = 6.0;
     for (i, row) in st.rows.iter().enumerate() {
         let h = row.height();
@@ -582,12 +577,9 @@ unsafe fn paint_hover_card(w: HWND, dc: HDC, st: &mut HoverCardData) {
     let dpi = GetDpiForWindow(w).max(96);
     if st.canvas.begin(dc, r, dpi) {
         let s = 96.0 / dpi as f32;
-        let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+        let cw = r.right as f32 * s;
         let p = palette(st.dark);
         st.canvas.clear(p.paper);
-        if !p.dark || p.high_contrast {
-            st.canvas.stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.0, p.divider);
-        }
         st.canvas.text(&st.title, [14.0, 10.0, (cw - 28.0).max(0.0), 22.0], F_ACC, p.ink);
         st.canvas.text(&st.subtitle, [14.0, 32.0, (cw - 28.0).max(0.0), 20.0], F_SUB, p.minor);
         st.canvas.finish(w);

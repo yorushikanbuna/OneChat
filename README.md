@@ -27,7 +27,7 @@ Windows 11 x64 原生微信 & QQ 多账号聚合窗口管理器 · 零外框透�
 - **QQ NT 效率模式兼容与视觉稳定性**：
   - 适配 QQ NT「效率模式」PMv1 混合 DPI 容器与 `4 DIP` 内边距；只在首次接入尚未完成顶层激活或从离屏恢复时执行顶层激活，并用幕布遮住迁移过程。普通焦点切换走正常焦点消息。
   - 嵌入客户端前台且无弹出菜单/对话框时自动拦截误按 `Esc`，避免微信/QQ 意外隐藏。
-- **单 EXE 绿色便携与安全退出**：静态链接 CRT，零 .NET / WebView 第三方运行时依赖；配置保存在 `%APPDATA%\OneChat\OneChat.json`。支持启动时自动接入、拖拽排序、备注与头像标识（账号头像 / 备注首字 6 色 / 本地头像）、窗口管理（按 PID 查看、逐个弹出/接入/定位）、异常退出时尽力恢复托盘图标与窗口样式，以及可选 GitHub Releases 更新检查（默认关闭，仅面向本仓库 `yorushikanbuna/OneChat`）。
+- **单 EXE 绿色便携与安全退出**：静态链接 CRT，零 .NET / WebView 第三方运行时依赖；配置保存在 `%APPDATA%\OneChat\OneChat.json`。支持启动时自动接入、拖拽排序、备注与头像标识（账号头像 / 备注首字 6 色 / 本地头像）、窗口管理（按 PID 查看、逐个弹出/接入/定位）、异常退出时尽力恢复托盘图标与窗口样式。
 
 ## 快速上手
 
@@ -42,7 +42,7 @@ Windows 11 x64 原生微信 & QQ 多账号聚合窗口管理器 · 零外框透�
 
 - **不读取聊天正文**：绝不读取右侧聊天区历史记录，不注入或读取微信/QQ 进程内存，不访问本地聊天数据库。
 - **纯内存处理**：账号头像与微信 4.x 未读预览（窄条数字红标定位 + Windows 离线 OCR）均只在内存中完成，绝不向磁盘写入任何截图或识别结果。
-- **最小权限与无遥测**：以普通权限（`asInvoker`）运行；默认关闭自动检查更新（手动触发或开启后仅通过 Windows 原生 WinHTTP 请求 `https://github.com/yorushikanbuna/OneChat` Releases，`User-Agent` 仅为 `OneChat/<version>`），不上传任何账号、备注或消息数据。
+- **最小权限与无遥测**：以普通权限（`asInvoker`）运行，不上传任何账号、备注或消息数据。
 
 ## 快捷键速查
 
@@ -83,7 +83,7 @@ cargo build --release
 ## 配置与环境变量
 
 - **配置文件**：`%APPDATA%\OneChat\OneChat.json`（若 `APPDATA` 环境变量为空则退回 EXE 同目录 `OneChat.json`；若同目录存在便携版 `OneChat.json` 且 AppData 尚无配置，首次启动会单向复制迁移并保留原文件）。
-- **开机自启**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OneChat`（附带 `--startup` 参数），若设置页检测到旧的 `FocusWindow` 启动项或已移动的 OneChat 路径，可点击「一键修复」迁移到当前 EXE。
+- **开机自启**：写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OneChat`（附带 `--startup` 参数）。
 - **调试环境变量**：
   - `ONECHAT_DISABLE_DCOMP=1`：禁用 DirectComposition 路径，回退至 `DCRenderTarget`。
   - `ONECHAT_TEST_FRAMES=<dir>`：运行隔离桌面集成测试 `tests/desktop.rs` 时导出调试帧截图。

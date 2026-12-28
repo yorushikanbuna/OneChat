@@ -3,7 +3,6 @@ mod lifecycle;
 mod modals;
 mod qq_pulse;
 mod tray_badge;
-mod updates;
 
 #[cfg(test)]
 mod tests;
@@ -11,7 +10,6 @@ mod tests;
 use self::modals::run_pending_modal;
 use self::qq_pulse::{QQ_CURTAIN_TIMER, QQ_PULSE_TIMER, RAIL_REVEAL_DELAY_MS, RAIL_REVEAL_TIMER};
 use self::tray_badge::{BADGE_TIMER, FAST_BADGE_TIMER};
-use self::updates::{UPDATE_DELAY_TIMER, UPDATE_PERIOD_TIMER};
 use super::*;
 
 pub(super) use self::events::winproc;
@@ -69,27 +67,6 @@ enum PendingModal {
     RenameAccount(u64),
     AccountMenu(u64, Option<RECT>),
     RailMoreMenu(RECT),
-}
-
-enum UpdateState {
-    Idle,
-    Checking {
-        manual: bool,
-        had_available: bool,
-    },
-    UpToDate,
-    Available(updater::ReleaseInfo),
-    Downloading {
-        info: updater::ReleaseInfo,
-        downloaded: u64,
-        total: u64,
-    },
-    Applying(updater::ReleaseInfo),
-    Error {
-        message: String,
-        release_url: String,
-        retry_info: Option<updater::ReleaseInfo>,
-    },
 }
 
 pub(super) struct Render {
@@ -190,7 +167,6 @@ pub(super) struct App {
     native_click: notify::NativeClick,
     tray_flash: notify::TrayFlash,
     native_tray: notify::NativeTrayHider,
-    pub(super) startup: bool,
     startup_auto_attach: bool,
     shell: u32,
     taskbar: u32,
@@ -207,16 +183,7 @@ pub(super) struct App {
     fit_retries: u8,
     deferred_work: Option<DeferredWork>,
     resizing: bool,
-    pending_reattach: Vec<updater::ReattachTarget>,
     pending_close_toast: Option<String>,
-    update_tx: std::sync::mpsc::Sender<updater::WorkerEvent>,
-    update_rx: std::sync::mpsc::Receiver<updater::WorkerEvent>,
-    update_state: UpdateState,
-    update_etag: Option<String>,
-    last_available: Option<updater::ReleaseInfo>,
-    download_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    pending_apply: Option<(updater::ReleaseInfo, std::path::PathBuf)>,
-    updating: bool,
 }
 
 thread_local! {
@@ -231,7 +198,7 @@ impl App {
         host: HWND,
         mut canvas: ui::Canvas,
         settings: Settings,
-        startup_args: updater::StartupArgs,
+        startup: bool,
     ) -> Self {
         let dark = settings.dark();
         client::set_pane_theme(dark);
@@ -244,11 +211,9 @@ impl App {
         let taskbar_badge = notify::TaskbarBadge::new();
         let (sampler, badge_rx) = badge::worker(host);
         let (account_tx, account_rx) = client::account_worker(host);
-        let (update_tx, update_rx) = std::sync::mpsc::channel();
         let tray_flash = notify::TrayFlash::start(host);
         let (tray, tray_v4) = desktop::tray_add(host, &[], pulse.icon());
-        let hidden_startup =
-            startup_args.startup && tray && startup_args.updated_from.is_none();
+        let hidden_startup = startup && tray;
         let startup_auto_attach = hidden_startup && settings.auto_attach_enabled();
         Self {
             host,
@@ -301,7 +266,6 @@ impl App {
             native_click: notify::NativeClick::default(),
             tray_flash,
             native_tray: notify::NativeTrayHider::new(),
-            startup: startup_args.startup,
             startup_auto_attach,
             shell: {
                 let s = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -322,16 +286,7 @@ impl App {
             fit_retries: 0,
             deferred_work: None,
             resizing: false,
-            pending_reattach: startup_args.reattach,
             pending_close_toast: None,
-            update_tx,
-            update_rx,
-            update_state: UpdateState::Idle,
-            update_etag: None,
-            last_available: None,
-            download_cancel: None,
-            pending_apply: None,
-            updating: false,
         }
     }
 
@@ -636,7 +591,6 @@ impl App {
             &visible_items,
             self.active_id,
             self.only_unread,
-            self.has_available_update(),
         );
     }
 
@@ -671,7 +625,6 @@ impl App {
             tile_scales: self.tile_scales.clone(),
             text_alpha: self.text_alpha,
             reduced_motion: ui::reduced_motion(),
-            update_available: self.has_available_update(),
             qq_classic_count: self.qq_classic_count,
         };
         let active_idx = self.active_index().map_or(-1, |i| i as isize);

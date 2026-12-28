@@ -31,7 +31,6 @@ mod dialogs;
 mod emergency;
 mod notify;
 mod ui;
-mod updater;
 
 use app::{winproc, App, APP, RENDER};
 use client::{Client, Kind};
@@ -393,13 +392,7 @@ impl Drop for InstanceMutex {
 }
 
 unsafe fn run() {
-    let startup_args = updater::parse_startup_args(std::env::args());
-    // 原地更新启动的新进程需要等旧进程释放单实例互斥体。
-    if let Some(old_pid) = startup_args.updated_from {
-        if let Ok(exe) = std::env::current_exe() {
-            updater::wait_old_process_and_cleanup(old_pid, &exe);
-        }
-    }
+    let startup = std::env::args_os().skip(1).any(|arg| arg == "--startup");
     let handle = windows_sys::Win32::System::Threading::CreateMutexW(
         null(),
         0,
@@ -436,11 +429,6 @@ unsafe fn run() {
         None,
         windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
     );
-    if startup_args.updated_from.is_none() {
-        if let Ok(exe) = std::env::current_exe() {
-            updater::cleanup_old_exe_with_retry(&exe, 1, Duration::ZERO);
-        }
-    }
     let Ok(mut canvas) = ui::Canvas::new() else {
         alert(null_mut(), "Direct2D 初始化失败。");
         return;
@@ -501,12 +489,10 @@ unsafe fn run() {
     );
     canvas.enable_dcomp_for_host(host);
     let maximized = settings.maximized;
-    let is_updated = startup_args.updated_from.is_some();
-    let mut app = App::new(host, canvas, settings, startup_args);
-    let hidden = app.startup && app.tray && !is_updated;
+    let mut app = App::new(host, canvas, settings, startup);
+    let hidden = startup && app.tray;
     app.scan();
     app.layout();
-    app.sync_update_timers(true);
     app.sync_boss_key();
     app.sync_badge_timer(!hidden, false, false);
     APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -536,25 +522,23 @@ unsafe fn run() {
     if !hidden {
         ShowWindow(host, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOW });
         SetFocus(host);
-        if !is_updated {
-            APP.with(|cell| {
-                if let Ok(mut s) = cell.try_borrow_mut() {
-                    if let Some(app) = s.as_mut() {
-                        if app.settings.auto_attach_enabled() {
-                            let ids: Vec<u64> = app
-                                .clients
-                                .iter()
-                                .filter(|c| c.embedded.is_none())
-                                .map(|c| c.id)
-                                .collect();
-                            if !ids.is_empty() {
-                                app.dock_ids(&ids);
-                            }
+        APP.with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if let Some(app) = s.as_mut() {
+                    if app.settings.auto_attach_enabled() {
+                        let ids: Vec<u64> = app
+                            .clients
+                            .iter()
+                            .filter(|c| c.embedded.is_none())
+                            .map(|c| c.id)
+                            .collect();
+                        if !ids.is_empty() {
+                            app.dock_ids(&ids);
                         }
                     }
                 }
-            });
-        }
+            }
+        });
     }
     let keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_guard_hook), null_mut(), 0);
     let mut msg = MSG::default();

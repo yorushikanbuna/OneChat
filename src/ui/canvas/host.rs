@@ -496,12 +496,6 @@ impl Canvas {
                 Hit::Settings => self.draw_settings_icon(icx, icy, icon_rgb),
                 _ => {}
             }
-            if hit == Hit::Settings && v.update_available {
-                let (dx, dy) = (btn[0] + btn[2] - 7.0, btn[1] + 7.0);
-                let ring = if hovered { p.rail_hover } else { p.rail };
-                self.dot(dx, dy, 4.2, ring);
-                self.dot(dx, dy, 2.8, p.badge);
-            }
             if v.keyboard_focus && v.focus == hit {
                 self.stroke([btn[0] + 1.0, btn[1] + 1.0, btn[2] - 2.0, btn[3] - 2.0], 5.0, 1.5, p.focus);
             }

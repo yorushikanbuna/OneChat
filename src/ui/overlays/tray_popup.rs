@@ -159,16 +159,9 @@ unsafe fn paint_tray_popup(w: HWND, dc: HDC, st: &mut TrayPopupData) {
         return;
     }
     let s = 96.0 / dpi as f32;
-    let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+    let cw = r.right as f32 * s;
     let p = palette(st.dark);
     st.canvas.clear(p.paper);
-    if p.high_contrast {
-        st.canvas
-            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.5, p.divider);
-    } else if !p.dark {
-        st.canvas
-            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 14.0, 1.0, p.divider);
-    }
 
     let head_title = format!("未读消息 · {}", st.items.len());
     st.canvas

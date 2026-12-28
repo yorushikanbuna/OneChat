@@ -20,14 +20,10 @@ pub struct SettingsSnap {
     pub theme: usize,
     pub dark: bool,
     pub autostart: bool,
-    pub autostart_issue: Option<desktop::AutostartIssue>,
     pub boss_key_enabled: bool,
     pub boss_key_conflict: bool,
     pub auto_attach: bool,
-    pub auto_check_update: bool,
     pub hide_client_tray: bool,
-    pub current_version: String,
-    pub update: updater::UpdateView,
     pub status: Option<String>,
 }
 
@@ -35,15 +31,9 @@ pub enum SettingsAction {
     Refresh,
     SetTheme(usize),
     ToggleAutostart,
-    FixAutostart,
     ToggleBossKey,
     ToggleAutoAttach,
-    ToggleAutoCheckUpdate,
     ToggleHideClientTray,
-    CheckUpdate,
-    StartUpdate,
-    CancelUpdate,
-    OpenReleasePage,
     OpenManage,
     OpenShortcuts,
     RequestExit,
@@ -100,13 +90,9 @@ unsafe fn paint_confirm(w: HWND, dc: HDC, st: &mut ConfirmState) {
         return;
     }
     let s = 96.0 / dpi as f32;
-    let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+    let cw = r.right as f32 * s;
     let p = palette(st.dark);
     st.canvas.clear(p.paper);
-    if !p.dark || p.high_contrast {
-        st.canvas
-            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 16.0, 1.0, p.divider);
-    }
     st.canvas.text(&st.title, [24.0, 20.0, 316.0, 28.0], F_HEAD, p.ink);
     if st.hover == 1 {
         st.canvas.fill([352.0, 18.0, 32.0, 32.0], 16.0, p.hover);
@@ -337,23 +323,13 @@ const SETTINGS_WIDTH: i32 = 432;
 const SETTINGS_SWITCH_TOP: f32 = 168.0;
 const SETTINGS_SWITCH_HEIGHT: f32 = 48.0;
 
-struct SettingsLayout {
-    height: i32,
-    footer_top: f32,
-    repair_button: Option<[f32; 4]>,
-}
+const SETTINGS_HEIGHT: i32 = 488;
+const SETTINGS_SWITCH_COUNT: usize = 4;
+const SETTINGS_LINKS_TOP: f32 = 370.0;
+const SETTINGS_STATUS_TOP: f32 = 406.0;
+const SETTINGS_FOOTER_TOP: f32 = 430.0;
 
-fn settings_layout(has_autostart_issue: bool) -> SettingsLayout {
-    let extra = if has_autostart_issue { 36 } else { 0 };
-    SettingsLayout {
-        height: 622 + extra,
-        footer_top: 564.0 + extra as f32,
-        repair_button: has_autostart_issue.then_some([324.0, 558.0, 84.0, 30.0]),
-    }
-}
-
-fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
-    let layout = settings_layout(snap.autostart_issue.is_some());
+fn settings_hit(dx: f32, dy: f32) -> i32 {
     if (380.0..=412.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
         return 1;
     }
@@ -368,50 +344,12 @@ fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
             return 12;
         }
     }
-    if (SETTINGS_SWITCH_TOP..SETTINGS_SWITCH_TOP + SETTINGS_SWITCH_HEIGHT * 5.0).contains(&dy)
+    if (SETTINGS_SWITCH_TOP..SETTINGS_SWITCH_TOP + SETTINGS_SWITCH_HEIGHT * SETTINGS_SWITCH_COUNT as f32).contains(&dy)
         && (24.0..=408.0).contains(&dx)
     {
         return 21 + ((dy - SETTINGS_SWITCH_TOP) / SETTINGS_SWITCH_HEIGHT) as i32;
     }
-    if let Some([x, y, w, h]) = layout.repair_button {
-        if (x..=x + w).contains(&dx) && (y..=y + h).contains(&dy) {
-            return 26;
-        }
-    }
-    if (416.0..=444.0).contains(&dy) {
-        match &snap.update {
-            updater::UpdateView::Idle | updater::UpdateView::UpToDate => {
-                if (312.0..=396.0).contains(&dx) {
-                    return 40;
-                }
-            }
-            updater::UpdateView::Available { .. } => {
-                if (242.0..=298.0).contains(&dx) {
-                    return 43;
-                }
-                if (304.0..=396.0).contains(&dx) {
-                    return 41;
-                }
-            }
-            updater::UpdateView::Downloading { .. } => {
-                if (332.0..=396.0).contains(&dx) {
-                    return 42;
-                }
-            }
-            updater::UpdateView::Error {
-                can_retry_download, ..
-            } => {
-                if (242.0..=298.0).contains(&dx) {
-                    return 43;
-                }
-                if (308.0..=396.0).contains(&dx) {
-                    return if *can_retry_download { 41 } else { 40 };
-                }
-            }
-            updater::UpdateView::Checking | updater::UpdateView::Applying { .. } => {}
-        }
-    }
-    if (498.0..=530.0).contains(&dy) {
+    if (SETTINGS_LINKS_TOP..=SETTINGS_LINKS_TOP + 32.0).contains(&dy) {
         if (24.0..=112.0).contains(&dx) {
             return 30;
         }
@@ -419,7 +357,7 @@ fn settings_hit(snap: &SettingsSnap, dx: f32, dy: f32) -> i32 {
             return 31;
         }
     }
-    if (layout.footer_top..=layout.footer_top + 38.0).contains(&dy) {
+    if (SETTINGS_FOOTER_TOP..=SETTINGS_FOOTER_TOP + 38.0).contains(&dy) {
         if (24.0..=110.0).contains(&dx) {
             return 3;
         }
@@ -437,13 +375,9 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         return;
     }
     let s = 96.0 / dpi as f32;
-    let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+    let cw = r.right as f32 * s;
     let p = palette(st.snap.dark);
     st.canvas.clear(p.paper);
-    if !p.dark || p.high_contrast {
-        st.canvas
-            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 18.0, 1.0, p.divider);
-    }
     st.canvas.text("设置", [24.0, 20.0, 240.0, 28.0], F_HEAD, p.ink);
     if st.hover == 1 {
         st.canvas.fill([380.0, 18.0, 32.0, 32.0], 16.0, p.hover);
@@ -484,7 +418,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         st.canvas.text(label, [x + 4.0, 124.0, 114.0, 22.0], F_SUB_C, fg);
     }
 
-    let switches = [
+    let switches: [(&str, &str, bool); SETTINGS_SWITCH_COUNT] = [
         (
             "开机自动启动",
             "登录 Windows 时在后台启动 OneChat",
@@ -494,11 +428,6 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             "启动时自动接入候选窗口",
             "打开或开机自启时一次性接入已有微信和 QQ",
             st.snap.auto_attach,
-        ),
-        (
-            "自动检查更新",
-            "启动后静默检查并每 6 小时自动检测新版本",
-            st.snap.auto_check_update,
         ),
         (
             "隐藏已接入应用托盘图标",
@@ -525,7 +454,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         st.canvas
             .text(title, [24.0, title_y, 326.0, 22.0], F_MENU, p.ink);
         if !desc.is_empty() {
-            let color = if i == 4 { p.danger } else { p.minor };
+            let color = if i == 3 { p.danger } else { p.minor };
             st.canvas
                 .text(desc, [24.0, y + 24.0, 326.0, 18.0], F_SUB, color);
         }
@@ -537,167 +466,37 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         );
     }
 
-    // 版本与原地更新区块
-    let card = [24.0, 410.0, cw - 48.0, 78.0];
-    st.canvas.fill(card, 14.0, p.muted);
-    if !p.dark || p.high_contrast {
-        st.canvas.stroke(
-            [card[0] + 0.5, card[1] + 0.5, card[2] - 1.0, card[3] - 1.0],
-            13.5,
-            1.0,
-            p.divider,
-        );
-    }
-    let ver_title = format!("OneChat v{}", st.snap.current_version);
-    st.canvas.text(&ver_title, [36.0, 419.0, 198.0, 22.0], F_MENU, p.ink);
-
-    match &st.snap.update {
-        updater::UpdateView::Idle => {
-            st.canvas.fill(
-                [312.0, 416.0, 84.0, 28.0],
-                14.0,
-                if st.hover == 40 { p.hover } else { p.paper },
-            );
-            st.canvas.text("检查更新", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.ink);
-            st.canvas.text(
-                "仅请求 GitHub Releases，不上传用户数据。",
-                [36.0, 449.0, 360.0, 20.0],
-                F_SUB,
-                p.minor,
-            );
-        }
-        updater::UpdateView::Checking => {
-            st.canvas.text("检查中…", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.minor);
-            st.canvas.text(
-                "正在检查更新…",
-                [36.0, 449.0, 360.0, 20.0],
-                F_SUB,
-                p.minor,
-            );
-        }
-        updater::UpdateView::UpToDate => {
-            st.canvas.fill(
-                [312.0, 416.0, 84.0, 28.0],
-                14.0,
-                if st.hover == 40 { p.hover } else { p.paper },
-            );
-            st.canvas.text("检查更新", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.ink);
-            st.canvas.text(
-                "当前已是最新版本",
-                [36.0, 449.0, 360.0, 20.0],
-                F_SUB,
-                p.accent,
-            );
-        }
-        updater::UpdateView::Available { version, .. } => {
-            if st.hover == 43 {
-                st.canvas.fill([242.0, 416.0, 56.0, 28.0], 12.0, p.hover);
-            }
-            st.canvas.text("发布页", [242.0, 416.0, 56.0, 28.0], F_SUB_C, p.accent);
-            st.canvas.fill(
-                [304.0, 416.0, 92.0, 28.0],
-                14.0,
-                if st.hover == 41 { p.indicator } else { p.accent },
-            );
-            st.canvas
-                .text("立即更新", [304.0, 416.0, 92.0, 28.0], F_SUB_C, p.on_accent);
-            let msg = format!("发现新版本 v{version}，支持原地更新并自动恢复窗口");
-            st.canvas.text(&msg, [36.0, 449.0, 360.0, 20.0], F_SUB, p.accent);
-        }
-        updater::UpdateView::Downloading {
-            version,
-            downloaded,
-            total,
-        } => {
-            st.canvas.fill(
-                [332.0, 416.0, 64.0, 28.0],
-                14.0,
-                if st.hover == 42 { p.hover } else { p.paper },
-            );
-            st.canvas.text("取消", [332.0, 416.0, 64.0, 28.0], F_SUB_C, p.ink);
-            let d_mb = *downloaded as f64 / (1024.0 * 1024.0);
-            let (msg, frac) = if *total > 0 {
-                let t_mb = *total as f64 / (1024.0 * 1024.0);
-                let ratio = (*downloaded as f32 / *total as f32).clamp(0.0, 1.0);
-                let pct = (ratio * 100.0).round() as u32;
-                (
-                    format!("正在下载 v{version} · {pct}% ({d_mb:.1} / {t_mb:.1} MB)"),
-                    ratio,
-                )
-            } else {
-                (format!("正在下载 v{version} · {d_mb:.1} MB"), 0.25)
-            };
-            st.canvas.text(&msg, [36.0, 446.0, 360.0, 18.0], F_SUB, p.minor);
-            st.canvas.fill([36.0, 471.0, 360.0, 6.0], 3.0, p.divider);
-            let fill_w = (360.0 * frac).max(6.0).min(360.0);
-            st.canvas.fill([36.0, 471.0, fill_w, 6.0], 3.0, p.accent);
-        }
-        updater::UpdateView::Applying { version } => {
-            st.canvas.text("重启中…", [312.0, 416.0, 84.0, 28.0], F_SUB_C, p.accent);
-            let msg = format!("v{version} 校验通过，正在安全恢复窗口并重启…");
-            st.canvas.text(&msg, [36.0, 449.0, 360.0, 20.0], F_SUB, p.accent);
-        }
-        updater::UpdateView::Error { message, .. } => {
-            if st.hover == 43 {
-                st.canvas.fill([242.0, 416.0, 56.0, 28.0], 12.0, p.hover);
-            }
-            st.canvas.text("下载页", [242.0, 416.0, 56.0, 28.0], F_SUB_C, p.accent);
-            st.canvas.fill(
-                [308.0, 416.0, 88.0, 28.0],
-                14.0,
-                if st.hover == 40 || st.hover == 41 { p.hover } else { p.paper },
-            );
-            st.canvas.text("重试", [308.0, 416.0, 88.0, 28.0], F_SUB_C, p.ink);
-            st.canvas.text(message, [36.0, 449.0, 360.0, 24.0], F_SUB, p.danger);
-        }
-    }
-
     for (hit, x, w_, label) in [(30, 24.0, 88.0, "窗口管理"), (31, 156.0, 80.0, "快捷键")] {
         if st.hover == hit {
-            st.canvas.fill([x - 8.0, 498.0, w_ + 16.0, 32.0], 14.0, p.hover);
+            st.canvas.fill([x - 8.0, SETTINGS_LINKS_TOP, w_ + 16.0, 32.0], 14.0, p.hover);
         }
-        st.canvas.text(label, [x, 498.0, w_, 32.0], F_MENU, p.accent);
+        st.canvas.text(label, [x, SETTINGS_LINKS_TOP, w_, 32.0], F_MENU, p.accent);
     }
 
     if let Some(msg) = &st.snap.status {
-        st.canvas.text(msg, [24.0, 534.0, cw - 48.0, 20.0], F_SUB, p.danger);
+        st.canvas.text(msg, [24.0, SETTINGS_STATUS_TOP, cw - 48.0, 20.0], F_SUB, p.danger);
     } else {
         st.canvas.text(
-            "配置保存于 %APPDATA%\\OneChat\\OneChat.json，不含聊天内容。",
-            [24.0, 534.0, cw - 48.0, 20.0],
+            "配置保存在 %APPDATA%\\OneChat\\OneChat.json",
+            [24.0, SETTINGS_STATUS_TOP, cw - 48.0, 20.0],
             F_SUB,
             p.minor,
         );
     }
 
-    let layout = settings_layout(st.snap.autostart_issue.is_some());
-    if let (Some(issue), Some(button)) = (st.snap.autostart_issue, layout.repair_button) {
-        use desktop::AutostartIssue::*;
-        let message = match issue {
-            LegacyFocusWindow => "发现旧版 FocusWindow 启动项",
-            MismatchedOneChatPath => "OneChat 启动项指向其他路径",
-            Both => "发现旧版启动项，OneChat 路径也已变更",
-        };
-        st.canvas
-            .text(message, [24.0, button[1], 288.0, button[3]], F_SUB, p.ink);
-        st.canvas
-            .fill(button, 14.0, if st.hover == 26 { p.hover } else { p.muted });
-        st.canvas.text("一键修复", button, F_SUB_C, p.accent);
-    }
-    let footer_top = layout.footer_top;
     if st.hover == 3 {
         st.canvas
-            .fill([18.0, footer_top, 96.0, 38.0], 19.0, p.hover);
+            .fill([18.0, SETTINGS_FOOTER_TOP, 96.0, 38.0], 19.0, p.hover);
     }
     st.canvas
-        .text("退出应用", [24.0, footer_top, 84.0, 38.0], F_MENU, p.danger);
+        .text("退出应用", [24.0, SETTINGS_FOOTER_TOP, 84.0, 38.0], F_MENU, p.danger);
     st.canvas.fill(
-        [324.0, footer_top, 84.0, 38.0],
+        [324.0, SETTINGS_FOOTER_TOP, 84.0, 38.0],
         19.0,
         if st.hover == 2 { p.indicator } else { p.accent },
     );
     st.canvas
-        .text("完成", [324.0, footer_top, 84.0, 38.0], F_BTN, p.on_accent);
+        .text("完成", [324.0, SETTINGS_FOOTER_TOP, 84.0, 38.0], F_BTN, p.on_accent);
     st.canvas.finish(w);
 }
 
@@ -722,19 +521,9 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         }
         ui::DIALOG_REFRESH => {
             st.snap = (st.on_action)(w, SettingsAction::Refresh);
-            sync_dialog_size(
-                w,
-                SETTINGS_WIDTH,
-                settings_layout(st.snap.autostart_issue.is_some()).height,
-            );
             apply_rounded_window(w, st.snap.dark, palette(st.snap.dark));
             st.scrim.set_dark(st.snap.dark);
-            if matches!(st.snap.update, updater::UpdateView::Applying { .. }) {
-                st.done = true;
-                PostMessageW(w, WM_NULL, 0, 0);
-            } else {
-                InvalidateRect(w, null(), 0);
-            }
+            InvalidateRect(w, null(), 0);
             return 0;
         }
         WM_NCHITTEST => {
@@ -745,7 +534,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             ScreenToClient(w, &mut pt);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
-            if dy < 54.0 && settings_hit(&st.snap, dx, dy) == 0 {
+            if dy < 54.0 && settings_hit(dx, dy) == 0 {
                 return HTCAPTION as isize;
             }
             return HTCLIENT as isize;
@@ -753,7 +542,6 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         WM_MOUSEMOVE => {
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = settings_hit(
-                &st.snap,
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
                 ((lp >> 16) as i16 as f32) * 96.0 / dpi,
             );
@@ -766,7 +554,6 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
         WM_LBUTTONUP => {
             let dpi = GetDpiForWindow(w).max(96) as f32;
             match settings_hit(
-                &st.snap,
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
                 ((lp >> 16) as i16 as f32) * 96.0 / dpi,
             ) {
@@ -797,22 +584,14 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                     st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
-                hit @ 21..=26 => {
+                hit @ 21..=24 => {
                     let action = match hit {
                         21 => SettingsAction::ToggleAutostart,
                         22 => SettingsAction::ToggleAutoAttach,
-                        23 => SettingsAction::ToggleAutoCheckUpdate,
-                        24 => SettingsAction::ToggleHideClientTray,
-                        25 => SettingsAction::ToggleBossKey,
-                        _ => SettingsAction::FixAutostart,
+                        23 => SettingsAction::ToggleHideClientTray,
+                        _ => SettingsAction::ToggleBossKey,
                     };
-                    let had_issue = st.snap.autostart_issue.is_some();
                     st.snap = (st.on_action)(w, action);
-                    let has_issue = st.snap.autostart_issue.is_some();
-                    if has_issue != had_issue {
-                        st.hover = 0;
-                        sync_dialog_size(w, SETTINGS_WIDTH, settings_layout(has_issue).height);
-                    }
                     InvalidateRect(w, null(), 0);
                 }
                 30 => {
@@ -824,22 +603,6 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                     st.next = Some(SettingsAction::OpenShortcuts);
                     st.done = true;
                     PostMessageW(w, WM_NULL, 0, 0);
-                }
-                40 => {
-                    st.snap = (st.on_action)(w, SettingsAction::CheckUpdate);
-                    InvalidateRect(w, null(), 0);
-                }
-                41 => {
-                    st.snap = (st.on_action)(w, SettingsAction::StartUpdate);
-                    InvalidateRect(w, null(), 0);
-                }
-                42 => {
-                    st.snap = (st.on_action)(w, SettingsAction::CancelUpdate);
-                    InvalidateRect(w, null(), 0);
-                }
-                43 => {
-                    st.snap = (st.on_action)(w, SettingsAction::OpenReleasePage);
-                    InvalidateRect(w, null(), 0);
                 }
                 _ => {}
             }
@@ -878,8 +641,7 @@ pub unsafe fn show_settings(
     };
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
-    let layout = settings_layout(init.autostart_issue.is_some());
-    let (dw, dh) = (scale(SETTINGS_WIDTH, dpi), scale(layout.height, dpi));
+    let (dw, dh) = (scale(SETTINGS_WIDTH, dpi), scale(SETTINGS_HEIGHT, dpi));
     let mut hr = RECT::default();
     GetWindowRect(host, &mut hr);
     let (x, y) = clamp_to_monitor(
@@ -1050,10 +812,6 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
     let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
     let p = palette(st.dark);
     st.canvas.clear(p.paper);
-    if !p.dark || p.high_contrast {
-        st.canvas
-            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 18.0, 1.0, p.divider);
-    }
     st.canvas.text("窗口管理", [24.0, 20.0, 280.0, 28.0], F_HEAD, p.ink);
     if st.hover == 1 {
         st.canvas.fill([352.0, 18.0, 32.0, 32.0], 16.0, p.hover);
@@ -1528,13 +1286,9 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
         return;
     }
     let s = 96.0 / dpi as f32;
-    let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+    let cw = r.right as f32 * s;
     let p = palette(st.dark);
     st.canvas.clear(p.paper);
-    if !p.dark || p.high_contrast {
-        st.canvas
-            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 18.0, 1.0, p.divider);
-    }
     st.canvas.text("添加账号", [24.0, 20.0, 280.0, 28.0], F_HEAD, p.ink);
     if st.hover == 1 {
         st.canvas.fill([352.0, 18.0, 32.0, 32.0], 16.0, p.hover);
@@ -1868,13 +1622,9 @@ unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
         return;
     }
     let s = 96.0 / dpi as f32;
-    let (cw, ch) = (r.right as f32 * s, r.bottom as f32 * s);
+    let cw = r.right as f32 * s;
     let p = palette(st.dark);
     st.canvas.clear(p.paper);
-    if !p.dark || p.high_contrast {
-        st.canvas
-            .stroke([0.5, 0.5, (cw - 1.0).max(0.0), (ch - 1.0).max(0.0)], 18.0, 1.0, p.divider);
-    }
     st.canvas.text("快捷键", [24.0, 20.0, 260.0, 28.0], F_HEAD, p.ink);
     if st.hover == 1 {
         st.canvas.fill([352.0, 18.0, 32.0, 32.0], 16.0, p.hover);
@@ -2154,33 +1904,15 @@ mod tests {
 }
 
 #[test]
-fn settings_layout_adds_a_repair_row_without_overlapping_actions() {
-    let mut snap = SettingsSnap {
-        theme: desktop::SYSTEM,
-        dark: false,
-        autostart: false,
-        autostart_issue: None,
-        boss_key_enabled: true,
-        boss_key_conflict: false,
-        auto_attach: true,
-        auto_check_update: false,
-        hide_client_tray: true,
-        current_version: String::new(),
-        update: updater::UpdateView::Idle,
-        status: None,
-    };
-    assert_eq!(SETTINGS_WIDTH, 432);
-    assert_eq!(settings_layout(false).height, 622);
-    assert_eq!(settings_hit(&snap, 380.0, 384.0), 25);
-    assert_eq!(settings_hit(&snap, 370.0, 430.0), 40);
-    assert_eq!(settings_hit(&snap, 380.0, 575.0), 2);
-
-    snap.autostart_issue = Some(desktop::AutostartIssue::Both);
-    let layout = settings_layout(true);
-    assert_eq!(layout.height, 658);
-    assert_eq!(settings_hit(&snap, 380.0, 575.0), 26);
-    assert_eq!(settings_hit(&snap, 380.0, 593.0), 0);
-    assert_eq!(settings_hit(&snap, 380.0, layout.footer_top + 10.0), 2);
+fn settings_switches_and_footer_follow_compact_layout() {
+    for (y, hit) in [(192.0, 21), (240.0, 22), (288.0, 23), (336.0, 24)] {
+        assert_eq!(settings_hit(380.0, y), hit);
+    }
+    assert_eq!(settings_hit(380.0, 360.0), 0);
+    assert_eq!(settings_hit(50.0, 385.0), 30);
+    assert_eq!(settings_hit(180.0, 385.0), 31);
+    assert_eq!(settings_hit(380.0, 416.0), 0);
+    assert_eq!(settings_hit(380.0, 449.0), 2);
 }
 
 #[test]

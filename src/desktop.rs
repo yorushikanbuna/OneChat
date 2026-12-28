@@ -204,8 +204,6 @@ pub struct Settings {
     pub hide_client_tray: bool,
     #[serde(default = "default_true")]
     pub boss_key_enabled: bool,
-    #[serde(default)]
-    pub auto_check_update: bool,
 }
 
 impl Default for Settings {
@@ -220,8 +218,6 @@ impl Default for Settings {
             auto_attach_authorized: None,
             hide_client_tray: true,
             boss_key_enabled: true,
-            // 私有分支默认关闭自动更新检查。
-            auto_check_update: false,
         }
     }
 }
@@ -423,14 +419,6 @@ const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 #[cfg(test)]
 const RUN: *const u16 = w!("Software\\OneChat.TestStartup");
 const APP: *const u16 = w!("OneChat");
-const LEGACY_APP: *const u16 = w!("FocusWindow");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AutostartIssue {
-    LegacyFocusWindow,
-    MismatchedOneChatPath,
-    Both,
-}
 fn startup_command() -> io::Result<String> {
     Ok(format!(
         "\"{}\" --startup",
@@ -440,36 +428,6 @@ fn startup_command() -> io::Result<String> {
 pub unsafe fn autostart() -> bool {
     string_value(HKEY_CURRENT_USER, RUN, APP).is_some_and(|v| Some(v) == startup_command().ok())
 }
-unsafe fn run_value_exists(name: *const u16) -> io::Result<bool> {
-    let mut bytes = 0;
-    match RegGetValueW(
-        HKEY_CURRENT_USER,
-        RUN,
-        name,
-        RRF_RT_ANY,
-        null_mut(),
-        null_mut(),
-        &mut bytes,
-    ) {
-        ERROR_SUCCESS => Ok(true),
-        ERROR_FILE_NOT_FOUND => Ok(false),
-        error => Err(io::Error::from_raw_os_error(error as i32)),
-    }
-}
-
-pub unsafe fn check_autostart_issue() -> Option<AutostartIssue> {
-    let command = startup_command().ok()?;
-    let legacy = run_value_exists(LEGACY_APP).ok()?;
-    let mismatch = run_value_exists(APP).ok()?
-        && string_value(HKEY_CURRENT_USER, RUN, APP).as_deref() != Some(&command);
-    match (legacy, mismatch) {
-        (true, false) => Some(AutostartIssue::LegacyFocusWindow),
-        (false, true) => Some(AutostartIssue::MismatchedOneChatPath),
-        (true, true) => Some(AutostartIssue::Both),
-        (false, false) => None,
-    }
-}
-
 unsafe fn write_startup_value(name: *const u16, command: &str) -> io::Result<()> {
     let data = wide(command);
     match RegSetKeyValueW(
@@ -490,21 +448,6 @@ unsafe fn delete_startup_value(name: *const u16) -> io::Result<()> {
         ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
         error => Err(io::Error::from_raw_os_error(error as i32)),
     }
-}
-
-pub unsafe fn fix_autostart_issue() -> io::Result<()> {
-    let command = startup_command()?;
-    let legacy = run_value_exists(LEGACY_APP)?;
-    if (legacy || run_value_exists(APP)?)
-        && string_value(HKEY_CURRENT_USER, RUN, APP).as_deref() != Some(&command)
-    {
-        // 先写入新路径，写入失败时保留仍可重试的旧启动项。
-        write_startup_value(APP, &command)?;
-    }
-    if legacy {
-        delete_startup_value(LEGACY_APP)?;
-    }
-    Ok(())
 }
 
 pub unsafe fn toggle_startup() -> io::Result<()> {
@@ -585,46 +528,17 @@ fn startup_round_trip() {
 }
 
 #[test]
-fn startup_issue_detects_and_repairs_legacy_and_mismatched_paths() {
+fn startup_toggle_preserves_an_existing_entry_for_another_path() {
     unsafe {
         let _scratch = StartupTestKey::create();
-        assert_eq!(check_autostart_issue(), None);
-        fix_autostart_issue().unwrap();
+        let other_entry = "old-OneChat.exe --startup";
+        write_startup_value(APP, other_entry).unwrap();
         assert!(!autostart());
-
-        write_startup_value(LEGACY_APP, "FocusWindow.exe --startup").unwrap();
+        assert_eq!(toggle_startup().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(
-            check_autostart_issue(),
-            Some(AutostartIssue::LegacyFocusWindow)
+            string_value(HKEY_CURRENT_USER, RUN, APP).as_deref(),
+            Some(other_entry)
         );
-        assert!(!run_value_exists(APP).unwrap());
-        fix_autostart_issue().unwrap();
-        assert!(autostart());
-        assert!(!run_value_exists(LEGACY_APP).unwrap());
-
-        write_startup_value(APP, "old-OneChat.exe --startup").unwrap();
-        assert_eq!(
-            check_autostart_issue(),
-            Some(AutostartIssue::MismatchedOneChatPath)
-        );
-        fix_autostart_issue().unwrap();
-        assert!(autostart());
-
-        write_startup_value(LEGACY_APP, "FocusWindow.exe --startup").unwrap();
-        write_startup_value(APP, "old-OneChat.exe --startup").unwrap();
-        assert_eq!(check_autostart_issue(), Some(AutostartIssue::Both));
-        fix_autostart_issue().unwrap();
-        assert!(autostart());
-        assert_eq!(check_autostart_issue(), None);
-
-        write_startup_value(LEGACY_APP, "FocusWindow.exe --startup").unwrap();
-        assert_eq!(
-            check_autostart_issue(),
-            Some(AutostartIssue::LegacyFocusWindow)
-        );
-        fix_autostart_issue().unwrap();
-        assert!(autostart());
-        assert_eq!(check_autostart_issue(), None);
     }
 }
 
@@ -1154,24 +1068,20 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
     let raw = r#"{
         "theme": 999,
         "collapsed": true,
+        "auto_check_update": true,
         "window": [100, 80, 1260, 850],
         "maximized": false,
         "order": [["wechat:account:Legacy", "这是一个超过十六个字符的旧版超长备注名称"]],
         "notes": {"wechat:account:Legacy": "这是一个超过十六个字符的旧版超长备注名称"}
     }"#;
     let parsed: Settings = serde_json::from_str(raw).unwrap();
-    assert!(!parsed.auto_check_update);
-    assert!(!Settings::default().auto_check_update);
     assert_eq!(parsed.window, Some([100, 80, 1260, 850]));
     assert!(!matches!(parsed.theme, LIGHT | DARK));
     assert_eq!(
         parsed.notes.get("wechat:account:Legacy").map(String::as_str),
         Some("这是一个超过十六个字符的旧版超长备注名称")
     );
-    let enabled: Settings = serde_json::from_str(r#"{"auto_check_update": true}"#).unwrap();
-    assert!(enabled.auto_check_update);
-    let disabled: Settings = serde_json::from_str(r#"{"auto_check_update": false}"#).unwrap();
-    assert!(!disabled.auto_check_update);
+    assert!(serde_json::to_value(&parsed).unwrap().get("auto_check_update").is_none());
 }
 
 #[test]

@@ -32,7 +32,6 @@ struct RailOverlayData {
     items: Vec<ItemView>,
     active_id: Option<u64>,
     only_unread: bool,
-    update_available: bool,
     hovered_rail: bool,
     more_open: bool,
     hover: RailHit,
@@ -372,9 +371,6 @@ unsafe fn draw_rail_contents(w: HWND, dc: HDC, pw: i32, ph: i32, dpi: u32, st: &
         let mcy = more_r[1] + more_r[3] / 2.0;
         for dx in [-4.5f32, 0.0, 4.5] {
             st.canvas.dot(mcx + dx, mcy, 1.25, icon_rgb);
-        }
-        if st.update_available {
-            st.canvas.dot(more_r[0] + more_r[2] - 3.0, more_r[1] + 3.0, 2.2, badge_rgb);
         }
     }
 
@@ -733,7 +729,6 @@ impl RailOverlay {
             items: Vec::new(),
             active_id: None,
             only_unread: false,
-            update_available: false,
             hovered_rail: false,
             more_open: false,
             hover: RailHit::None,
@@ -785,7 +780,6 @@ impl RailOverlay {
         items: &[ItemView],
         active_id: Option<u64>,
         only_unread: bool,
-        update_available: bool,
     ) {
         if !visible || modal_open || IsWindowVisible(host) == 0 || IsIconic(host) != 0 {
             self.hide();
@@ -812,7 +806,6 @@ impl RailOverlay {
             need_show || st.dark != dark || st.kind != kind || self.last_rect != Some(target);
         let content_changed = st.active_id != active_id
             || st.only_unread != only_unread
-            || st.update_available != update_available
             || !rail_items_visually_equal(&st.items, items);
         if !geometry_or_theme_changed && !content_changed {
             return;
@@ -827,7 +820,6 @@ impl RailOverlay {
         st.items = items.to_vec();
         st.active_id = active_id;
         st.only_unread = only_unread;
-        st.update_available = update_available;
         self.last_kind = Some(kind);
         self.last_count = items.len();
         self.last_only_unread = only_unread;
@@ -1076,7 +1068,6 @@ fn transparent_rail_overlay_premul_alpha_and_accents() {
             }],
             active_id: Some(1),
             only_unread: false,
-            update_available: false,
             hovered_rail: true,
             more_open: false,
             hover: RailHit::None,
