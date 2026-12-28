@@ -426,7 +426,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         ),
         (
             "启动时自动接入候选窗口",
-            "打开或开机自启时一次性接入已有微信和 QQ",
+            "启动时接入微信、QQ 和企业微信主窗",
             st.snap.auto_attach,
         ),
         (
@@ -821,7 +821,7 @@ unsafe fn paint_manage(w: HWND, dc: HDC, st: &mut ManageState<'_>) {
 
     if st.rows.is_empty() {
         st.canvas.text(
-            "未发现微信或 QQ 窗口，点下方「刷新列表」或「添加账号」。",
+            "未发现可接入的窗口，点下方「刷新列表」或「添加账号」。",
             [24.0, 180.0, cw - 48.0, 28.0],
             F_SUB_C,
             p.minor,
@@ -1238,17 +1238,22 @@ fn add_refresh_feedback(
     }
 }
 
-// 1=close, 2=launch wechat, 3=launch qq, 4=refresh, 5=done, 100+i*2=attach, 100+i*2+1=locate
+// 1=close, 2=launch wechat, 3=launch qq, 4=refresh, 5=done, 6=launch wecom, 100+i*2=attach, 100+i*2+1=locate
+const ADD_APP_BUTTONS: [(i32, f32, Kind); 3] = [
+    (2, 24.0, Kind::WeChat),
+    (3, 144.0, Kind::Qq),
+    (6, 264.0, Kind::WeCom),
+];
+
 fn add_hit_raw(candidates_len: usize, qq_classic_count: usize, dx: f32, dy: f32) -> i32 {
     if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
         return 1;
     }
-    if (92.0..=196.0).contains(&dy) {
-        if (24.0..=194.0).contains(&dx) {
-            return 2;
-        }
-        if (206.0..=376.0).contains(&dx) {
-            return 3;
+    if (92.0..196.0).contains(&dy) {
+        for (hit, x, _) in ADD_APP_BUTTONS {
+            if (x..x + 112.0).contains(&dx) {
+                return hit;
+            }
         }
     }
     let list_y = add_list_y(qq_classic_count);
@@ -1296,11 +1301,11 @@ unsafe fn paint_add(w: HWND, dc: HDC, st: &mut AddState<'_>) {
     st.canvas.text("×", [352.0, 17.0, 32.0, 32.0], F_BTN, p.minor);
     st.canvas.text("启动应用，或从下方选择已发现的独立窗口接入。", [24.0, 56.0, cw - 48.0, 22.0], F_SUB, p.minor);
 
-    for (hit, x, kind) in [(2, 24.0, Kind::WeChat), (3, 206.0, Kind::Qq)] {
-        let box_ = [x, 92.0, 170.0, 104.0];
+    for (hit, x, kind) in ADD_APP_BUTTONS {
+        let box_ = [x, 92.0, 112.0, 104.0];
         st.canvas.fill(box_, 16.0, if st.hover == hit { p.hover } else { p.muted });
-        st.canvas.draw_platform_badge(x + 67.0, 112.0, 36.0, kind);
-        st.canvas.text(kind.label(), [x, 156.0, 170.0, 24.0], F_BTN, p.ink);
+        st.canvas.draw_platform_badge(x + 38.0, 112.0, 36.0, kind);
+        st.canvas.text(kind.label(), [x, 156.0, 112.0, 24.0], F_BTN, p.ink);
     }
 
     // 双层互斥提示：无经典模式时展示轻量常驻行，检出经典模式时同位展开为黄色引导横幅。
@@ -1423,23 +1428,13 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
                     st.done = true;
                     PostMessageW(w, WM_NULL, 0, 0);
                 }
-                2 => {
-                    let (rows, qq_classic_count, close) =
-                        (st.on_action)(AddAction::Launch(Kind::WeChat));
-                    st.candidates = rows;
-                    st.qq_classic_count = qq_classic_count;
-                    if close {
-                        st.done = true;
-                        PostMessageW(w, WM_NULL, 0, 0);
-                    } else {
-                        st.sync_feedback();
-                        sync_dialog_size(w, 400, add_height_dip(st.qq_classic_count));
-                        InvalidateRect(w, null(), 0);
-                    }
-                }
-                3 => {
-                    let (rows, qq_classic_count, close) =
-                        (st.on_action)(AddAction::Launch(Kind::Qq));
+                hit @ (2 | 3 | 6) => {
+                    let kind = match hit {
+                        2 => Kind::WeChat,
+                        3 => Kind::Qq,
+                        _ => Kind::WeCom,
+                    };
+                    let (rows, qq_classic_count, close) = (st.on_action)(AddAction::Launch(kind));
                     st.candidates = rows;
                     st.qq_classic_count = qq_classic_count;
                     if close {
@@ -1631,7 +1626,7 @@ unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
     }
     st.canvas.text("×", [352.0, 17.0, 32.0, 32.0], F_BTN, p.minor);
     st.canvas.text(
-        "侧栏操作需要侧栏焦点，数字切号也支持聊天区。",
+        "方向键操作需聚焦页签，数字切号也适用于聊天区。",
         [24.0, 56.0, cw - 48.0, 20.0],
         F_SUB,
         p.minor,
@@ -1644,7 +1639,7 @@ unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
         ("下一个未读", "Alt + ↓"),
         ("打开账号菜单", "Shift + F10"),
         ("修改备注与标识", "F2"),
-        ("移动账号顺序", "Ctrl + ↑ / ↓"),
+        ("移动账号顺序", "Ctrl + ← / →"),
         ("刷新发现窗口", "F5"),
         ("关闭浮层 / 取消", "Esc"),
     ];
@@ -1837,7 +1832,8 @@ mod tests {
         // 公共上部按钮
         assert_eq!(add_hit_raw(0, 0, 368.0, 34.0), 1);
         assert_eq!(add_hit_raw(0, 0, 100.0, 140.0), 2);
-        assert_eq!(add_hit_raw(0, 0, 290.0, 140.0), 3);
+        assert_eq!(add_hit_raw(0, 0, 200.0, 140.0), 3);
+        assert_eq!(add_hit_raw(0, 0, 320.0, 140.0), 6);
 
         // qq_classic_count == 0：候选列表与底栏命中
         let y0 = add_list_y(0);

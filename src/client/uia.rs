@@ -130,6 +130,12 @@ unsafe fn probe_account(
     want_avatar: bool,
     allow_screen: bool,
 ) -> Option<(Option<String>, Option<Avatar>)> {
+    if kind == Kind::WeCom {
+        return want_avatar
+            .then(|| super::avatar::probe_wecom_avatar(hwnd, allow_screen))
+            .flatten()
+            .map(|avatar| (None, Some(avatar)));
+    }
     use windows::Win32::System::Variant::VariantClear;
     use windows::Win32::UI::Accessibility::{
         TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
@@ -156,6 +162,7 @@ unsafe fn probe_account(
                 .ok()?;
             card.FindFirst(TreeScope_Descendants, &cond).ok()
         }),
+        Kind::WeCom => None,
     };
     let Some(target) = target else {
         if kind == Kind::WeChat && want_avatar {
@@ -1110,6 +1117,7 @@ unsafe fn probe_unread_preview(
             // 微信 4.x 未开启读屏时禁用 Qt UIA，回退至单行角标定位 + 系统离线 Windows.Media.Ocr。
             probe_wechat_preview_visual(hwnd, templates, ocr_engine)
         }
+        Kind::WeCom => None,
         Kind::Qq => {
             let raw = uia.RawViewWalker().ok()?;
             let scope =
@@ -1390,6 +1398,7 @@ unsafe fn focus_unread_with_retry(
                 focus_wechat_unread(uia, scope, after_current, last_pos, templates, cancel_gen)
             }
             Kind::Qq => focus_qq_unread(uia, scope, after_current, last_pos, cancel_gen),
+            Kind::WeCom => return Some(None),
         };
         if let Some(pos) = found {
             return Some(Some(pos));

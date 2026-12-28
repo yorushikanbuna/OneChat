@@ -12,6 +12,7 @@ fn parse_title(kind: Kind, s: &str) -> Option<u32> {
     let bases: &[&str] = match kind {
         Kind::WeChat => &["微信", "wechat", "weixin"],
         Kind::Qq => &["qq"],
+        Kind::WeCom => &["企业微信", "wecom", "wxwork"],
     };
     for &base in bases {
         let Some(extra) = s.strip_prefix(base).or_else(|| s.strip_suffix(base)) else {
@@ -118,6 +119,12 @@ fn titles_and_paths() {
     assert!(!Kind::WeChat.matches_path(std::path::Path::new(r"C:\FakeWeixin.exe")));
     assert!(Kind::Qq.matches_path(std::path::Path::new(r"D:\QQ\qq.EXE")));
     assert!(!Kind::Qq.matches_path(std::path::Path::new(r"D:\QQ\QQMusic.exe")));
+    for title in ["企业微信", "WeCom", "[7] 企业微信"] {
+        assert!(parse_title(Kind::WeCom, title).is_some());
+        assert_eq!(parse_title(Kind::WeChat, title), None);
+    }
+    assert_eq!(parse_title(Kind::WeCom, "企业微信登录"), None);
+    assert!(Kind::WeCom.matches_path(std::path::Path::new("WXWork.EXE")));
 }
 
 // 只查询程序路径和启动时间，不请求读取进程内存的权限。
@@ -146,6 +153,7 @@ pub(super) unsafe fn identity(kind: Kind, w: HWND, pid: u32) -> Option<(String, 
     let key = match kind {
         Kind::WeChat => format!("{pid}-{ts:016x}"),
         Kind::Qq => format!("qq-{pid}-{ts:016x}-{w:p}"),
+        Kind::WeCom => format!("wxwork-{pid}-{ts:016x}-{w:p}"),
     };
     Some((key, ts))
 }
@@ -190,11 +198,12 @@ unsafe fn classify_window_raw(w: HWND, require_visible: bool) -> Option<WindowMa
     let class = String::from_utf16_lossy(&class[..n as usize]);
     let is_wechat = (class.starts_with("Qt") && class.ends_with("QWindowIcon"))
         || class == "WeChatMainWndForPC";
-    let is_qq = !is_wechat
+    let is_wecom = class == "WeWorkWindow";
+    let is_qq = !is_wechat && !is_wecom
         && class == "Chrome_WidgetWin_1"
         && (style & WS_THICKFRAME != 0)
         && !FindWindowExW(w, null_mut(), w!("Chrome_RenderWidgetHostHWND"), null()).is_null();
-    if !is_wechat && !is_qq {
+    if !is_wechat && !is_qq && !is_wecom {
         return None;
     }
     let mut wp = WINDOWPLACEMENT {
@@ -213,6 +222,9 @@ unsafe fn classify_window_raw(w: HWND, require_visible: bool) -> Option<WindowMa
     if is_wechat {
         (width >= 540 * dpi / 96 && height >= 350 * dpi / 96)
             .then_some(WindowMatch::Client(Kind::WeChat))
+    } else if is_wecom {
+        (width >= 540 * dpi / 96 && height >= 350 * dpi / 96)
+            .then_some(WindowMatch::Client(Kind::WeCom))
     } else {
         match classify_qq_window(style, width, height, dpi)? {
             QqWindowMode::Efficiency => Some(WindowMatch::Client(Kind::Qq)),
@@ -378,6 +390,7 @@ pub fn parse_account_name(kind: Kind, raw: &str) -> Option<String> {
     let prefix = match kind {
         Kind::WeChat => "wechat:account:",
         Kind::Qq => "qq:account:",
+        Kind::WeCom => return None,
     };
     Some(format!("{prefix}{name}"))
 }

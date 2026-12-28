@@ -564,7 +564,7 @@ pub unsafe fn show_popover(
     show_popover_sized(host, dark, title, rows, anchor, 224, false)
 }
 
-// 无焦点身份提示卡（收起态悬停或键盘聚焦账号时在右侧显示完整名称与状态，绝不夺焦点）。
+// 页签悬停或键盘聚焦时在下方显示完整名称与状态，不转移焦点。
 struct HoverCardData {
     dark: bool,
     title: String,
@@ -701,9 +701,8 @@ impl HoverCard {
         let dip_w = (tw.max(sw) + 32.0).clamp(132.0, 300.0);
         let pw = scale(dip_w.ceil() as i32, dpi);
         let ph = scale(62, dpi);
-        let gap = scale(10, dpi);
-        let raw_x = anchor.right + gap;
-        let raw_y = anchor.top + (anchor.bottom - anchor.top - ph) / 2;
+        let raw_x = anchor.left;
+        let raw_y = anchor.bottom + scale(6, dpi);
         let (x, y) = clamp_to_monitor(raw_x, raw_y, pw, ph, POINT { x: anchor.right, y: anchor.top });
         SetWindowPos(
             self.hwnd,

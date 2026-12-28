@@ -160,6 +160,7 @@ pub(super) fn close_overlay_size_dip(kind: Kind) -> (i32, i32) {
     match kind {
         Kind::WeChat => (WECHAT_CLOSE_BTN_W_DIP, WECHAT_CLOSE_BTN_H_DIP),
         Kind::Qq => (QQ_CLOSE_BTN_W_DIP, QQ_CLOSE_BTN_H_DIP),
+        Kind::WeCom => (30, 24),
     }
 }
 
@@ -306,7 +307,7 @@ impl ScreenCurtain {
         Some(Self { hwnd, dc, bmp, old })
     }
 
-    pub unsafe fn demote_below_rail(&self, rail_hwnd: HWND) {
+    pub unsafe fn demote(&self) {
         if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
             return;
         }
@@ -319,17 +320,6 @@ impl ScreenCurtain {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        if !rail_hwnd.is_null() && IsWindow(rail_hwnd) != 0 && IsWindowVisible(rail_hwnd) != 0 {
-            SetWindowPos(
-                self.hwnd,
-                rail_hwnd,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
     }
 }
 
@@ -352,7 +342,7 @@ const EDGE_OVERLAY_CLASS: *const u16 = w!("OneChat.EdgeOverlay");
 pub(super) const EDGE_BORDER_DIP: i32 = 6;
 const EDGE_CORNER_DIP: i32 = 12;
 
-// 嵌入区铺满宿主客户区，覆盖四条 6 DIP 外边缘与四个 12 DIP 角落缩放热区。
+// 嵌入区铺满宿主客户区，命中宿主窗口的边缘缩放热区。
 fn edge_resize_code(x: i32, y: i32, width: i32, height: i32, dpi: i32) -> Option<usize> {
     if x < 0 || y < 0 || x >= width || y >= height || width <= 0 || height <= 0 {
         return None;
@@ -425,14 +415,11 @@ unsafe fn edge_overlay_ht(w: HWND, lp: isize) -> Option<usize> {
         x: (lp & 0xffff) as i16 as i32,
         y: ((lp >> 16) & 0xffff) as i16 as i32,
     };
-    if ScreenToClient(pane, &mut pt) == 0 {
+    if ScreenToClient(host, &mut pt) == 0 {
         return None;
     }
-    let mut cr = RECT::default();
-    if GetClientRect(pane, &mut cr) == 0 {
-        return None;
-    }
-    let dpi = GetDpiForWindow(pane).max(96) as i32;
+    let cr = ui::rect(host);
+    let dpi = GetDpiForWindow(host).max(96) as i32;
     edge_resize_code(pt.x, pt.y, cr.right, cr.bottom, dpi)
 }
 

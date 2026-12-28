@@ -155,7 +155,7 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
         st.canvas.text("最多 16 个字符；留空点「恢复默认编号」", [24.0, 134.0, cw - 48.0, 18.0], F_SUB, p.minor);
     }
 
-    st.canvas.text("侧栏标识", [24.0, 156.0, 200.0, 20.0], F_MENU, p.ink);
+    st.canvas.text("页签头像", [24.0, 156.0, 200.0, 20.0], F_MENU, p.ink);
     // 三选一单选组：使用头像（账号真实头像） / 备注首字 / 本地头像
     for (hit, x, label, checked) in [
         (5, 24.0, "使用头像", st.mode == desktop::BadgeMode::Account),
@@ -189,7 +189,7 @@ unsafe fn paint_edit(w: HWND, dc: HDC, st: &mut EditState) {
     let hint = match st.mode {
         desktop::BadgeMode::Account => {
             if st.has_account_avatar {
-                "已读取该账号头像，直接显示在侧栏".to_owned()
+                "已读取该账号头像，直接显示在顶部页签".to_owned()
             } else {
                 "将自动读取该账号头像，未获取前显示备注首字".to_owned()
             }

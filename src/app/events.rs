@@ -306,7 +306,6 @@ impl App {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             drag.last_host = POINT { x: nx, y: ny };
-            self.rail_overlay.sync_pos(self.host);
         }
         if let Some(c) = self.clients.iter().find(|c| c.hwnd == drag.hwnd) {
             if c.move_offset().is_some() {
@@ -446,12 +445,17 @@ impl App {
                 self.redraw_host();
             }
             ui::Hit::Add => self.queue_modal(PendingModal::AddDialog),
-            ui::Hit::Filter => {
-                self.only_unread = !self.only_unread;
+            ui::Hit::More => {
+                if let Some(anchor) = self.screen_rect_for(ui::Hit::More) {
+                    self.queue_modal(PendingModal::TabMoreMenu(anchor));
+                }
+            }
+            ui::Hit::ScrollBack | ui::Hit::ScrollForward => {
+                let step = if hit == ui::Hit::ScrollBack { -1.0 } else { 1.0 };
+                self.scroll_x = (self.scroll_x + step * ui::ACCOUNT_TAB_WIDTH)
+                    .clamp(0.0, self.current_layout().max_scroll);
                 self.redraw_host();
             }
-            ui::Hit::NextUnread => self.command(ui::NEXT_UNREAD, 0),
-            ui::Hit::Settings => self.queue_modal(PendingModal::SettingsDialog),
             ui::Hit::WinMin => {
                 ShowWindow(self.host, SW_MINIMIZE);
             }
@@ -570,7 +574,6 @@ impl App {
                     DeregisterShellHookWindow(host);
                     self.pulse.sync(host, false);
                     self.taskbar_badge.sync(host, 0);
-                    self.rail_overlay.hide();
                     self.tray_popup.hide();
                     if self.tray {
                         desktop::tray(host, NIM_DELETE, &[], self.pulse.icon(), false);
@@ -605,9 +608,7 @@ impl App {
             stops.push(ui::Hit::NoUnreadReset);
         }
         stops.push(ui::Hit::Add);
-        stops.push(ui::Hit::Filter);
-        stops.push(ui::Hit::NextUnread);
-        stops.push(ui::Hit::Settings);
+        stops.push(ui::Hit::More);
         if self.current().is_none_or(|c| c.embedded.is_none()) {
             stops.push(ui::Hit::HeroPrimary);
             if self.current().is_none()
@@ -669,7 +670,7 @@ impl App {
                 self.redraw_host();
                 true
             }
-            VK_UP | VK_DOWN => {
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN => {
                 self.keyboard_focus = true;
                 let vis = self.visible_indices();
                 if vis.is_empty() {
@@ -682,7 +683,7 @@ impl App {
                         .and_then(|fid| vis.iter().position(|&idx| self.clients[idx].id == fid))
                         .unwrap_or(0),
                 };
-                let next_vis = if vk == VK_UP {
+                let next_vis = if matches!(vk, VK_LEFT | VK_UP) {
                     cur_vis.saturating_sub(1)
                 } else {
                     (cur_vis + 1).min(vis.len() - 1)
@@ -695,6 +696,7 @@ impl App {
                     self.clients.insert(to, item);
                     self.focused_id = Some(id);
                     self.focus = ui::Hit::Account(next_vis);
+                    self.ensure_visible_tab(next_vis);
                     self.settings.remember(&self.clients);
                     self.save();
                     self.refresh_list();
@@ -704,7 +706,7 @@ impl App {
                 // 方向键仅移动焦点，绝不自动切换当前账号！
                 self.focused_id = Some(self.clients[vis[next_vis]].id);
                 self.focus = ui::Hit::Account(next_vis);
-                self.ensure_visible_row(next_vis);
+                self.ensure_visible_tab(next_vis);
                 self.redraw_host();
                 self.update_hover_card();
                 true
@@ -859,7 +861,7 @@ pub(crate) unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isi
             return 0;
         }
         WM_NCPAINT => {
-            // 系统在窗口区域更新后才发 WM_NCPAINT；此时同步补画，避免缩放新暴露的侧栏
+            // 系统在窗口区域更新后才发 WM_NCPAINT；此时同步补画，避免缩放新露出的顶部页签栏
             // 在异步 WM_PAINT 排队期间显示纯黑空帧。
             UpdateWindow(w);
             return 0;
@@ -914,9 +916,9 @@ pub(crate) unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isi
                     if let Some(r) = state.as_mut() {
                         let view = r.view.clone();
                         let layout = r.layout.clone();
-                        // 仅左侧栏被无效化时把 D2D 绑定限制在侧栏宽度内，避免整窗离屏缓冲拖慢拖拽帧。
-                        let side_only = ps.rcPaint.right <= layout.side_px;
-                        r.canvas.paint_host(w, dc, &view, &layout, side_only);
+                        // 页签独立重绘时不更新下方客户端合成区。
+                        let header_only = ps.rcPaint.bottom <= layout.embed.top;
+                        r.canvas.paint_host(w, dc, &view, &layout, header_only);
                     }
                 }
             });
@@ -982,7 +984,7 @@ pub(crate) unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isi
                             | ((r.view.dark as isize) << 2)
                             | ((r.toast_active as isize) << 3)
                     }
-                    5 => r.layout.side_px as isize,
+                    5 => r.layout.embed.left as isize,
                     6 => r.layout.embed.top as isize,
                     7 => r.vis_hwnds.get(lp as usize).copied().unwrap_or(0) as isize,
                     8 => r.canvas.is_dcomp_active() as isize,

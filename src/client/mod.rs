@@ -59,11 +59,13 @@ pub const ACCOUNT_READY: u32 = WM_APP + 9;
 pub const NEXT_UNREAD_MISS: u32 = WM_APP + 15;
 pub const PANE_CLICK: u32 = WM_APP + 16;
 pub const PANE_INPUT: u32 = WM_APP + 18;
+pub const WECOM_MAIN_PROFILE: &str = "wecom:main-window";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     WeChat,
     Qq,
+    WeCom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +80,7 @@ impl Kind {
         match self {
             Self::WeChat => "微信",
             Self::Qq => "QQ",
+            Self::WeCom => "企业微信",
         }
     }
 
@@ -87,6 +90,7 @@ impl Kind {
                 n.eq_ignore_ascii_case("Weixin.exe") || n.eq_ignore_ascii_case("WeChat.exe")
             }
             Self::Qq => n.eq_ignore_ascii_case("QQ.exe"),
+            Self::WeCom => n.eq_ignore_ascii_case("WXWork.exe"),
         })
     }
 }
@@ -243,7 +247,7 @@ impl Client {
     pub fn set_badge(&mut self, value: badge::Badge) -> (bool, bool) {
         let (red, n) = match value {
             badge::Badge::None => (false, 0),
-            // 已有精确数字时，单帧偶发识别为纯红点不清空数字，避免侧栏数字闪烁跳动。
+            // 已有精确数字时，单帧偶发识别为纯红点不清空数字，避免未读数字闪烁跳动。
             badge::Badge::Dot => (true, self.badge_count),
             badge::Badge::Count(k) => (true, k),
         };

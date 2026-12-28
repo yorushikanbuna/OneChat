@@ -248,15 +248,9 @@ impl Client {
             self.failed = Some(msg);
             return Err(msg);
         }
-        // QQ NT 通常为 PMv1。只在创建本进程的容器时临时切换线程上下文。
+        // 跨进程嵌入要求容器与客户端使用同一 DPI 模式。只在创建容器时切换线程上下文。
         let dpi = GetWindowDpiAwarenessContext(w);
-        let previous = if self.kind == Kind::Qq
-            && AreDpiAwarenessContextsEqual(dpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) != 0
-            && AreDpiAwarenessContextsEqual(
-                GetWindowDpiAwarenessContext(host),
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-            ) != 0
-        {
+        let previous = if AreDpiAwarenessContextsEqual(dpi, GetThreadDpiAwarenessContext()) == 0 {
             SetThreadDpiAwarenessContext(dpi)
         } else {
             null_mut()
@@ -297,6 +291,7 @@ impl Client {
             match self.kind {
                 Kind::WeChat => PANE_KIND_WECHAT,
                 Kind::Qq => PANE_KIND_QQ,
+                Kind::WeCom => 0,
             },
         );
         let orig_parent = GetParent(w);
@@ -723,6 +718,7 @@ impl Client {
                         false
                     }
                 }
+                Kind::WeCom => false,
                 Kind::WeChat => {
                     has_child(w!("MMUIRenderSubWindowHW"))
                         || (!live && has_child(w!("MMUIRenderSubWindow")))
@@ -737,7 +733,7 @@ impl Client {
             if !pause.is_drained() {
                 return SurfaceSync::Deferred;
             }
-            // 屏幕外容器的原点是 (0,0)，先隐藏再换父窗口，避免短暂盖住侧栏。
+            // 屏幕外容器的原点是 (0,0)，先隐藏再换父窗口，避免短暂盖住页签栏。
             ShowWindow(e.pane, SW_HIDE);
             SetParent(e.pane, host);
             if GetParent(e.pane) != host {
@@ -894,7 +890,7 @@ impl Client {
         r.bottom -= pad;
         Some(r)
     }
-    // 跨进程 SetParent 后宿主移动、侧栏伸缩或离屏迁回均不会向 WS_CHILD 补发 WM_MOVE，
+    // 跨进程 SetParent 后宿主移动或离屏迁回均不会向 WS_CHILD 补发 WM_MOVE，
     // 导致微信(Qt)与 QQ(Electron/Chromium)内部缓存的屏幕坐标失步；按需异步补发真实客户区屏幕坐标。
     pub unsafe fn sync_screen_pos(&self) {
         let Some(e) = &self.embedded else { return };
@@ -1176,7 +1172,7 @@ impl Client {
         self.fit_child();
         self.sync_close_overlay(true);
     }
-    // 嵌入区边缘缩放覆盖层：覆盖宿主上/右/下外边缘 6 DIP 环（含右上/右下角 12 DIP 识别），
+    // 嵌入区边缘缩放覆盖层：覆盖宿主左、右、下外边缘 6 DIP（顶部由页签栏接管），
     // 位于微信关闭覆盖窗之下、客户端之上，仅当前活动客户端可见且宿主非最大化时显示。
     unsafe fn sync_edge_overlay(&self, active: bool, visible: bool) {
         let Some(e) = &self.embedded else { return };
@@ -1230,7 +1226,7 @@ impl Client {
             }
             return;
         }
-        let inner = CreateRectRgn(border, border, cr.right - border, cr.bottom - border);
+        let inner = CreateRectRgn(border, 0, cr.right - border, cr.bottom - border);
         if inner.is_null() || CombineRgn(outer, outer, inner, RGN_DIFF) == 0 {
             if !inner.is_null() {
                 DeleteObject(inner);

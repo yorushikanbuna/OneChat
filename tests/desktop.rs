@@ -3471,8 +3471,8 @@ fn stage2_frameless_layout_hittest_and_controls() {
 }
 
 #[test]
-fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
-    test_desktop("stage3-rail", |exe, mock, label| unsafe {
+fn stage3_tab_interactions_hover_edit_keyboard_and_theme() {
+    test_desktop("stage3-tabs", |exe, mock, label| unsafe {
         let wx1_proc = spawn(mock, "--exact mock_window", label);
         let wx2_proc = spawn(mock, "--exact mock_window", label);
         let wx1 = find(&wx1_proc, w!("Qt51514QWindowIcon"));
@@ -3488,23 +3488,22 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
 
         // 1) 方向键仅移动键盘焦点，绝不改变当前选中账号；按 Enter 才确认切换！
         assert_eq!(active_idx(host), 0);
-        send(host, WM_KEYDOWN, VK_DOWN as usize, 0);
-        assert_eq!(send(host, QUERY_STATE, 2, 0), 1, "Down arrow moves keyboard focus to row 1");
-        assert_eq!(active_idx(host), 0, "Down arrow must NOT switch active account");
+        send(host, WM_KEYDOWN, VK_RIGHT as usize, 0);
+        assert_eq!(send(host, QUERY_STATE, 2, 0), 1, "Right arrow moves keyboard focus to tab 1");
+        assert_eq!(active_idx(host), 0, "Right arrow must NOT switch active account");
         send(host, WM_KEYDOWN, VK_RETURN as usize, 0);
         assert_eq!(active_idx(host), 1, "Enter confirms switching to focused account");
-        send(host, WM_KEYDOWN, VK_UP as usize, 0);
+        send(host, WM_KEYDOWN, VK_LEFT as usize, 0);
         assert_eq!(send(host, QUERY_STATE, 2, 0), 0);
         assert_eq!(active_idx(host), 1);
         send(host, WM_KEYDOWN, VK_SPACE as usize, 0);
         assert_eq!(active_idx(host), 0, "Space confirms switching back");
 
-        // 2) 收起态悬停账号弹出无焦点身份提示卡（OneChat.HoverCard），绝不夺焦点
-        send(host, WM_COMMAND, 111, 0); // 收起
-        let acc0 = hit_pt(host, 1, 0);
-        send(host, WM_MOUSEMOVE, 0, acc0);
+        // 隔离桌面不持有实际鼠标，合成 WM_MOUSEMOVE 可能立即收到系统的 WM_MOUSELEAVE。
+        // 用方向键聚焦来稳定验证页签身份提示卡及其焦点行为。
+        send(host, WM_KEYDOWN, VK_LEFT as usize, 0);
         let mut tip = null_mut();
-        wait_for("collapsed hover card visible", || {
+        wait_for("focused tab card visible", || {
             tip = FindWindowW(w!("OneChat.HoverCard"), null());
             !tip.is_null() && IsWindowVisible(tip) != 0
         });
@@ -3569,22 +3568,19 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         send(menu, WM_KEYDOWN, VK_ESCAPE as usize, 0);
         wait_for("account menu closed", || IsWindow(menu) == 0);
 
-        // 5) 最小高度下底部按钮不溢出悬浮栏，且主题与折叠偏好跨重启保留
+        // 5) 最小高度下更多按钮仍位于顶部，且主题切换跨重启保留
         SetWindowPos(host, null_mut(), 40, 40, px(820), px(560), SWP_NOZORDER);
         thread::sleep(Duration::from_millis(80));
         let set_pt = hit_pt(host, 5, 0);
         assert!(set_pt >= 0);
         let set_y = (set_pt >> 16) as i16 as i32;
-        let mut cr = RECT::default();
-        GetClientRect(host, &mut cr);
-        assert!(set_y < cr.bottom - px(12), "bottom settings button stayed inside rail at min height");
+        assert!((px(6)..px(40)).contains(&set_y), "more button stayed in the top header");
         frame(host, "stage3_min_height_dark");
 
-        // 切换浅色 + 展开后退出并重启验证偏好保留
+        // 切换浅色后退出并重启验证偏好保留
         send(host, WM_COMMAND, 205, 0); // 浅色
-        send(host, WM_COMMAND, 111, 0); // 展开
         thread::sleep(Duration::from_millis(60));
-        frame(host, "stage3_expanded_light");
+        frame(host, "stage3_tabs_light");
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
 
@@ -3592,7 +3588,6 @@ fn stage3_rail_interactions_hover_edit_keyboard_and_theme() {
         let host2 = find(&app2, w!("OneChat.Host"));
         wait_for("restarted host visible", || IsWindowVisible(host2) != 0);
         let flags = send(host2, QUERY_STATE, 4, 0);
-        assert_eq!(flags & 1, 0, "expanded state persisted");
         assert_eq!(flags & 4, 0, "light theme persisted");
         send(host2, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app2.0.hProcess, 4000), WAIT_OBJECT_0);

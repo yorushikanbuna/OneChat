@@ -41,7 +41,7 @@ pub fn rank_unread_items(items: Vec<ui::ItemView>) -> Vec<ui::ItemView> {
         .into_iter()
         .filter(|item| item.embedded && item.unread)
         .collect();
-    // 有效未读数降序，同数保留原侧栏顺序（sort_by 为稳定排序）。
+    // 有效未读数降序，同数保留原页签顺序（sort_by 为稳定排序）。
     out.sort_by(|a, b| b.effective_count().cmp(&a.effective_count()));
     out
 }
@@ -223,7 +223,7 @@ impl Default for Settings {
 }
 
 fn is_account_key(key: &str) -> bool {
-    key.starts_with("wechat:account:") || key.starts_with("qq:account:")
+    key.starts_with("wechat:account:") || key.starts_with("qq:account:") || key == client::WECOM_MAIN_PROFILE
 }
 
 fn resolve_config_paths(
@@ -350,7 +350,7 @@ impl Settings {
                 next.push((key, c.note.clone()));
             }
         }
-        // 保留暂时关闭/离线的稳定账号键顺序，避免重启微信或 QQ 后顺序丢失。
+        // 保留暂时关闭/离线的稳定账号键顺序，避免客户端重启后顺序丢失。
         for (key, note) in &self.order {
             if next.len() >= 64 {
                 break;
@@ -564,6 +564,11 @@ unsafe fn installed_path(kind: Kind) -> Option<PathBuf> {
             let path = PathBuf::from(dir.trim_matches('"')).join(format!("{name}.exe"));
             (path.is_absolute() && path.is_file()).then_some(path)
         }),
+        Kind::WeCom => {
+            let exe = string_value(HKEY_CURRENT_USER, w!("Software\\Tencent\\WXWork"), w!("Executable"))?;
+            let path = PathBuf::from(exe.trim_matches('"'));
+            (path.is_absolute() && kind.matches_path(&path) && path.is_file()).then_some(path)
+        }
         Kind::Qq => [
             w!("SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ"),
             w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\QQ"),
@@ -584,6 +589,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
         let filter = wide(match kind {
             Kind::WeChat => "微信主程序\0Weixin.exe;WeChat.exe\0",
             Kind::Qq => "QQ 主程序\0QQ.exe\0",
+            Kind::WeCom => "企业微信主程序\0WXWork.exe\0",
         });
         let title = wide(&format!("选择{}安装目录中的主程序", kind.label()));
         let mut ofn = OPENFILENAMEW {
@@ -607,6 +613,7 @@ pub unsafe fn launch(host: HWND, kind: Kind) -> io::Result<()> {
         return Err(io::Error::other(match kind {
             Kind::WeChat => "请选择 Weixin.exe 或 WeChat.exe",
             Kind::Qq => "请选择 QQ.exe",
+            Kind::WeCom => "请选择 WXWork.exe",
         }));
     }
     std::process::Command::new(&path)

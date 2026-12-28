@@ -85,7 +85,6 @@ pub struct Canvas {
     write: IDWriteFactory,
     dc: ID2D1DCRenderTarget,
     dc_cache: TargetCache,
-    alpha_mode: D2D1_ALPHA_MODE,
     dcomp: Option<DCompSurface>,
     dcomp_retried: bool,
     active_dcomp: std::cell::Cell<bool>,
@@ -159,14 +158,11 @@ impl Canvas {
         Some(bmp)
     }
 
-    unsafe fn create_target_with_alpha(
-        factory: &ID2D1Factory,
-        alpha_mode: D2D1_ALPHA_MODE,
-    ) -> Result<(ID2D1DCRenderTarget, TargetCache)> {
+    unsafe fn create_target(factory: &ID2D1Factory) -> Result<(ID2D1DCRenderTarget, TargetCache)> {
         let target = D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: alpha_mode,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
             },
             ..Default::default()
         };
@@ -177,16 +173,8 @@ impl Canvas {
     }
 
     pub unsafe fn new() -> Result<Self> {
-        Self::new_with_alpha(D2D1_ALPHA_MODE_IGNORE)
-    }
-
-    pub unsafe fn new_premul() -> Result<Self> {
-        Self::new_with_alpha(D2D1_ALPHA_MODE_PREMULTIPLIED)
-    }
-
-    unsafe fn new_with_alpha(alpha_mode: D2D1_ALPHA_MODE) -> Result<Self> {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let (dc, dc_cache) = Self::create_target_with_alpha(&factory, alpha_mode)?;
+        let (dc, dc_cache) = Self::create_target(&factory)?;
         let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
         let specs = [
@@ -237,7 +225,6 @@ impl Canvas {
             write,
             dc,
             dc_cache,
-            alpha_mode,
             dcomp: None,
             dcomp_retried: false,
             active_dcomp: std::cell::Cell::new(false),
@@ -308,7 +295,7 @@ impl Canvas {
         if let Err(err) = self.dc.EndDraw(None, None) {
             if err.code() == D2DERR_RECREATE_TARGET {
                 if let Ok((dc, dc_cache)) =
-                    Self::create_target_with_alpha(&self.factory, self.alpha_mode)
+                    Self::create_target(&self.factory)
                 {
                     self.dc = dc;
                     self.dc_cache = dc_cache;
@@ -408,12 +395,6 @@ impl Canvas {
 
     pub(crate) unsafe fn clear(&self, rgb: u32) {
         self.active_target().0.Clear(Some(&color(rgb)));
-    }
-
-    pub(crate) unsafe fn clear_rgba(&self, r: f32, g: f32, b: f32, a: f32) {
-        self.active_target()
-            .0
-            .Clear(Some(&D2D1_COLOR_F { r, g, b, a }));
     }
 
     pub(crate) unsafe fn measure_text(&self, s: &str, font: usize) -> f32 {

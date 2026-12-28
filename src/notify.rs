@@ -1098,7 +1098,7 @@ impl NativeTrayHider {
 
         // Pass 3：为新接入且符合安全条件的客户端隐藏原生托盘图标。
         let need_new = clients.iter().any(|c| {
-            c.embedded.is_some()
+            c.kind != Kind::WeCom && c.embedded.is_some()
                 && !c.hidden_by_close()
                 && c.valid()
                 && !self.hidden.iter().any(|&(id, _)| id == c.id)
@@ -1128,6 +1128,7 @@ impl NativeTrayHider {
             }
             let taken: Vec<TrayIconTarget> = self.hidden.iter().map(|&(_, t)| t).collect();
             let target = match c.kind {
+                Kind::WeCom => None,
                 Kind::WeChat => find_wechat_uid_target(c.hwnd, &taken).or_else(|| {
                     if !all_wechat_embedded {
                         return None;
@@ -1291,16 +1292,17 @@ unsafe fn tray_pixels(mut rect: RECT, kind: Kind) -> Option<usize> {
         if BitBlt(mem, 0, 0, w, h, screen, rect.left, rect.top, SRCCOPY) != 0 {
             GdiFlush();
             let pixels = std::slice::from_raw_parts(ptr.cast::<u32>(), (w * h) as usize);
-            result = Some(match kind {
-                Kind::Qq => qq_ink(pixels, w as usize),
-                Kind::WeChat => pixels
+            result = match kind {
+                Kind::WeCom => None,
+                Kind::Qq => Some(qq_ink(pixels, w as usize)),
+                Kind::WeChat => Some(pixels
                     .iter()
                     .filter(|p| {
                         let [b, g, r, _] = p.to_le_bytes();
                         g > 130 && g.saturating_sub(r) > 30 && g.saturating_sub(b) > 30
                     })
-                    .count(),
-            });
+                    .count()),
+            };
         }
         SelectObject(mem, old);
         DeleteObject(bmp);

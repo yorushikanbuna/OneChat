@@ -620,6 +620,7 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
         Kind::WeChat => (px(20), px(56), px(76), px(132)),
         // QQ NT 96 DPI 的消息角标中心约 (42, 55)，位于微信采样范围上方。
         Kind::Qq => (px(20), px(40), px(64), px(74)),
+        Kind::WeCom => return None,
     };
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
@@ -675,6 +676,7 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     // QQ 的 D3D 窗口仅在合成帧中绘制角标。读取前后都校验容器归属。
     let composed = || capture(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0);
     let result = match kind {
+        Kind::WeCom => None,
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
         Kind::WeChat => {

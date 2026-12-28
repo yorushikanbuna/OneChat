@@ -1,10 +1,8 @@
 mod canvas;
 mod overlays;
-mod rail;
 
 use super::*;
 use client::{Client, Kind};
-use self::rail::{RAIL_FOOT_H, RAIL_PAD_TOP, RAIL_ROW_STRIDE};
 
 pub use canvas::Canvas;
 pub(crate) use canvas::{
@@ -17,7 +15,6 @@ pub use overlays::{
     show_popover_sized, validate_note, EditResult, HoverCard, KeepAliveAction, PopoverIcon,
     PopoverRow, PopupKeepAlive, ToastWindow, TrayUnreadPopup,
 };
-pub use rail::RailOverlay;
 
 pub const LAUNCH: usize = 102;
 pub const SCAN: usize = 103;
@@ -34,14 +31,6 @@ pub const WIN_MAX: usize = 117;
 pub const WIN_CLOSE: usize = 118;
 pub const PIN_FIRST: usize = 119;
 pub const DIALOG_REFRESH: u32 = WM_APP + 20;
-
-pub const RAIL_SELECT: u32 = WM_APP + 31;
-pub const RAIL_RCLICK: u32 = WM_APP + 32;
-pub const RAIL_ADD: u32 = WM_APP + 33;
-pub const RAIL_MORE: u32 = WM_APP + 34;
-pub const RAIL_RESET_FILTER: u32 = WM_APP + 35;
-pub const RAIL_REORDER: u32 = WM_APP + 36;
-pub const RAIL_HOVER: u32 = WM_APP + 37;
 
 pub const FILTER_UNREAD: usize = 112;
 pub const NEXT_UNREAD: usize = 113;
@@ -66,7 +55,8 @@ pub unsafe fn reduced_motion() -> bool {
     }
 }
 
-pub const VACANT_SIDE_W: i32 = 56;
+pub const HEADER_HEIGHT: i32 = 40;
+pub const ACCOUNT_TAB_WIDTH: f32 = 136.0;
 pub const MIN_CLIENT_W: i32 = 696;
 pub const MIN_HOST_H: i32 = 560;
 
@@ -76,97 +66,12 @@ pub fn kind_accent(kind: Kind) -> u32 {
     match kind {
         Kind::WeChat => 0x07C160,
         Kind::Qq => 0x0099FF,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RailSurface {
-    pub bg: u32,
-    pub active_bg: u32,
-    pub hover_bg: u32,
-    pub divider: u32,
-    pub icon: u32,
-    pub width_dip: f32,
-    pub top_safe_dip: f32,
-    pub bot_reserve_dip: f32,
-}
-
-pub fn rail_surface(kind: Kind, dark: bool) -> RailSurface {
-    match (kind, dark) {
-        (Kind::WeChat, false) => RailSurface {
-            bg: 0xE0E0E0,
-            active_bg: 0xD0D0D0,
-            hover_bg: 0xD6D6D6,
-            divider: 0xC6C6C6,
-            icon: 0x555555,
-            width_dip: 57.0,
-            top_safe_dip: 278.0,
-            bot_reserve_dip: 112.0,
-        },
-        (Kind::WeChat, true) => RailSurface {
-            bg: 0x262626,
-            active_bg: 0x343434,
-            hover_bg: 0x2E2E2E,
-            divider: 0x3A3A3A,
-            icon: 0xB8B8B8,
-            width_dip: 57.0,
-            top_safe_dip: 278.0,
-            bot_reserve_dip: 112.0,
-        },
-        (Kind::Qq, false) => RailSurface {
-            bg: 0xF5F5F5,
-            active_bg: 0xE7E7E7,
-            hover_bg: 0xEDEDED,
-            divider: 0xDCDCDC,
-            icon: 0x555555,
-            width_dip: 50.0,
-            top_safe_dip: 295.0,
-            bot_reserve_dip: 132.0,
-        },
-        (Kind::Qq, true) => RailSurface {
-            bg: 0x1B1B1B,
-            active_bg: 0x2A2A2A,
-            hover_bg: 0x232323,
-            divider: 0x303030,
-            icon: 0xB8B8B8,
-            width_dip: 50.0,
-            top_safe_dip: 295.0,
-            bot_reserve_dip: 132.0,
-        },
-    }
-}
-
-pub fn compute_rail_overlay_dip_rect(
-    client_h_dip: f32,
-    kind: Kind,
-    item_count: usize,
-    only_unread: bool,
-) -> [f32; 4] {
-    let surf = rail_surface(kind, false);
-    let n = item_count.max(if only_unread { 1 } else { 0 });
-    // 始终预留底部 28 DIP 供悬停才显示的 + / ⋯ 按钮使用，避免鼠标移入时头像跳动。
-    let desired_h = RAIL_PAD_TOP + (n as f32) * RAIL_ROW_STRIDE + RAIL_FOOT_H;
-    let avail_bot = (client_h_dip - surf.bot_reserve_dip).max(surf.top_safe_dip + 44.0);
-    let avail_h = (avail_bot - surf.top_safe_dip).max(44.0);
-    let dock_h = desired_h.min(avail_h);
-    let dock_top = (avail_bot - dock_h).max(surf.top_safe_dip);
-    [0.0, dock_top, surf.width_dip, dock_h]
-}
-
-pub fn side_width(show_vacant: bool) -> i32 {
-    if show_vacant {
-        VACANT_SIDE_W
-    } else {
-        0
+        Kind::WeCom => 0x227BD7,
     }
 }
 
 pub fn min_host_width() -> i32 {
     MIN_CLIENT_W
-}
-
-pub fn item_height() -> i32 {
-    44
 }
 
 pub fn scale(n: i32, dpi: i32) -> i32 {
@@ -183,14 +88,18 @@ pub unsafe fn rect(w: HWND) -> RECT {
     r
 }
 
-pub unsafe fn embed_area(host: HWND) -> RECT {
-    let r = rect(host);
+pub fn content_bounds(width: i32, height: i32, dpi: i32) -> RECT {
     RECT {
         left: 0,
-        top: 0,
-        right: r.right,
-        bottom: r.bottom,
+        top: scale(HEADER_HEIGHT, dpi).min(height),
+        right: width,
+        bottom: height,
     }
+}
+
+pub unsafe fn embed_area(host: HWND) -> RECT {
+    let r = rect(host);
+    content_bounds(r.right, r.bottom, GetDpiForWindow(host).max(96) as i32)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -201,9 +110,9 @@ pub enum Hit {
     Account(usize),
     NoUnreadReset,
     Add,
-    Filter,
-    NextUnread,
-    Settings,
+    More,
+    ScrollBack,
+    ScrollForward,
     WinMin,
     WinMax,
     WinClose,
@@ -262,6 +171,7 @@ impl From<&Client> for ItemView {
             match c.kind {
                 Kind::Qq => format!("Q{}", c.number),
                 Kind::WeChat => format!("{:02}", c.number),
+                Kind::WeCom => "企".to_owned(),
             }
         };
         let state = if c.embedded.is_some() {
@@ -297,17 +207,14 @@ pub struct Layout {
     pub dpi: i32,
     pub w_dip: f32,
     pub h_dip: f32,
-    pub side_px: i32,
     pub embed: RECT,
-    pub rail: [f32; 4],
     pub account_clip: [f32; 4],
     pub account_rows: Vec<[f32; 4]>,
     pub no_unread_btn: Option<[f32; 4]>,
     pub add_btn: [f32; 4],
-    pub filter_btn: [f32; 4],
-    pub next_btn: [f32; 4],
-    pub divider_y: f32,
-    pub settings_btn: [f32; 4],
+    pub more_btn: [f32; 4],
+    pub scroll_back: Option<[f32; 4]>,
+    pub scroll_forward: Option<[f32; 4]>,
     pub max_scroll: f32,
     pub show_vacant: bool,
     pub win_min: [f32; 4],
@@ -339,69 +246,43 @@ pub fn compute_layout(
     visible_count: usize,
     only_unread: bool,
     current_state: Option<(bool, usize)>, // None = empty, Some((embedded, pending_free))
-    scroll_y: f32,
+    scroll_x: f32,
 ) -> Layout {
     let dpi = dpi.max(96);
     let show_vacant = !current_state.is_some_and(|(embedded, _)| embedded);
-    let side_dip = side_width(show_vacant) as f32;
-    let side_px = scale(side_width(show_vacant), dpi);
     let w_dip = client_w as f32 * 96.0 / dpi as f32;
     let h_dip = client_h as f32 * 96.0 / dpi as f32;
-    let rail = if show_vacant {
-        [0.0, 0.0, side_dip, h_dip.max(0.0)]
+    let header = HEADER_HEIGHT as f32;
+    let win_close = [w_dip - 46.0, 0.0, 46.0, header];
+    let win_max = [win_close[0] - 46.0, 0.0, 46.0, header];
+    let win_min = [win_max[0] - 46.0, 0.0, 46.0, header];
+    let right = if show_vacant { win_min[0] } else { w_dip - 8.0 };
+    let more_btn = [right - 40.0, 0.0, 40.0, header];
+    let add_btn = [more_btn[0] - 36.0, 0.0, 36.0, header];
+    // 留一段连续标题栏用于拖动窗口，即使账号很多也不会被页签填满。
+    let tab_right = (add_btn[0] - 48.0).max(44.0);
+    let content_w = visible_count as f32 * ACCOUNT_TAB_WIDTH;
+    let (scroll_back, scroll_forward) = if content_w > tab_right - 44.0 {
+        (
+            Some([44.0, 0.0, 26.0, header]),
+            Some([tab_right - 26.0, 0.0, 26.0, header]),
+        )
     } else {
-        [0.0, 0.0, 0.0, 0.0]
+        (None, None)
     };
+    let tab_left = if scroll_back.is_some() { 70.0 } else { 44.0 };
+    let tab_right = if scroll_forward.is_some() { tab_right - 26.0 } else { tab_right };
+    let account_clip = [tab_left, 0.0, (tab_right - tab_left).max(0.0), header];
+    let max_scroll = (content_w - account_clip[2]).max(0.0);
+    let scroll = scroll_x.clamp(0.0, max_scroll);
+    let account_rows = (0..visible_count)
+        .map(|i| [tab_left + i as f32 * ACCOUNT_TAB_WIDTH - scroll, 0.0, ACCOUNT_TAB_WIDTH, header])
+        .collect();
+    let no_unread_btn = (visible_count == 0 && only_unread)
+        .then_some([tab_left, 0.0, 132.0, header]);
 
-    let bot_gap = 4.0;
-    let btn_size = 36.0;
-    let div_h = 9.0;
-    let bot_total = 8.0 + btn_size * 3.0 + bot_gap * 2.0 + div_h + 10.0;
-    let bot_top = (h_dip - bot_total).max(60.0);
-
-    let bot_btn = |y: f32| -> [f32; 4] {
-        [(side_dip - btn_size) / 2.0, y, btn_size, btn_size]
-    };
-    let filter_y = bot_top + 8.0;
-    let next_y = filter_y + btn_size + bot_gap;
-    let divider_y = next_y + btn_size + 4.0;
-    let settings_y = divider_y + 5.0 + bot_gap;
-
-    let account_clip = [0.0, 12.0, side_dip, (bot_top - 12.0).max(0.0)];
-    let row_h = item_height() as f32;
-    let row_gap = 4.0;
-
-    let mut content_h = 0.0f32;
-    if visible_count == 0 && only_unread {
-        content_h += 56.0;
-    } else if visible_count > 0 {
-        content_h += visible_count as f32 * row_h + (visible_count.saturating_sub(1)) as f32 * row_gap;
-    }
-    let add_gap = if content_h > 0.0 { 6.0 } else { 0.0 };
-    let add_y_unscrolled = content_h + add_gap;
-    let total_content = add_y_unscrolled + row_h + 8.0;
-    let max_scroll = (total_content - account_clip[3]).max(0.0);
-    let scroll = scroll_y.clamp(0.0, max_scroll);
-
-    let mut account_rows = Vec::with_capacity(visible_count);
-    for i in 0..visible_count {
-        let y = account_clip[1] + i as f32 * (row_h + row_gap) - scroll;
-        account_rows.push([0.0, y, side_dip, row_h]);
-    }
-    let no_unread_btn = if visible_count == 0 && only_unread {
-        Some([6.0, account_clip[1] + 6.0 - scroll, (side_dip - 12.0).max(0.0), 44.0])
-    } else {
-        None
-    };
-    let add_btn = [0.0, account_clip[1] + add_y_unscrolled - scroll, side_dip, row_h];
-
-    let win_y = 0.0;
-    let win_close = [(w_dip - 46.0).max(side_dip), win_y, 46.0, 32.0];
-    let win_max = [win_close[0] - 46.0, win_y, 46.0, 32.0];
-    let win_min = [win_max[0] - 46.0, win_y, 46.0, 32.0];
-
-    let cx = side_dip + (w_dip - side_dip).max(0.0) / 2.0;
-    let cy = h_dip / 2.0;
+    let cx = w_dip / 2.0;
+    let cy = (header + h_dip) / 2.0;
     let (hero_primary, hero_secondary, hero_link) = if !show_vacant {
         (None, None, None)
     } else if let Some((_, pending_free)) = current_state {
@@ -425,22 +306,14 @@ pub fn compute_layout(
         dpi,
         w_dip,
         h_dip,
-        side_px,
-        embed: RECT {
-            left: side_px,
-            top: 0,
-            right: client_w,
-            bottom: client_h,
-        },
-        rail,
+        embed: content_bounds(client_w, client_h, dpi),
         account_clip,
         account_rows,
         no_unread_btn,
         add_btn,
-        filter_btn: bot_btn(filter_y),
-        next_btn: bot_btn(next_y),
-        divider_y,
-        settings_btn: bot_btn(settings_y),
+        more_btn,
+        scroll_back,
+        scroll_forward,
         max_scroll,
         show_vacant,
         win_min,
@@ -454,16 +327,13 @@ pub fn compute_layout(
 
 impl Layout {
     pub fn hit_test_dip(&self, x: f32, y: f32) -> Hit {
-        if !self.show_vacant {
-            return Hit::None;
-        }
-        if contains(self.win_close, x, y) {
+        if self.show_vacant && contains(self.win_close, x, y) {
             return Hit::WinClose;
         }
-        if contains(self.win_max, x, y) {
+        if self.show_vacant && contains(self.win_max, x, y) {
             return Hit::WinMax;
         }
-        if contains(self.win_min, x, y) {
+        if self.show_vacant && contains(self.win_min, x, y) {
             return Hit::WinMin;
         }
         if self.hero_primary.is_some_and(|r| contains(r, x, y)) {
@@ -475,14 +345,17 @@ impl Layout {
         if self.hero_link.is_some_and(|r| contains(r, x, y)) {
             return Hit::HeroLink;
         }
-        if contains(self.filter_btn, x, y) {
-            return Hit::Filter;
+        if contains(self.more_btn, x, y) {
+            return Hit::More;
         }
-        if contains(self.next_btn, x, y) {
-            return Hit::NextUnread;
+        if contains(self.add_btn, x, y) {
+            return Hit::Add;
         }
-        if contains(self.settings_btn, x, y) {
-            return Hit::Settings;
+        if self.scroll_back.is_some_and(|r| contains(r, x, y)) {
+            return Hit::ScrollBack;
+        }
+        if self.scroll_forward.is_some_and(|r| contains(r, x, y)) {
+            return Hit::ScrollForward;
         }
         if contains(self.account_clip, x, y) {
             for (i, &r) in self.account_rows.iter().enumerate() {
@@ -493,15 +366,8 @@ impl Layout {
             if self.no_unread_btn.is_some_and(|r| contains(r, x, y)) {
                 return Hit::NoUnreadReset;
             }
-            if contains(self.add_btn, x, y) {
-                return Hit::Add;
-            }
-            return Hit::Caption;
         }
-        if x < self.side_px as f32 * 96.0 / self.dpi as f32 {
-            return Hit::Caption;
-        }
-        if y < 48.0 {
+        if (0.0..HEADER_HEIGHT as f32).contains(&y) {
             return Hit::Caption;
         }
         Hit::None
@@ -509,12 +375,16 @@ impl Layout {
 
     pub fn hit_rect(&self, hit: Hit) -> Option<[f32; 4]> {
         match hit {
-            Hit::Account(i) => self.account_rows.get(i).copied(),
+            Hit::Account(i) => self.account_rows.get(i).and_then(|&[x, y, w, h]| {
+                let left = x.max(self.account_clip[0]);
+                let right = (x + w).min(self.account_clip[0] + self.account_clip[2]);
+                (left < right).then_some([left, y, right - left, h])
+            }),
             Hit::NoUnreadReset => self.no_unread_btn,
             Hit::Add => Some(self.add_btn),
-            Hit::Filter => Some(self.filter_btn),
-            Hit::NextUnread => Some(self.next_btn),
-            Hit::Settings => Some(self.settings_btn),
+            Hit::More => Some(self.more_btn),
+            Hit::ScrollBack => self.scroll_back,
+            Hit::ScrollForward => self.scroll_forward,
             Hit::WinMin => self.show_vacant.then_some(self.win_min),
             Hit::WinMax => self.show_vacant.then_some(self.win_max),
             Hit::WinClose => self.show_vacant.then_some(self.win_close),
@@ -526,18 +396,38 @@ impl Layout {
     }
 }
 
+#[test]
+fn top_tabs_do_not_overlap_the_embedded_client_or_overflow_controls() {
+    for dpi in [96, 144, 192] {
+        let w = scale(696, dpi);
+        let h = scale(560, dpi);
+        let full = compute_layout(w, h, dpi, 3, false, Some((true, 0)), 0.0);
+        assert_eq!((full.embed.left, full.embed.top, full.embed.right, full.embed.bottom), (0, scale(40, dpi), w, h));
+        assert_eq!(full.hit_test_dip(70.0, 20.0), Hit::Account(0));
+        assert_eq!(full.hit_test_dip(70.0, 40.0), Hit::None);
+        assert!(full.hit_rect(Hit::WinClose).is_none());
+        assert!(full.scroll_forward.is_none());
+        let overflow = compute_layout(w, h, dpi, 10, false, Some((true, 0)), f32::MAX);
+        assert!(overflow.hit_rect(Hit::Account(0)).is_none());
+        let [x, _, width, _] = overflow.hit_rect(Hit::Account(9)).unwrap();
+        assert_eq!(overflow.hit_test_dip(x + width / 2.0, 20.0), Hit::Account(9));
+        let [x, _, width, _] = overflow.scroll_forward.unwrap();
+        assert_eq!(overflow.hit_test_dip(x + width / 2.0, 20.0), Hit::ScrollForward);
+        let empty = compute_layout(w, h, dpi, 0, true, None, 0.0);
+        assert_eq!(empty.hit_test_dip(70.0, 20.0), Hit::NoUnreadReset);
+        assert_eq!(empty.hit_test_dip(680.0, 20.0), Hit::WinClose);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub frame: u32,
-    pub rail: u32,
     pub ground: u32,
     pub paper: u32,
     pub muted: u32,
-    pub rail_hover: u32,
     pub hover: u32,
     pub ink: u32,
     pub minor: u32,
-    pub rail_icon: u32,
     pub accent: u32,
     pub on_accent: u32,
     pub indicator: u32,
@@ -586,15 +476,12 @@ pub fn palette(dark: bool) -> Palette {
         let gray = unsafe { sys_rgb(COLOR_GRAYTEXT) };
         return Palette {
             frame: win,
-            rail: win,
             ground: win,
             paper: win,
             muted: btn,
-            rail_hover: hi,
             hover: hi,
             ink: text,
             minor: gray,
-            rail_icon: text,
             accent: hi,
             on_accent: hi_text,
             indicator: hi,
@@ -610,15 +497,12 @@ pub fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
             frame: 0x1B1B1B,
-            rail: 0x222222,
             ground: 0x141414,
             paper: 0x242424,
             muted: 0x2B2B2B,
-            rail_hover: 0x353535,
             hover: 0x323232,
             ink: 0xECECEC,
             minor: 0xA0A0A0,
-            rail_icon: 0xC8C8C8,
             accent: 0x4CC2FF,
             on_accent: 0x141414,
             indicator: 0x07C160,
@@ -633,15 +517,12 @@ pub fn palette(dark: bool) -> Palette {
     } else {
         Palette {
             frame: 0xEAEAEA,
-            rail: 0xE6E6E6,
             ground: 0xFAFAFA,
             paper: 0xFFFFFF,
             muted: 0xEFEFEF,
-            rail_hover: 0xDCDCDC,
             hover: 0xEAEAEA,
             ink: 0x1F1F1F,
             minor: 0x6E6E6E,
-            rail_icon: 0x555555,
             accent: 0x0078D4,
             on_accent: 0xFFFFFF,
             indicator: 0x07C160,
@@ -678,22 +559,10 @@ unsafe fn apply_window_outline(w: HWND, dark: bool, border: Option<u32>) {
     }
 }
 
-pub unsafe fn apply_flat_overlay_window(w: HWND, dark: bool) {
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    let ncrp = 1i32; // DWMNCRP_DISABLED，去除 DWM 投影与非客户区装饰
-    DwmSetWindowAttribute(w, 2, (&ncrp as *const i32).cast(), 4);
-    let dark_v = dark as i32;
-    DwmSetWindowAttribute(w, 20, (&dark_v as *const i32).cast(), 4);
-    let corner = 1i32; // DWMWCP_DONOTROUND，直角贴合客户端左栏
-    DwmSetWindowAttribute(w, 33, (&corner as *const i32).cast(), 4);
-    let border = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE，零外边框
-    DwmSetWindowAttribute(w, 34, (&border as *const u32).cast(), 4);
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SurfaceBg {
     pub frame_rgb: u32,
-    pub transparent_from_x: Option<i32>,
+    pub transparent_from_y: Option<i32>,
 }
 
 pub(crate) fn compute_surface_bg(
@@ -701,27 +570,28 @@ pub(crate) fn compute_surface_bg(
     glass_host: bool,
     show_vacant: bool,
     active_item: Option<&ItemView>,
-    side_px: i32,
+    top_px: i32,
 ) -> SurfaceBg {
-    // 仅在玻璃宿主生效且当前右侧实际显示已嵌入微信时对嵌入区打透明孔，空态/QQ/非玻璃均保持全不透明。
-    let transparent_from_x = if glass_host
+    // 玻璃宿主中的微信嵌入区保持透明；页签栏和其他状态保持不透明。
+    let transparent_from_y = if glass_host
         && !show_vacant
         && active_item.is_some_and(|item| item.embedded && item.kind == Kind::WeChat)
     {
-        Some(side_px.max(0))
+        Some(top_px.max(0))
     } else {
         None
     };
     SurfaceBg {
         frame_rgb,
-        transparent_from_x,
+        transparent_from_y,
     }
 }
 
 #[derive(Clone, Default)]
 pub struct HostView {
-    pub dark: bool,
+    pub header_rgb: Option<u32>,
     pub only_unread: bool,
+    pub dark: bool,
     pub maximized: bool,
     pub visible_items: Vec<ItemView>,
     pub active_id: Option<u64>,
@@ -732,12 +602,6 @@ pub struct HostView {
     pub focus: Hit,
     pub keyboard_focus: bool,
     pub drag: Option<(u64, usize)>,
-    #[allow(dead_code)]
-    pub tile_scales: HashMap<u64, f32>,
-    #[allow(dead_code)]
-    pub text_alpha: f32,
-    #[allow(dead_code)]
-    pub reduced_motion: bool,
     pub qq_classic_count: usize,
 }
 

@@ -39,8 +39,8 @@ pub(crate) fn extract_avatar(
         [src[p], src[p + 1], src[p + 2]]
     };
     let (mut l, mut t, mut r, mut b) = (ox, oy, ox + rw, oy + rh);
-    // 仅对微信矩形圆角头像按外侧导航栏底色去除均匀 padding 外边；QQ 头像本身为圆形，避免深色边缘误裁偏心。
-    if kind == Kind::WeChat {
+    // 矩形头像按导航区底色裁去均匀外边。QQ 圆形头像保留完整边缘。
+    if kind != Kind::Qq {
         let nav_bg = sample_px(ox, oy);
         let is_bg = |x: usize, y: usize| -> bool {
             let c = sample_px(x, y);
@@ -324,7 +324,7 @@ pub(super) unsafe fn capture_avatar_from_rect(
         return None;
     }
     let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-    let max_x = (if kind == Kind::WeChat { 96 } else { 260 } * dpi + 48) / 96;
+    let max_x = (if kind == Kind::Qq { 260 } else { 96 } * dpi + 48) / 96;
     let max_y = (160 * dpi + 48) / 96;
     if tl.x < 0 || tl.y < 0 || rb.x > max_x || rb.y > max_y || rb.x <= tl.x || rb.y <= tl.y {
         return None;
@@ -478,6 +478,24 @@ pub(super) unsafe fn capture_avatar_from_rect(
     }
     capture(hwnd, 0, 0, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
         .or_else(|| capture(hwnd, 0, 0, PW_CLIENTONLY))
+}
+
+// 企业微信的 UIA 只公开主窗与标题栏。按客户区坐标及 DPI 定位原生头像。
+pub(super) unsafe fn probe_wecom_avatar(hwnd: HWND, allow_screen: bool) -> Option<Avatar> {
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let mut origin = POINT::default();
+    if ClientToScreen(hwnd, &mut origin) == 0 {
+        return None;
+    }
+    let at = |x, y| (origin.x + ui::scale(x, dpi), origin.y + ui::scale(y, dpi));
+    let (left, top) = at(15, 20);
+    let (right, bottom) = at(51, 56);
+    capture_avatar_from_rect(
+        hwnd,
+        Kind::WeCom,
+        windows::Win32::Foundation::RECT { left, top, right, bottom },
+        allow_screen,
+    )
 }
 
 // 在微信左栏纯色顶部区域（57x92 DIP）定位圆角方形头像矩形，兜底适配 UIA 树被关闭的微信 4.x。

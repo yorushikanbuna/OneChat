@@ -37,7 +37,7 @@ pub(super) fn next_preview_probe_delay_secs(
         (Kind::Qq, false, true, _) => 6,
         (Kind::Qq, false, false, _) => 2,
         (Kind::WeChat, false, false, 0..=2) => 2 << empty_retries,
-        (Kind::WeChat, false, _, _) => 60,
+        (Kind::WeChat | Kind::WeCom, false, _, _) => 60,
     }
 }
 
@@ -174,7 +174,7 @@ impl App {
     }
 
     unsafe fn pending(&self) -> Option<usize> {
-        // 规范第 06 节：管理器托盘未读直达按有效未读数降序，同数按侧栏顺序优先（纯红点保底计 1）。
+        // 规范第 06 节：管理器托盘未读直达按有效未读数降序，同数按页签顺序优先（纯红点保底计 1）。
         let candidates: Vec<(usize, u32)> = self
             .clients
             .iter()
@@ -229,7 +229,7 @@ impl App {
     unsafe fn schedule_preview_probes(&mut self) {
         let now = Instant::now();
         for c in &mut self.clients {
-            if c.embedded.is_none() || !c.valid() {
+            if c.embedded.is_none() || !c.valid() || c.kind == Kind::WeCom {
                 continue;
             }
             if !c.unread() {
@@ -274,10 +274,12 @@ impl App {
         }
     }
 
-    pub(super) unsafe fn update_badges_inner(&mut self, update_rail: bool) {
+    pub(super) unsafe fn update_badges_inner(&mut self, redraw: bool) {
         self.schedule_preview_probes();
         self.pulse.sync(self.host, self.pending().is_some());
-        self.sync_render_inner(update_rail);
+        if redraw {
+            self.sync_render();
+        }
         let unread = self.unread();
         let title = if unread > 0 {
             format!("OneChat · {unread} 个窗口有未读消息")
@@ -292,13 +294,15 @@ impl App {
         }
         self.taskbar_badge.sync(self.host, self.total_unread());
         self.update_tray();
-        self.invalidate_host();
+        if redraw {
+            self.invalidate_host();
+        }
     }
 
     pub(super) unsafe fn probe_accounts(&mut self) {
         let now = Instant::now();
         for c in &mut self.clients {
-            let need_account = c.account.is_none() && c.account_probes < 8;
+            let need_account = c.kind != Kind::WeCom && c.account.is_none() && c.account_probes < 8;
             // 后台账号也要补采，但不能从重叠的桌面位置取图。
             let need_avatar = prepare_avatar_probe(c, now)
                 && IsIconic(c.hwnd) == 0
@@ -509,6 +513,9 @@ impl App {
                     changed = true;
                 }
             }
+            if c.kind == Kind::WeCom {
+                continue;
+            }
             let now = Instant::now();
             let is_qq = c.kind == Kind::Qq;
             let is_parked = c.parked();
@@ -555,7 +562,8 @@ impl App {
         if refit_recovered {
             self.schedule_fit_retry(true);
         }
-        if changed {
+        let header_changed = self.sample_header_color();
+        if changed || header_changed {
             self.update_badges();
         } else {
             self.schedule_preview_probes();
@@ -570,7 +578,7 @@ impl App {
         let Some(c) = self.current() else {
             return;
         };
-        if !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
+        if c.kind == Kind::WeCom || !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
             return;
         }
         let is_qq = c.kind == Kind::Qq;
@@ -597,7 +605,7 @@ impl App {
         }) {
             return;
         }
-        if !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
+        if c.kind == Kind::WeCom || !c.valid() || c.parked() || c.hidden_by_close() || !c.unread() {
             return;
         }
         let Some(e) = &mut c.embedded else {
@@ -622,7 +630,7 @@ impl App {
         if let Some(c) = self
             .clients
             .get(i)
-            .filter(|c| c.valid() && !c.hidden_by_close())
+            .filter(|c| c.kind != Kind::WeCom && c.valid() && !c.hidden_by_close())
         {
             if let Some(e) = &c.embedded {
                 let cancel_gen = client::cancel_focus_unread();
@@ -737,7 +745,7 @@ impl App {
 }
 
 pub(super) fn pick_unread_target(candidates: &[(usize, u32)]) -> Option<usize> {
-    // 有效未读数降序，同数按侧栏顺序（索引升序）优先。
+    // 有效未读数降序，同数按页签顺序（索引升序）优先。
     candidates
         .iter()
         .copied()

@@ -58,14 +58,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
         app.clear_qq_curtain();
         app.modal_open = true;
         client::set_pane_modal_open(true);
-        let keep_rail = matches!(
-            modal,
-            PendingModal::TrayMenu | PendingModal::AccountMenu(..) | PendingModal::RailMoreMenu(_)
-        );
-        app.keep_rail_during_modal = keep_rail;
-        if !keep_rail {
-            app.rail_overlay.hide();
-        }
         let dark = app.dark;
         let theme = app.settings.theme;
         let unread_items = app.unread_items();
@@ -167,7 +159,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                     dlg,
                                     cur_dark,
                                     "启用开机自动启动？",
-                                    "将在当前用户登录项添加 OneChat。\n不会自动登录微信或 QQ 账号。",
+                                    "将在当前用户登录项添加 OneChat。\n不会自动登录聊天账号。",
                                     "启用",
                                     false,
                                 )
@@ -259,7 +251,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         host,
                         cur_dark,
                         "退出 OneChat？",
-                        "已接入的窗口将恢复独立运行。\n微信和 QQ 会保持登录，不会被关闭。",
+                        "已接入的窗口将恢复独立运行。\n各应用会保持登录，不会被关闭。",
                         "退出",
                         true,
                     ) {
@@ -538,7 +530,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         if let Ok(mut state) = cell.try_borrow_mut() {
                             if let Some(app) = state.as_mut() {
                                 app.modal_open = false;
-                                app.keep_rail_during_modal = false;
                                 client::set_pane_modal_open(false);
                                 match act {
                                     1 => {
@@ -560,7 +551,6 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                     }
                                     _ => {}
                                 }
-                                app.sync_rail_overlay();
                             }
                         }
                     });
@@ -568,14 +558,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 }
             }
         }
-        PendingModal::RailMoreMenu(anchor) => {
-            APP.with(|cell| {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    if let Some(app) = state.as_mut() {
-                        app.rail_overlay.set_more_open(true);
-                    }
-                }
-            });
+        PendingModal::TabMoreMenu(anchor) => {
             let rows = vec![
                 ui::PopoverRow::Action {
                     id: ui::FILTER_UNREAD,
@@ -619,23 +602,14 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                     danger: false,
                 },
             ];
-            let choice = ui::show_popover_sized(host, dark, "更多操作", rows, Some(anchor), 184, true);
-            APP.with(|cell| {
-                if let Ok(mut state) = cell.try_borrow_mut() {
-                    if let Some(app) = state.as_mut() {
-                        app.rail_overlay.set_more_open(false);
-                    }
-                }
-            });
+            let choice = ui::show_popover_sized(host, dark, "更多操作", rows, Some(anchor), 184, false);
             if let Some(act) = choice {
                 APP.with(|cell| {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if let Some(app) = state.as_mut() {
                             app.modal_open = false;
-                            app.keep_rail_during_modal = false;
                             client::set_pane_modal_open(false);
                             app.command(act, 0);
-                            app.sync_rail_overlay();
                         }
                     }
                 });
@@ -647,9 +621,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
                 app.modal_open = false;
-                app.keep_rail_during_modal = false;
                 client::set_pane_modal_open(false);
-                app.sync_rail_overlay();
                 if do_exit {
                     app.command(desktop::EXIT, 0);
                 } else if let Some(next_modal) = followup {

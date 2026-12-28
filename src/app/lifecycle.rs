@@ -140,10 +140,9 @@ impl App {
             return sync.restored;
         }
         let area = ui::embed_area(self.host);
-        // 先放置嵌入客户端窗口再同步透明寄生左栏，避免恢复瞬间左栏先浮现露出旧底色。
-        self.sync_render_inner(false);
         self.position_clients(area, reorder);
-        self.sync_rail_overlay();
+        self.sample_header_color();
+        self.sync_render();
         self.invalidate_host();
         sync.restored
     }
@@ -170,12 +169,11 @@ impl App {
         } else {
             wp.rcNormalPosition
         };
-        let area = RECT {
-            left: 0,
-            top: 0,
-            right: (rect.right - rect.left).max(100),
-            bottom: (rect.bottom - rect.top).max(100),
-        };
+        let area = ui::content_bounds(
+            (rect.right - rect.left).max(100),
+            (rect.bottom - rect.top).max(100),
+            GetDpiForWindow(self.host).max(96) as i32,
+        );
         let Some(a) = self.active_index() else {
             return;
         };
@@ -541,6 +539,11 @@ impl App {
             self.clients[i].acknowledge();
             self.tray_flash.acknowledge(self.clients[i].number);
         }
+        if !same_account {
+            if let Some(vis) = self.visible_indices().iter().position(|&idx| idx == i) {
+                self.ensure_visible_tab(vis);
+            }
+        }
         self.update_badges_inner(!switching);
         let already_laid_out = same_account
             && self.deferred_work.is_none()
@@ -583,7 +586,6 @@ impl App {
                 return;
             }
             self.clients[i].place(area, true, true, false, true);
-            self.sync_rail_overlay();
             let mut old_deferred = false;
             if let Some(p) = prev_idx {
                 if p != i
@@ -607,8 +609,8 @@ impl App {
                 self.deferred_work = Some(DeferredWork::SyncOnly);
             }
             self.schedule_fit_retry(true);
-            // 只重绘左侧悬浮栏区域，绝不闪右侧已嵌入客户端。
-            self.invalidate_host();
+            self.sample_header_color();
+            self.redraw_host();
         } else if !already_laid_out {
             let pause = badge::pause_guard_for(
                 self.clients[i].hwnd as usize,
@@ -676,10 +678,24 @@ impl App {
         });
         let startup_auto_attach = std::mem::take(&mut self.startup_auto_attach);
         let mut changed = self.clients.len() != n;
+        if changed {
+            self.header_colors.retain(|id, _| self.clients.iter().any(|c| c.id == *id));
+        }
         let mut added = 0usize;
         for mut c in client::discover() {
             if self.clients.iter().any(|old| old.hwnd == c.hwnd) {
                 continue;
+            }
+            // 企业微信主窗不公开登录名。为当前 Windows 用户下的首个主窗保留一个配置标识。
+            if c.kind == Kind::WeCom && !self.clients.iter().any(|old| {
+                old.account.as_deref() == Some(client::WECOM_MAIN_PROFILE)
+            }) {
+                c.account = Some(client::WECOM_MAIN_PROFILE.to_owned());
+                if let Some(profile) = self.settings.profile_for(&c) {
+                    c.tone = profile.tone;
+                    c.badge_mode = profile.resolved_mode();
+                    c.avatar_path = profile.avatar_path;
+                }
             }
             if let Some(name) = self.settings.note_for(&c) {
                 c.note = name;

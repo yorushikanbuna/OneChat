@@ -228,23 +228,23 @@ impl DCompSurface {
         top: f32,
         width: f32,
         height: f32,
-        split_x: Option<f32>,
+        split_y: Option<f32>,
         frame_rgb: u32,
     ) {
-        // 使用 PRIMITIVE_BLEND_COPY 精确写入 alpha=1.0（侧栏/非玻璃）与 alpha=0.0（微信透明区），
+        // 使用 PRIMITIVE_BLEND_COPY 精确写入 alpha=1.0（顶部/非玻璃）与 alpha=0.0（微信透明区），
         // 严格遵守 PushAxisAlignedClip，绝不调用会越界污染 DComp 共享图集的 Clear()。
         self.d2d_dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
-        match split_x {
-            Some(sx) if sx < width => {
-                let split = sx.clamp(0.0, width);
+        match split_y {
+            Some(sy) if sy < height => {
+                let split = sy.clamp(0.0, height);
                 if split > 0.0 {
                     self.cache.brush.SetColor(&color(frame_rgb));
                     self.d2d_dc.FillRectangle(
                         &D2D_RECT_F {
                             left,
                             top,
-                            right: left + split,
-                            bottom: top + height,
+                            right: left + width,
+                            bottom: top + split,
                         },
                         &self.cache.brush,
                     );
@@ -257,8 +257,8 @@ impl DCompSurface {
                 });
                 self.d2d_dc.FillRectangle(
                     &D2D_RECT_F {
-                        left: left + split,
-                        top,
+                        left,
+                        top: top + split,
                         right: left + width,
                         bottom: top + height,
                     },
@@ -315,7 +315,7 @@ impl DCompSurface {
                 offset.y as f32,
                 self.surf_w as f32,
                 self.surf_h as f32,
-                bg.transparent_from_x.map(|x| x as f32),
+                bg.transparent_from_y.map(|x| x as f32),
                 bg.frame_rgb,
             );
             self.d2d_dc.PopAxisAlignedClip();
@@ -381,7 +381,7 @@ impl DCompSurface {
             D2D1_ANTIALIAS_MODE_ALIASED,
         );
         self.set_translation(offset.x as f32 * scale, offset.y as f32 * scale);
-        let split_dip = bg.transparent_from_x.map(|x| x as f32 * scale);
+        let split_dip = bg.transparent_from_y.map(|x| x as f32 * scale);
         self.fill_bg_rects(
             0.0,
             0.0,
@@ -390,15 +390,15 @@ impl DCompSurface {
             split_dip,
             bg.frame_rgb,
         );
-        // 透明微信态整窗重绘时把后续侧栏绘制额外裁剪在侧栏宽度内，确保右侧嵌入区 100% 保持 alpha=0。
-        let extra_clip = if let Some(sx) = bg.transparent_from_x {
-            if update_w > sx {
+        // 透明微信态整窗重绘时把后续绘制裁剪在页签栏高度内，确保下方嵌入区 100% 保持 alpha=0。
+        let extra_clip = if let Some(sy) = bg.transparent_from_y {
+            if update_h > sy {
                 self.d2d_dc.PushAxisAlignedClip(
                     &D2D_RECT_F {
                         left: 0.0,
                         top: 0.0,
-                        right: sx as f32 * scale,
-                        bottom: update_h as f32 * scale,
+                        right: update_w as f32 * scale,
+                        bottom: sy as f32 * scale,
                     },
                     D2D1_ANTIALIAS_MODE_ALIASED,
                 );
@@ -587,34 +587,34 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
         compute_surface_bg(0xE2EBFA, true, false, Some(&wx_emb), 216),
         SurfaceBg {
             frame_rgb: 0xE2EBFA,
-            transparent_from_x: Some(216),
+            transparent_from_y: Some(216),
         }
     );
     assert_eq!(
         compute_surface_bg(0xE2EBFA, true, false, Some(&wx_emb), 88),
         SurfaceBg {
             frame_rgb: 0xE2EBFA,
-            transparent_from_x: Some(88),
+            transparent_from_y: Some(88),
         }
     );
     assert_eq!(
-        compute_surface_bg(0xE2EBFA, false, false, Some(&wx_emb), 216).transparent_from_x,
+        compute_surface_bg(0xE2EBFA, false, false, Some(&wx_emb), 216).transparent_from_y,
         None
     );
     assert_eq!(
-        compute_surface_bg(0xE2EBFA, true, true, Some(&wx_emb), 216).transparent_from_x,
+        compute_surface_bg(0xE2EBFA, true, true, Some(&wx_emb), 216).transparent_from_y,
         None
     );
     assert_eq!(
-        compute_surface_bg(0xE2EBFA, true, false, Some(&wx_free), 216).transparent_from_x,
+        compute_surface_bg(0xE2EBFA, true, false, Some(&wx_free), 216).transparent_from_y,
         None
     );
     assert_eq!(
-        compute_surface_bg(0xE2EBFA, true, false, Some(&qq_emb), 216).transparent_from_x,
+        compute_surface_bg(0xE2EBFA, true, false, Some(&qq_emb), 216).transparent_from_y,
         None
     );
     assert_eq!(
-        compute_surface_bg(0xE2EBFA, true, false, None, 216).transparent_from_x,
+        compute_surface_bg(0xE2EBFA, true, false, None, 216).transparent_from_y,
         None
     );
 
@@ -667,19 +667,19 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
         let l_vac = compute_layout(960, 600, 96, 0, false, None, 0.0);
         canvas.paint_host(tmp, mem_dc, &view, &l_vac, false);
         assert_eq!(
-            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
+            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_y,
             None
         );
 
-        // 切入微信嵌入态（0px 左侧外壳，透明孔从 x=0 开始）
+        // 切入微信嵌入态：只从顶部页签栏下方开始透明。
         view.active_id = Some(wx_emb.id);
         view.active_item = Some(wx_emb.clone());
         let l_wx_emb = compute_layout(960, 600, 96, 1, false, Some((true, 0)), 0.0);
-        assert_eq!(l_wx_emb.side_px, 0);
+        assert_eq!(l_wx_emb.embed.top, HEADER_HEIGHT);
         canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, true);
         assert_eq!(
-            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
-            Some(0)
+            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_y,
+            Some(HEADER_HEIGHT)
         );
 
         // 切深色主题：frame_rgb 同步更新且保留微信透明孔
@@ -687,14 +687,14 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
         canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, false);
         let bg_dark = canvas.dcomp.as_ref().unwrap().filled_bg.unwrap();
         assert_eq!(bg_dark.frame_rgb, palette(true).frame);
-        assert_eq!(bg_dark.transparent_from_x, Some(0));
+        assert_eq!(bg_dark.transparent_from_y, Some(HEADER_HEIGHT));
 
         // 微信 -> QQ：必须清除透明孔恢复全不透明
         view.active_id = Some(qq_emb.id);
         view.active_item = Some(qq_emb);
         canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, true);
         assert_eq!(
-            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
+            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_y,
             None
         );
 
@@ -703,17 +703,17 @@ fn glass_surface_bg_and_dcomp_transparency_transitions() {
         view.active_item = Some(wx_emb);
         canvas.paint_host(tmp, mem_dc, &view, &l_wx_emb, true);
         assert_eq!(
-            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
-            Some(0)
+            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_y,
+            Some(HEADER_HEIGHT)
         );
 
-        // 微信 -> 空态：恢复全不透明且侧栏宽 VACANT_SIDE_W
-        assert_eq!(l_vac.side_px, VACANT_SIDE_W);
+        // 微信 -> 空态：恢复全不透明，保持顶部页签高度。
+        assert_eq!(l_vac.embed.top, HEADER_HEIGHT);
         view.active_id = None;
         view.active_item = None;
         canvas.paint_host(tmp, mem_dc, &view, &l_vac, false);
         assert_eq!(
-            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_x,
+            canvas.dcomp.as_ref().unwrap().filled_bg.unwrap().transparent_from_y,
             None
         );
         assert!(canvas.is_dcomp_active() && canvas.is_glass_host());

@@ -22,74 +22,6 @@ impl App {
             }
             WM_COMMAND => self.command(wp & 0xffff, (wp >> 16) as u32),
             ui::SELECT => self.select_account(wp),
-            ui::RAIL_SELECT => {
-                let vis = self.visible_indices();
-                if let Some(&idx) = vis.get(wp) {
-                    self.select_account(idx);
-                }
-            }
-            ui::RAIL_RCLICK => {
-                let pt = POINT {
-                    x: (lp & 0xffff) as i16 as i32,
-                    y: ((lp >> 16) & 0xffff) as i16 as i32,
-                };
-                let anchor = RECT {
-                    left: pt.x,
-                    top: pt.y,
-                    right: pt.x,
-                    bottom: pt.y,
-                };
-                if wp == usize::MAX {
-                    self.queue_modal(PendingModal::RailMoreMenu(anchor));
-                } else {
-                    let vis = self.visible_indices();
-                    if let Some(&idx) = vis.get(wp) {
-                        let cid = self.clients[idx].id;
-                        self.focused_id = Some(cid);
-                        self.queue_modal(PendingModal::AccountMenu(cid, Some(anchor)));
-                    }
-                }
-            }
-            ui::RAIL_ADD => self.queue_modal(PendingModal::AddDialog),
-            ui::RAIL_MORE => {
-                let pt = POINT {
-                    x: (lp & 0xffff) as i16 as i32,
-                    y: ((lp >> 16) & 0xffff) as i16 as i32,
-                };
-                let anchor = RECT {
-                    left: pt.x,
-                    top: pt.y,
-                    right: pt.x,
-                    bottom: pt.y,
-                };
-                self.queue_modal(PendingModal::RailMoreMenu(anchor));
-            }
-            ui::RAIL_RESET_FILTER => {
-                self.only_unread = false;
-                self.redraw_host();
-            }
-            ui::RAIL_REORDER => {
-                if !self.only_unread {
-                    let vis = self.visible_indices();
-                    if let (Some(&from_idx), Some(&to_idx)) = (vis.get(wp), vis.get(lp as usize)) {
-                        if from_idx != to_idx {
-                            let item = self.clients.remove(from_idx);
-                            let id = item.id;
-                            self.clients.insert(to_idx, item);
-                            self.active_id = Some(id);
-                            self.focused_id = Some(id);
-                            self.settings.remember(&self.clients);
-                            self.save();
-                            self.refresh_list();
-                            self.layout();
-                        }
-                    }
-                }
-            }
-            ui::RAIL_HOVER => {
-                self.rail_hover_vis = if wp == usize::MAX { None } else { Some(wp) };
-                self.update_hover_card();
-            }
             ui::MOVE => {
                 let to = lp as usize;
                 if !self.only_unread && wp < self.clients.len() && to < self.clients.len() && wp != to {
@@ -119,7 +51,7 @@ impl App {
                             | ((self.dark as isize) << 2)
                             | ((self.toast.is_some() as isize) << 3)
                     }
-                    5 => self.current_layout().side_px as isize,
+                    5 => self.current_layout().embed.left as isize,
                     6 => self.current_layout().embed.top as isize,
                     7 => vis
                         .get(lp as usize)
@@ -145,9 +77,7 @@ impl App {
                 let hit = match wp {
                     1 => ui::Hit::Account(lp as usize),
                     2 => ui::Hit::Add,
-                    3 => ui::Hit::Filter,
-                    4 => ui::Hit::NextUnread,
-                    5 => ui::Hit::Settings,
+                    5 => ui::Hit::More,
                     6 => ui::Hit::WinMin,
                     7 => ui::Hit::WinMax,
                     8 => ui::Hit::WinClose,
@@ -206,9 +136,6 @@ impl App {
                 }
                 if self.hover != hit {
                     self.hover = hit;
-                    if matches!(hit, ui::Hit::Account(_)) || !self.tile_scales.is_empty() {
-                        self.start_anim();
-                    }
                     self.redraw_host();
                     self.update_hover_card();
                 }
@@ -217,9 +144,6 @@ impl App {
                 self.hover_card.hide();
                 if self.hover != ui::Hit::None {
                     self.hover = ui::Hit::None;
-                    if !self.tile_scales.is_empty() {
-                        self.start_anim();
-                    }
                     self.redraw_host();
                 }
             }
@@ -305,9 +229,6 @@ impl App {
                 self.hover_card.hide();
                 let hit = self.hit_at_lparam(lp);
                 self.pressed = hit;
-                if matches!(hit, ui::Hit::Account(_)) {
-                    self.start_anim();
-                }
                 if let ui::Hit::Account(vis_i) = hit {
                     let vis = self.visible_indices();
                     if let Some(&idx) = vis.get(vis_i) {
@@ -358,10 +279,12 @@ impl App {
                     return Some(0);
                 }
                 if let Some((drag_id, _, _)) = drag_start {
-                    if let ui::Hit::Account(_) = hit {
-                        if let Some(idx) = self.index_of(drag_id) {
-                            self.select_account(idx);
-                            return Some(0);
+                    if let ui::Hit::Account(vis_i) = hit {
+                        if let Some(&idx) = self.visible_indices().get(vis_i) {
+                            if self.clients[idx].id == drag_id {
+                                self.select_account(idx);
+                                return Some(0);
+                            }
                         }
                     }
                 }
@@ -411,12 +334,13 @@ impl App {
                 self.drag_active = None;
                 self.redraw_host();
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 self.hover_card.hide();
                 let delta = ((wp >> 16) as i16) as f32;
                 let l = self.current_layout();
                 if l.max_scroll > 0.0 {
-                    self.scroll_y = (self.scroll_y - delta * 0.4).clamp(0.0, l.max_scroll);
+                    let step = if m == WM_MOUSEHWHEEL { delta } else { -delta };
+                    self.scroll_x = (self.scroll_x + step * 0.75).clamp(0.0, l.max_scroll);
                     self.redraw_host();
                 }
             }
@@ -450,7 +374,6 @@ impl App {
                 self.sample_fast_badge();
             }
             WM_TIMER if wp == TOAST_TIMER => self.clear_toast(),
-            WM_TIMER if wp == ANIM_TIMER => self.tick_anim(),
             WM_TIMER if wp == CLIENT_DRAG_TIMER => self.tick_client_drag(),
             WM_TIMER if wp == DBLCLK_MAX_TIMER => self.finish_pane_dblclk_maximize(),
             WM_TIMER if wp == PARK_TIMER => {
@@ -505,10 +428,6 @@ impl App {
             }
             WM_TIMER if wp == QQ_PULSE_TIMER => self.run_qq_tsf_pulse(),
             WM_TIMER if wp == QQ_CURTAIN_TIMER => self.clear_qq_curtain(),
-            WM_TIMER if wp == RAIL_REVEAL_TIMER => {
-                KillTimer(w, RAIL_REVEAL_TIMER);
-                self.sync_rail_overlay();
-            }
             QQ_TSF_PULSE => self.run_qq_tsf_pulse(),
             WM_ACTIVATE if self.in_qq_pulse => return Some(0),
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
@@ -619,7 +538,6 @@ impl App {
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
                 self.hover_card.hide();
-                self.rail_overlay.hide();
                 if GetFocus() != w {
                     SetFocus(w);
                 }
@@ -645,11 +563,6 @@ impl App {
             WM_MOVE if !self.resizing && self.client_drag.is_none() && IsIconic(w) == 0 => {
                 self.clear_qq_curtain();
                 self.sync_client_positions();
-                self.rail_overlay.sync_pos(w);
-                return None;
-            }
-            WM_WINDOWPOSCHANGED => {
-                self.rail_overlay.sync_pos(w);
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
@@ -659,7 +572,6 @@ impl App {
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.hover_card.hide();
-                self.rail_overlay.hide();
                 SetTimer(w, PARK_TIMER, 220, None);
                 return None;
             }
@@ -734,7 +646,6 @@ impl App {
                 {
                     self.clear_toast();
                     self.hover_card.hide();
-                    self.rail_overlay.hide();
                     let cur_focus = GetFocus();
                     let focus_hung = !cur_focus.is_null()
                         && (IsHungAppWindow(cur_focus) != 0

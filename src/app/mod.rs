@@ -8,7 +8,7 @@ mod tray_badge;
 mod tests;
 
 use self::modals::run_pending_modal;
-use self::qq_pulse::{QQ_CURTAIN_TIMER, QQ_PULSE_TIMER, RAIL_REVEAL_DELAY_MS, RAIL_REVEAL_TIMER};
+use self::qq_pulse::{QQ_CURTAIN_TIMER, QQ_PULSE_TIMER};
 use self::tray_badge::{BADGE_TIMER, FAST_BADGE_TIMER};
 use super::*;
 
@@ -21,7 +21,6 @@ const QQ_TSF_PULSE: u32 = WM_APP + 39;
 const BOSS_KEY_HOTKEY_ID: i32 = 1;
 const FIT_TIMER: usize = 6;
 const TOAST_TIMER: usize = 8;
-const ANIM_TIMER: usize = 9;
 const CLIENT_DRAG_TIMER: usize = 10;
 const PARK_TIMER: usize = 11;
 const DBLCLK_MAX_TIMER: usize = 12;
@@ -66,7 +65,7 @@ enum PendingModal {
     ShortcutsDialog,
     RenameAccount(u64),
     AccountMenu(u64, Option<RECT>),
-    RailMoreMenu(RECT),
+    TabMoreMenu(RECT),
 }
 
 pub(super) struct Render {
@@ -123,7 +122,7 @@ pub(super) struct App {
     active_id: Option<u64>,
     focused_id: Option<u64>,
     only_unread: bool,
-    scroll_y: f32,
+    scroll_x: f32,
     hover: ui::Hit,
     pressed: ui::Hit,
     focus: ui::Hit,
@@ -133,9 +132,7 @@ pub(super) struct App {
     toast: Option<(String, Instant)>,
     toast_win: ui::ToastWindow,
     hover_card: ui::HoverCard,
-    rail_overlay: ui::RailOverlay,
-    rail_hover_vis: Option<usize>,
-    keep_rail_during_modal: bool,
+    header_colors: HashMap<u64, u32>,
     last_esc_toast: Option<Instant>,
     wechat_self_hide_at: Option<(u64, Instant)>,
     last_balloon_client_id: Option<u64>,
@@ -144,10 +141,6 @@ pub(super) struct App {
     qq_curtain: Option<client::ScreenCurtain>,
     host_reveal_at: Option<Instant>,
     tray_popup: ui::TrayUnreadPopup,
-    tile_scales: HashMap<u64, f32>,
-    text_alpha: f32,
-    anim_last: Instant,
-    anim_running: bool,
     pending_modal: Option<PendingModal>,
     pub(super) modal_open: bool,
     pub(super) settings: Settings,
@@ -222,7 +215,7 @@ impl App {
             active_id: None,
             focused_id: None,
             only_unread: false,
-            scroll_y: 0.0,
+            scroll_x: 0.0,
             hover: ui::Hit::None,
             pressed: ui::Hit::None,
             focus: ui::Hit::Add,
@@ -232,9 +225,7 @@ impl App {
             toast: None,
             toast_win: ui::ToastWindow::new(),
             hover_card: ui::HoverCard::new(),
-            rail_overlay: ui::RailOverlay::new(),
-            rail_hover_vis: None,
-            keep_rail_during_modal: false,
+            header_colors: HashMap::new(),
             last_esc_toast: None,
             wechat_self_hide_at: None,
             last_balloon_client_id: None,
@@ -243,10 +234,6 @@ impl App {
             qq_curtain: None,
             host_reveal_at: None,
             tray_popup: ui::TrayUnreadPopup::new(),
-            tile_scales: HashMap::new(),
-            text_alpha: 1.0,
-            anim_last: Instant::now(),
-            anim_running: false,
             pending_modal: None,
             modal_open: false,
             settings,
@@ -385,68 +372,6 @@ impl App {
         SetTimer(self.host, TOAST_TIMER, 2400, None);
     }
 
-    unsafe fn start_anim(&mut self) {
-        if ui::reduced_motion() {
-            self.tile_scales.clear();
-            self.text_alpha = 1.0;
-            if self.anim_running {
-                KillTimer(self.host, ANIM_TIMER);
-                self.anim_running = false;
-            }
-            return;
-        }
-        if !self.anim_running {
-            self.anim_last = Instant::now();
-            self.anim_running = true;
-            SetTimer(self.host, ANIM_TIMER, 16, None);
-        }
-    }
-
-    unsafe fn tick_anim(&mut self) {
-        let now = Instant::now();
-        let dt = now.duration_since(self.anim_last).as_secs_f32().clamp(0.001, 0.05);
-        self.anim_last = now;
-        if ui::reduced_motion() {
-            self.tile_scales.clear();
-            self.text_alpha = 1.0;
-            KillTimer(self.host, ANIM_TIMER);
-            self.anim_running = false;
-            self.redraw_host();
-            return;
-        }
-        let vis = self.visible_indices();
-        let mut active = false;
-        let mut next_scales = HashMap::new();
-        for (vis_i, &idx) in vis.iter().enumerate() {
-            let id = self.clients[idx].id;
-            let target = if self.pressed == ui::Hit::Account(vis_i) {
-                0.97f32
-            } else if self.hover == ui::Hit::Account(vis_i) {
-                1.09f32
-            } else {
-                1.0f32
-            };
-            let cur = self.tile_scales.get(&id).copied().unwrap_or(1.0);
-            let dur = if target < cur { 0.12 } else { 0.18 };
-            let step = (dt / dur).min(1.0);
-            let next = cur + (target - cur) * (1.0 - (1.0 - step).powi(2));
-            if (next - target).abs() > 0.002 {
-                next_scales.insert(id, next);
-                active = true;
-            } else if (target - 1.0).abs() > 0.002 {
-                next_scales.insert(id, target);
-            }
-        }
-        self.tile_scales = next_scales;
-        self.text_alpha = 1.0;
-        if !active {
-            KillTimer(self.host, ANIM_TIMER);
-            self.anim_running = false;
-        }
-        self.sync_render();
-        self.invalidate_host();
-    }
-
     unsafe fn update_hover_card(&mut self) {
         if self.modal_open
             || self.drag_active.is_some()
@@ -456,29 +381,19 @@ impl App {
             self.hover_card.hide();
             return;
         }
-        let embedded = self.current().is_some_and(|c| c.embedded.is_some());
-        let (target_vis, anchor) = if embedded {
-            let Some(vis_i) = self.rail_hover_vis else {
-                self.hover_card.hide();
-                return;
-            };
-            (vis_i, self.rail_overlay.item_screen_rect(vis_i))
-        } else {
-            let target = match self.hover {
+        let target_vis = match self.hover {
+            ui::Hit::Account(i) => Some(i),
+            _ if self.keyboard_focus => match self.focus {
                 ui::Hit::Account(i) => Some(i),
-                _ if self.keyboard_focus => match self.focus {
-                    ui::Hit::Account(i) => Some(i),
-                    _ => None,
-                },
                 _ => None,
-            };
-            let Some(vis_i) = target else {
-                self.hover_card.hide();
-                return;
-            };
-            (vis_i, self.screen_rect_for(ui::Hit::Account(vis_i)))
+            },
+            _ => None,
         };
-        let Some(anchor) = anchor else {
+        let Some(target_vis) = target_vis else {
+            self.hover_card.hide();
+            return;
+        };
+        let Some(anchor) = self.screen_rect_for(ui::Hit::Account(target_vis)) else {
             self.hover_card.hide();
             return;
         };
@@ -517,17 +432,17 @@ impl App {
             .show(self.host, self.dark, c.id, &title, &subtitle, anchor);
     }
 
-    unsafe fn ensure_visible_row(&mut self, vis_i: usize) {
+    unsafe fn ensure_visible_tab(&mut self, vis_i: usize) {
         let l = self.current_layout();
         let Some(&row) = l.account_rows.get(vis_i) else {
             return;
         };
-        let clip_top = l.account_clip[1];
-        let clip_bot = clip_top + l.account_clip[3];
-        if row[1] < clip_top {
-            self.scroll_y = (self.scroll_y - (clip_top - row[1]) - 4.0).clamp(0.0, l.max_scroll);
-        } else if row[1] + row[3] > clip_bot {
-            self.scroll_y = (self.scroll_y + (row[1] + row[3] - clip_bot) + 4.0).clamp(0.0, l.max_scroll);
+        let left = l.account_clip[0];
+        let right = left + l.account_clip[2];
+        if row[0] < left {
+            self.scroll_x = (self.scroll_x - (left - row[0])).clamp(0.0, l.max_scroll);
+        } else if row[0] + row[2] > right {
+            self.scroll_x = (self.scroll_x + (row[0] + row[2] - right)).clamp(0.0, l.max_scroll);
         }
     }
 
@@ -546,7 +461,7 @@ impl App {
             vis.len(),
             self.only_unread,
             cur_state,
-            self.scroll_y,
+            self.scroll_x,
         )
     }
 
@@ -565,53 +480,79 @@ impl App {
         Some(r)
     }
 
-    unsafe fn sync_rail_overlay(&mut self) {
-        if self.is_host_reveal_animating(RAIL_REVEAL_DELAY_MS as u64) {
-            self.rail_overlay.hide();
-            return;
+    unsafe fn sample_header_color(&mut self) -> bool {
+        let Some(c) = self.current() else { return false };
+        if c.embedded.is_none() || c.parked() || c.hidden_by_close()
+            || IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0
+            || self.qq_curtain.is_some() || !c.valid()
+        {
+            return false;
         }
-        let vis = self.visible_indices();
-        let visible_items: Vec<ui::ItemView> = vis
-            .iter()
-            .map(|&i| ui::ItemView::from(&self.clients[i]))
-            .collect();
-        let embedded_kind = self
-            .current()
-            .and_then(|c| c.embedded.as_ref().map(|_| c.kind));
-        let show_rail = embedded_kind.is_some()
-            && IsWindowVisible(self.host) != 0
-            && IsIconic(self.host) == 0;
-        let kind = embedded_kind.unwrap_or(Kind::WeChat);
-        self.rail_overlay.sync(
-            self.host,
-            show_rail,
-            kind,
-            self.dark,
-            self.modal_open && !self.keep_rail_during_modal,
-            &visible_items,
-            self.active_id,
-            self.only_unread,
-        );
+        let hwnd = c.hwnd;
+        let id = c.id;
+        // 企业微信顶部 28 DIP 由独立标题窗绘制，读取其下方同色区域。
+        let rows = if c.kind == Kind::WeCom { [32, 40, 48] } else { [12, 24, 36] };
+        let cr = ui::rect(hwnd);
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let mut origin = POINT::default();
+        if ClientToScreen(hwnd, &mut origin) == 0 || cr.right <= 0 {
+            return false;
+        }
+        let dc = GetDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        let mut colors = [0; 9];
+        let mut count = 0;
+        // 取聊天面板标题区中段，避开窗口按钮和导航栏。取中值以避开文字、图标和分隔线。
+        for column in [55, 68, 80] {
+            for y in rows {
+                let pt = POINT { x: origin.x + cr.right * column / 100, y: origin.y + ui::scale(y, dpi) };
+                let hit = WindowFromPoint(pt);
+                if hit == hwnd || (!hit.is_null() && IsChild(hwnd, hit) != 0) {
+                    let pixel = GetPixel(dc, pt.x, pt.y);
+                    if pixel != CLR_INVALID {
+                        colors[count] = ui::colorref(pixel);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        ReleaseDC(null_mut(), dc);
+        if count < 5 {
+            return false;
+        }
+        let colors = &mut colors[..count];
+        colors.sort_unstable_by_key(|&rgb| (rgb >> 16) * 77 + ((rgb >> 8) & 255) * 150 + (rgb & 255) * 29);
+        let rgb = colors[count / 2];
+        self.header_colors.insert(id, rgb) != Some(rgb)
     }
 
     unsafe fn sync_render(&mut self) {
-        self.sync_render_inner(true);
-    }
-
-    unsafe fn sync_render_inner(&mut self, update_rail: bool) {
         self.ensure_active();
         let vis = self.visible_indices();
         let layout = self.current_layout();
-        self.scroll_y = self.scroll_y.clamp(0.0, layout.max_scroll);
+        self.scroll_x = self.scroll_x.clamp(0.0, layout.max_scroll);
         let visible_items: Vec<ui::ItemView> = vis
             .iter()
             .map(|&i| ui::ItemView::from(&self.clients[i]))
             .collect();
         let active_item = self.current().map(ui::ItemView::from);
         let pending_free = self.clients.iter().filter(|c| c.embedded.is_none()).count();
+        let header_rgb = active_item.as_ref().filter(|item| item.embedded).map(|item| {
+            self.header_colors.get(&item.id).copied().unwrap_or(match (item.kind, self.dark) {
+                (Kind::WeChat, false) => 0xF5F5F5,
+                (Kind::Qq, false) => 0xF7F8FA,
+                (Kind::WeCom, false) => 0xF2F5F8,
+                (Kind::WeChat, true) => 0x262626,
+                (Kind::Qq, true) => 0x1B1B1B,
+                (Kind::WeCom, true) => 0x262A31,
+            })
+        });
         let view = ui::HostView {
-            dark: self.dark,
+            header_rgb,
             only_unread: self.only_unread,
+            dark: self.dark,
             maximized: IsZoomed(self.host) != 0,
             visible_items,
             active_id: self.active_id,
@@ -622,9 +563,6 @@ impl App {
             focus: self.focus,
             keyboard_focus: self.keyboard_focus,
             drag: self.drag_active,
-            tile_scales: self.tile_scales.clone(),
-            text_alpha: self.text_alpha,
-            reduced_motion: ui::reduced_motion(),
             qq_classic_count: self.qq_classic_count,
         };
         let active_idx = self.active_index().map_or(-1, |i| i as isize);
@@ -648,13 +586,14 @@ impl App {
                 r.pulse_bits = pulse_bits;
             }
         });
-        if update_rail {
-            self.sync_rail_overlay();
-        }
     }
 
     unsafe fn invalidate_host(&self) {
-        if !self.current().is_some_and(|c| c.embedded.is_some()) {
+        if self.current().is_some_and(|c| c.embedded.is_some()) {
+            let mut r = ui::rect(self.host);
+            r.bottom = ui::embed_area(self.host).top;
+            InvalidateRect(self.host, &r, 0);
+        } else {
             InvalidateRect(self.host, null(), 0);
         }
     }

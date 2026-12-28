@@ -5,8 +5,6 @@ const QQ_PULSE_RETRY_MS: u32 = 25;
 const QQ_PULSE_MAX_RETRIES: u8 = 40;
 pub(super) const QQ_CURTAIN_TIMER: usize = 17;
 const QQ_CURTAIN_HOLD_MS: u32 = 140;
-pub(super) const RAIL_REVEAL_TIMER: usize = 18;
-pub(super) const RAIL_REVEAL_DELAY_MS: u32 = 190;
 const QQ_REVEAL_PULSE_DEFER_MS: u64 = 260;
 
 pub(super) fn should_defer_qq_pulse(
@@ -62,14 +60,11 @@ impl App {
     pub(super) unsafe fn mark_host_reveal(&mut self) {
         if !ui::reduced_motion() {
             self.host_reveal_at = Some(Instant::now());
-            self.rail_overlay.hide();
-            SetTimer(self.host, RAIL_REVEAL_TIMER, RAIL_REVEAL_DELAY_MS, None);
         }
     }
 
     pub(super) unsafe fn clear_host_reveal(&mut self) {
         self.host_reveal_at = None;
-        KillTimer(self.host, RAIL_REVEAL_TIMER);
     }
 
     pub(super) unsafe fn clear_qq_curtain(&mut self) {
@@ -132,11 +127,9 @@ impl App {
             }
             client::QqPulseOutcome::Pulsed => {
                 self.qq_pulse_retries = 0;
-                self.sync_rail_overlay();
-                self.rail_overlay.raise_above_host();
                 if let Some(c) = curtain {
                     let _ = windows_sys::Win32::Graphics::Dwm::DwmFlush();
-                    c.demote_below_rail(self.rail_overlay.hwnd());
+                    c.demote();
                     self.qq_curtain = Some(c);
                     SetTimer(self.host, QQ_CURTAIN_TIMER, QQ_CURTAIN_HOLD_MS, None);
                 }
