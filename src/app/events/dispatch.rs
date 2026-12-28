@@ -357,10 +357,16 @@ impl App {
                 self.sample_fast_badge();
             }
             WM_TIMER if wp == TOAST_TIMER => self.clear_toast(),
+            WM_DWMSENDICONICTHUMBNAIL => {
+                let max_w = ((lp as usize >> 16) & 0xffff) as i32;
+                let max_h = (lp as usize & 0xffff) as i32;
+                self.handle_dwm_iconic_thumbnail(max_w, max_h);
+            }
+            WM_DWMSENDICONICLIVEPREVIEWBITMAP => {
+                self.handle_dwm_iconic_live_preview();
+            }
             WM_TIMER if wp == DOCK_REFIT_TIMER => {
-                KillTimer(w, DOCK_REFIT_TIMER);
-                self.fit_native_dock();
-                self.hide_native_dock_tabs();
+                self.handle_dock_refit_timer();
             }
             WM_TIMER if wp == notify::PULSE => {
                 self.pulse.tick();
@@ -416,7 +422,8 @@ impl App {
                         .native_dock
                         .as_ref()
                         .is_some_and(|d| !d.parked)
-                        && IsWindowVisible(self.clients[idx].hwnd) != 0;
+                        && IsWindowVisible(self.clients[idx].hwnd) != 0
+                        && IsIconic(self.clients[idx].hwnd) == 0;
                     if already_visible {
                         if kind == WA_ACTIVE
                             && !self.modal_open
@@ -510,12 +517,18 @@ impl App {
                 return None;
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                if let Some(idx) = self.active_native_dock_index() {
+                    self.refresh_dock_preview_cache(idx);
+                }
                 self.park_all_native_docks();
                 self.sync_badge_timer(IsWindowVisible(w) != 0, true, false);
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
                 self.hover_card.hide();
                 self.taskbar_badge.reapply(w, self.total_unread());
+                if self.docked_bar_mode {
+                    desktop::invalidate_host_iconic_thumbnail(w);
+                }
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
                 self.sync_badge_timer(IsWindowVisible(w) != 0, false, false);
@@ -524,7 +537,10 @@ impl App {
                     self.layout();
                     if IsWindowVisible(w) != 0 {
                         if let Some(idx) = self.active_native_dock_index() {
-                            if self.clients[idx].parked() {
+                            let c = &self.clients[idx];
+                            if c.parked() || IsIconic(c.hwnd) != 0 || IsWindowVisible(c.hwnd) == 0 {
+                                // 宿主已主动从最小化/隐藏恢复，解除上一轮最小化的防回弹守卫。
+                                self.control_guard = None;
                                 self.show_native_dock(idx, GetForegroundWindow() == w);
                             }
                         }
@@ -564,6 +580,9 @@ impl App {
                 self.save_window_rect();
                 self.layout();
                 self.sync_native_dock_zorder();
+                if self.docked_bar_mode {
+                    desktop::invalidate_host_iconic_thumbnail(w);
+                }
             }
             RESIZE => {
                 self.layout();

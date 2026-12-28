@@ -279,6 +279,9 @@ impl App {
         self.update_tray();
         if redraw {
             self.invalidate_host();
+            if self.docked_bar_mode {
+                desktop::invalidate_host_iconic_thumbnail(self.host);
+            }
         }
     }
 

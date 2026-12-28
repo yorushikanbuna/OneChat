@@ -70,6 +70,9 @@ pub(super) struct App {
     pseudo_maximized: bool,
     restore_stage_rect: Option<RECT>,
     syncing_from_native_dock: bool,
+    dock_refit_retries: u8,
+    dock_pending_activate: bool,
+    dock_preview_cache: Option<native_dock::DockPreviewSnapshot>,
     active_id: Option<u64>,
     focused_id: Option<u64>,
     only_unread: bool,
@@ -156,6 +159,9 @@ impl App {
             pseudo_maximized: false,
             restore_stage_rect: None,
             syncing_from_native_dock: false,
+            dock_refit_retries: 0,
+            dock_pending_activate: false,
+            dock_preview_cache: None,
             active_id: None,
             focused_id: None,
             only_unread: false,
@@ -613,6 +619,9 @@ impl App {
             null_mut(),
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
         );
+        if self.docked_bar_mode {
+            desktop::invalidate_host_iconic_thumbnail(self.host);
+        }
     }
 }
 

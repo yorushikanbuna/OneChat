@@ -877,6 +877,34 @@ pub unsafe fn set_host_corner_preference(w: HWND, rounded: bool) {
     );
 }
 
+pub unsafe fn set_host_iconic_thumbnail(w: HWND, enable: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmInvalidateIconicBitmaps, DwmSetWindowAttribute, DWMWA_FORCE_ICONIC_REPRESENTATION,
+        DWMWA_HAS_ICONIC_BITMAP,
+    };
+    let val = i32::from(enable);
+    DwmSetWindowAttribute(
+        w,
+        DWMWA_FORCE_ICONIC_REPRESENTATION as u32,
+        (&val as *const i32).cast(),
+        4,
+    );
+    DwmSetWindowAttribute(
+        w,
+        DWMWA_HAS_ICONIC_BITMAP as u32,
+        (&val as *const i32).cast(),
+        4,
+    );
+    if enable {
+        let _ = DwmInvalidateIconicBitmaps(w);
+    }
+}
+
+pub unsafe fn invalidate_host_iconic_thumbnail(w: HWND) {
+    use windows_sys::Win32::Graphics::Dwm::DwmInvalidateIconicBitmaps;
+    let _ = DwmInvalidateIconicBitmaps(w);
+}
+
 pub unsafe fn title_style(w: HWND, dark: bool, rounded: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,

@@ -1,14 +1,164 @@
 use super::*;
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmGetWindowAttribute, DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail,
+    DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
 };
+use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 
 const SELF_MOVE_GUARD_MS: u64 = 180;
+const RESTORE_MOVE_GUARD_MS: u64 = 600;
 const SELF_HIDE_GUARD_MS: u64 = 500;
 const FIT_MOVE_GUARD_MS: u64 = 250;
-pub(super) const DOCK_REFIT_MS: u32 = 90;
+pub(super) const DOCK_REFIT_MS: u32 = 60;
+const DOCK_REFIT_MAX_RETRIES: u8 = 8;
+const PREVIEW_MAX_W: i32 = 640;
+const PREVIEW_MAX_H: i32 = 480;
+const PW_RENDERFULLCONTENT_FLAG: u32 = 2;
+
+pub(super) struct DockPreviewSnapshot {
+    client_id: u64,
+    width: i32,
+    height: i32,
+    bgra: Vec<u8>,
+}
+
+#[inline]
+fn parks_by_hide(kind: Kind) -> bool {
+    matches!(kind, Kind::WeCom | Kind::Qq)
+}
+
+pub(super) fn compute_iconic_thumbnail_size(
+    stage_w: i32,
+    stage_h: i32,
+    header_px: i32,
+    max_w: i32,
+    max_h: i32,
+) -> (i32, i32, i32) {
+    let sw = stage_w.max(1) as f64;
+    let sh = stage_h.max(1) as f64;
+    let mw = max_w.max(1) as f64;
+    let mh = max_h.max(1) as f64;
+    let scale = (mw / sw).min(mh / sh);
+    let tw = ((sw * scale).round() as i32).clamp(1, max_w.max(1));
+    let th = ((sh * scale).round() as i32).clamp(1, max_h.max(1));
+    let hdr = ((header_px.max(1) as f64 * th as f64 / sh).round() as i32).clamp(1, th);
+    (tw, th, hdr)
+}
+
+unsafe fn create_topdown_dib(
+    screen_dc: HDC,
+    w: i32,
+    h: i32,
+) -> Option<(HDC, HBITMAP, HGDIOBJ, *mut u8)> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let dc = CreateCompatibleDC(screen_dc);
+    if dc.is_null() {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = null_mut();
+    let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp as _);
+        }
+        DeleteDC(dc);
+        return None;
+    }
+    let old = SelectObject(dc, bmp as _);
+    Some((dc, bmp, old, bits.cast()))
+}
+
+unsafe fn force_opaque_alpha(bits: *mut u8, w: i32, h: i32) {
+    let pixels = (w as usize).saturating_mul(h as usize);
+    let slice = std::slice::from_raw_parts_mut(bits, pixels.saturating_mul(4));
+    for px in slice.chunks_exact_mut(4) {
+        px[3] = 0xFF;
+    }
+}
+
+unsafe fn capture_window_client_bgra(hwnd: HWND) -> Option<(i32, i32, Vec<u8>)> {
+    if IsWindow(hwnd) == 0
+        || IsWindowVisible(hwnd) == 0
+        || IsIconic(hwnd) != 0
+        || IsHungAppWindow(hwnd) != 0
+    {
+        return None;
+    }
+    let mut cr = RECT::default();
+    if GetClientRect(hwnd, &mut cr) == 0 {
+        return None;
+    }
+    let w = cr.right - cr.left;
+    let h = cr.bottom - cr.top;
+    if w < 64 || h < 64 {
+        return None;
+    }
+    let _guard = badge::try_enter_print_window_for(hwnd as usize)?;
+    let screen_dc = GetDC(null_mut());
+    if screen_dc.is_null() {
+        return None;
+    }
+    let Some((src_dc, src_bmp, src_old, src_bits)) = create_topdown_dib(screen_dc, w, h) else {
+        ReleaseDC(null_mut(), screen_dc);
+        return None;
+    };
+    let ok = (PrintWindow(hwnd, src_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT_FLAG) != 0
+        || PrintWindow(hwnd, src_dc, PW_CLIENTONLY) != 0)
+        && GdiFlush() != 0;
+    let out = if ok {
+        if w > PREVIEW_MAX_W || h > PREVIEW_MAX_H {
+            let scale = (PREVIEW_MAX_W as f64 / w as f64).min(PREVIEW_MAX_H as f64 / h as f64);
+            let dw = ((w as f64 * scale).round() as i32).max(1);
+            let dh = ((h as f64 * scale).round() as i32).max(1);
+            if let Some((dst_dc, dst_bmp, dst_old, dst_bits)) =
+                create_topdown_dib(screen_dc, dw, dh)
+            {
+                SetStretchBltMode(dst_dc, HALFTONE);
+                SetBrushOrgEx(dst_dc, 0, 0, null_mut());
+                let blt_ok =
+                    StretchBlt(dst_dc, 0, 0, dw, dh, src_dc, 0, 0, w, h, SRCCOPY) != 0
+                        && GdiFlush() != 0;
+                let res = blt_ok.then(|| {
+                    let len = (dw as usize) * (dh as usize) * 4;
+                    let bgra = std::slice::from_raw_parts(dst_bits, len).to_vec();
+                    (dw, dh, bgra)
+                });
+                SelectObject(dst_dc, dst_old);
+                DeleteObject(dst_bmp as _);
+                DeleteDC(dst_dc);
+                res
+            } else {
+                None
+            }
+        } else {
+            let len = (w as usize) * (h as usize) * 4;
+            let bgra = std::slice::from_raw_parts(src_bits, len).to_vec();
+            Some((w, h, bgra))
+        }
+    } else {
+        None
+    };
+    SelectObject(src_dc, src_old);
+    DeleteObject(src_bmp as _);
+    DeleteDC(src_dc);
+    ReleaseDC(null_mut(), screen_dc);
+    out
+}
 
 #[inline]
 fn rect_eq(a: RECT, b: RECT) -> bool {
@@ -58,7 +208,7 @@ pub(super) fn stage_rect_from_native_dock(
     }
 }
 
-pub(super) unsafe fn measure_frame_insets(w: HWND, kind: Kind) -> Option<client::FrameInsets> {
+pub(super) unsafe fn measure_frame_insets(w: HWND) -> Option<client::FrameInsets> {
     if IsWindowVisible(w) == 0 || IsIconic(w) != 0 || IsZoomed(w) != 0 {
         return None;
     }
@@ -86,26 +236,7 @@ pub(super) unsafe fn measure_frame_insets(w: HWND, kind: Kind) -> Option<client:
         ins.right = (wr.right - dwm_r.right).clamp(0, 24);
         ins.bottom = (wr.bottom - dwm_r.bottom).clamp(0, 24);
     }
-    if kind == Kind::Qq && client::nc_insets(w).top <= 8 {
-        let pad = ui::scale(4, GetDpiForWindow(w).max(96) as i32);
-        ins.left += pad;
-        ins.right += pad;
-        ins.bottom += pad;
-    }
     Some(ins)
-}
-
-unsafe fn default_frame_insets(w: HWND, kind: Kind) -> client::FrameInsets {
-    if kind == Kind::Qq && client::nc_insets(w).top <= 8 {
-        let pad = ui::scale(4, GetDpiForWindow(w).max(96) as i32);
-        return client::FrameInsets {
-            left: pad,
-            top: 0,
-            right: pad,
-            bottom: pad,
-        };
-    }
-    client::FrameInsets::default()
 }
 
 unsafe fn set_exstyle(w: HWND, exstyle: u32) {
@@ -261,6 +392,7 @@ impl App {
             self.docked_bar_mode = true;
             self.push_stage_state();
             desktop::set_host_corner_preference(self.host, false);
+            desktop::set_host_iconic_thumbnail(self.host, true);
 
             let bar = bar_rect_from_stage(self.stage_rect, header_px);
             self.syncing_from_native_dock = true;
@@ -290,6 +422,8 @@ impl App {
             }
             self.push_stage_state();
             desktop::set_host_corner_preference(self.host, true);
+            desktop::set_host_iconic_thumbnail(self.host, false);
+            self.dock_preview_cache = None;
 
             let target = if was_max {
                 self.restore_stage_rect.take().unwrap_or(self.stage_rect)
@@ -389,6 +523,7 @@ impl App {
         self.fit_native_dock();
         self.sync_native_dock_zorder();
         self.save_window_rect();
+        desktop::invalidate_host_iconic_thumbnail(self.host);
     }
 
     pub(super) unsafe fn toggle_stage_maximize(&mut self) {
@@ -514,7 +649,11 @@ impl App {
             if !c.valid() {
                 continue;
             }
-            if c.kind != Kind::WeCom && d.parked && IsHungAppWindow(c.hwnd) == 0 {
+            if !parks_by_hide(c.kind)
+                && d.parked
+                && IsIconic(c.hwnd) == 0
+                && IsHungAppWindow(c.hwnd) == 0
+            {
                 let ex = GetWindowLongW(c.hwnd, GWL_EXSTYLE) as u32;
                 let parked_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
                 if ex != parked_ex {
@@ -550,8 +689,7 @@ impl App {
         let orig_exstyle = GetWindowLongW(w, GWL_EXSTYLE) as u32;
         let was_visible = IsWindowVisible(w) != 0;
         let disable_transitions = c.kind != Kind::WeCom;
-        let cached_insets =
-            measure_frame_insets(w, c.kind).unwrap_or_else(|| default_frame_insets(w, c.kind));
+        let cached_insets = measure_frame_insets(w).unwrap_or_default();
         emergency::record_native_dock(w, c.pid, disable_transitions, orig_exstyle, placement);
         if disable_transitions {
             set_transitions_disabled(w, true);
@@ -576,7 +714,227 @@ impl App {
         true
     }
 
+    pub(super) unsafe fn refresh_dock_preview_cache(&mut self, idx: usize) {
+        let Some(c) = self.clients.get(idx) else {
+            return;
+        };
+        let cid = c.id;
+        let hwnd = c.hwnd;
+        if let Some((width, height, bgra)) = capture_window_client_bgra(hwnd) {
+            self.dock_preview_cache = Some(DockPreviewSnapshot {
+                client_id: cid,
+                width,
+                height,
+                bgra,
+            });
+        }
+    }
+
+    unsafe fn render_header_dib(
+        &self,
+        screen_dc: HDC,
+        width: i32,
+        height: i32,
+    ) -> Option<(HDC, HBITMAP, HGDIOBJ, *mut u8)> {
+        let (view, dpi) = RENDER.with(|cell| {
+            let s = cell.try_borrow().ok()?;
+            let r = s.as_ref()?;
+            Some((r.view.clone(), r.layout.dpi.max(96)))
+        })?;
+        let (dc, bmp, old, bits) = create_topdown_dib(screen_dc, width, height)?;
+        let pending_free = self.clients.iter().filter(|c| !c.is_docked()).count();
+        let cur_state = self.current().map(|c| (c.is_docked(), pending_free));
+        let bar_layout = ui::compute_layout(
+            width,
+            height,
+            dpi,
+            view.visible_items.len(),
+            view.only_unread,
+            cur_state,
+            self.scroll_x,
+        );
+        let ok = RENDER.with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if let Some(r) = s.as_mut() {
+                    r.canvas.paint_host_dc_rect(
+                        self.host,
+                        dc,
+                        RECT {
+                            left: 0,
+                            top: 0,
+                            right: width,
+                            bottom: height,
+                        },
+                        &view,
+                        &bar_layout,
+                    );
+                    return true;
+                }
+            }
+            false
+        });
+        if ok && GdiFlush() != 0 {
+            Some((dc, bmp, old, bits))
+        } else {
+            SelectObject(dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(dc);
+            None
+        }
+    }
+
+    pub(super) unsafe fn handle_dwm_iconic_thumbnail(&mut self, max_w: i32, max_h: i32) {
+        if !self.docked_bar_mode {
+            return;
+        }
+        let stage_w = (self.stage_rect.right - self.stage_rect.left).max(1);
+        let stage_h = (self.stage_rect.bottom - self.stage_rect.top).max(1);
+        let header_px = self.header_px().max(1);
+        let (thumb_w, thumb_h, thumb_header_h) =
+            compute_iconic_thumbnail_size(stage_w, stage_h, header_px, max_w, max_h);
+        if let Some(idx) = self.active_native_dock_index() {
+            let live_ok = {
+                let c = &self.clients[idx];
+                c.valid()
+                    && c.native_dock.as_ref().is_some_and(|d| !d.parked)
+                    && IsWindowVisible(c.hwnd) != 0
+                    && IsIconic(c.hwnd) == 0
+                    && IsHungAppWindow(c.hwnd) == 0
+            };
+            if live_ok {
+                self.refresh_dock_preview_cache(idx);
+            }
+        }
+        let screen_dc = GetDC(null_mut());
+        if screen_dc.is_null() {
+            return;
+        }
+        let Some((dst_dc, dst_bmp, dst_old, dst_bits)) =
+            create_topdown_dib(screen_dc, thumb_w, thumb_h)
+        else {
+            ReleaseDC(null_mut(), screen_dc);
+            return;
+        };
+        let fill_rgb = if self.dark { 0x1E1E1Eu32 } else { 0xF3F3F3u32 };
+        let b = (fill_rgb & 0xFF) as u8;
+        let g = ((fill_rgb >> 8) & 0xFF) as u8;
+        let r = ((fill_rgb >> 16) & 0xFF) as u8;
+        let total_px = (thumb_w as usize).saturating_mul(thumb_h as usize);
+        let slice = std::slice::from_raw_parts_mut(dst_bits, total_px.saturating_mul(4));
+        for px in slice.chunks_exact_mut(4) {
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 0xFF;
+        }
+        if let Some((hdr_dc, hdr_bmp, hdr_old, _)) =
+            self.render_header_dib(screen_dc, stage_w, header_px)
+        {
+            SetStretchBltMode(dst_dc, HALFTONE);
+            SetBrushOrgEx(dst_dc, 0, 0, null_mut());
+            StretchBlt(
+                dst_dc,
+                0,
+                0,
+                thumb_w,
+                thumb_header_h,
+                hdr_dc,
+                0,
+                0,
+                stage_w,
+                header_px,
+                SRCCOPY,
+            );
+            SelectObject(hdr_dc, hdr_old);
+            DeleteObject(hdr_bmp as _);
+            DeleteDC(hdr_dc);
+        }
+        let body_h = (thumb_h - thumb_header_h).max(0);
+        if body_h > 0 {
+            if let Some(snap) = self
+                .dock_preview_cache
+                .as_ref()
+                .filter(|s| Some(s.client_id) == self.active_id)
+            {
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: snap.width,
+                        biHeight: -snap.height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                SetStretchBltMode(dst_dc, HALFTONE);
+                SetBrushOrgEx(dst_dc, 0, 0, null_mut());
+                StretchDIBits(
+                    dst_dc,
+                    0,
+                    thumb_header_h,
+                    thumb_w,
+                    body_h,
+                    0,
+                    0,
+                    snap.width,
+                    snap.height,
+                    snap.bgra.as_ptr().cast(),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
+        let _ = GdiFlush();
+        force_opaque_alpha(dst_bits, thumb_w, thumb_h);
+        SelectObject(dst_dc, dst_old);
+        let _ = DwmSetIconicThumbnail(self.host, dst_bmp, 0);
+        DeleteObject(dst_bmp as _);
+        DeleteDC(dst_dc);
+        ReleaseDC(null_mut(), screen_dc);
+    }
+
+    pub(super) unsafe fn handle_dwm_iconic_live_preview(&mut self) {
+        if !self.docked_bar_mode {
+            return;
+        }
+        let cr = ui::rect(self.host);
+        let (bw, bh) = if IsIconic(self.host) == 0 && cr.right > 0 && cr.bottom > 0 {
+            (cr.right, cr.bottom)
+        } else {
+            (
+                (self.stage_rect.right - self.stage_rect.left).max(1),
+                self.header_px().max(1),
+            )
+        };
+        let screen_dc = GetDC(null_mut());
+        if screen_dc.is_null() {
+            return;
+        }
+        if let Some((dc, bmp, old, bits)) = self.render_header_dib(screen_dc, bw, bh) {
+            force_opaque_alpha(bits, bw, bh);
+            SelectObject(dc, old);
+            let _ = DwmSetIconicLivePreviewBitmap(self.host, bmp, null(), 0);
+            DeleteObject(bmp as _);
+            DeleteDC(dc);
+        }
+        ReleaseDC(null_mut(), screen_dc);
+    }
+
     pub(super) unsafe fn park_native_dock(&mut self, idx: usize) {
+        let should_cache = self.clients.get(idx).is_some_and(|c| {
+            self.active_id == Some(c.id)
+                && c.native_dock.as_ref().is_some_and(|d| !d.parked)
+                && c.valid()
+                && IsWindowVisible(c.hwnd) != 0
+                && IsIconic(c.hwnd) == 0
+                && IsHungAppWindow(c.hwnd) == 0
+        });
+        if should_cache {
+            self.refresh_dock_preview_cache(idx);
+        }
         let Some(c) = self.clients.get_mut(idx) else {
             return;
         };
@@ -590,6 +948,7 @@ impl App {
             d.parked = true;
             return;
         }
+        let was_parked = d.parked;
         let now = Instant::now();
         d.parked = true;
         d.last_target_rect = None;
@@ -598,13 +957,18 @@ impl App {
         if IsHungAppWindow(w) != 0 {
             return;
         }
-        if kind == Kind::WeCom {
-            // 安全隐藏企业微信主窗及其 owned 标题栏/阴影窗，不修改其样式或 DWM 属性。
-            if IsWindowVisible(w) != 0 {
+        if parks_by_hide(kind) {
+            // QQ 与企业微信直接 SW_HIDE 且不改 GWL_EXSTYLE，避免 Chromium 离屏遮挡冻结渲染子窗。
+            if !was_parked || IsWindowVisible(w) != 0 || IsIconic(w) != 0 {
                 ShowWindowAsync(w, SW_HIDE);
             }
+            self.taskbar_badge.set_tab(w, false);
+        } else if IsIconic(w) != 0 {
+            // 微信已被最小化时直接隐藏，避免带 WS_EX_TOOLWINDOW 的最小化残留块。
+            ShowWindowAsync(w, SW_HIDE);
+            self.taskbar_badge.set_tab(w, false);
         } else {
-            // 微信与 QQ 保持 WS_VISIBLE 并移到虚拟屏左外侧，确保后台 PrintWindow、OCR 与 UIA 预览继续工作。
+            // 微信保持 WS_VISIBLE 并移到虚拟屏左外侧，确保后台 PrintWindow 与 OCR 继续工作。
             let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
             let parked_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
             if ex != parked_ex {
@@ -617,9 +981,6 @@ impl App {
                 ((self.stage_rect.right - self.stage_rect.left).max(540), 0)
             };
             let target_x = offscreen_x_for_width(cur_w);
-            if IsIconic(w) != 0 {
-                ShowWindowAsync(w, SW_SHOWNOACTIVATE);
-            }
             if GetWindowRect(w, &mut wr) == 0 || wr.right > GetSystemMetrics(SM_XVIRTUALSCREEN) {
                 SetWindowPos(
                     w,
@@ -674,30 +1035,38 @@ impl App {
         };
         let now = Instant::now();
         let orig_exstyle = d.orig_exstyle;
+        let was_parked = d.parked;
+        let was_iconic = IsIconic(w) != 0;
+        let was_zoomed = IsZoomed(w) != 0;
+        let was_hidden = IsWindowVisible(w) == 0;
+        let needs_async_settle =
+            was_iconic || was_zoomed || was_hidden || (was_parked && parks_by_hide(kind));
+        let guard_ms = if needs_async_settle {
+            RESTORE_MOVE_GUARD_MS
+        } else {
+            SELF_MOVE_GUARD_MS
+        };
         d.parked = false;
-        d.self_move_until = Some(now + Duration::from_millis(SELF_MOVE_GUARD_MS));
+        d.self_move_until = Some(now + Duration::from_millis(guard_ms));
         d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
 
         if IsHungAppWindow(w) != 0 {
             return;
         }
-        if kind != Kind::WeCom {
+        if !parks_by_hide(kind) {
             // 先在屏外恢复原始 exstyle（保留原生圆角），再迁回目标位置，杜绝闪烁。
             let cur_ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
             if cur_ex != orig_exstyle {
                 set_exstyle(w, orig_exstyle);
             }
         }
-        let need_unzoom = IsIconic(w) != 0 || IsZoomed(w) != 0;
-        if need_unzoom {
-            ShowWindowAsync(w, SW_SHOWNOACTIVATE);
-            SetTimer(self.host, DOCK_REFIT_TIMER, DOCK_REFIT_MS, None);
+        if was_iconic || was_zoomed {
+            ShowWindowAsync(w, SW_RESTORE);
         }
         let target = native_dock_rect_for_stage(stage, header_px, d.cached_insets);
         d.last_target_rect = Some(target);
         let tw = target.right - target.left;
         let th = target.bottom - target.top;
-        let was_hidden = IsWindowVisible(w) == 0;
         SetWindowPos(
             w,
             self.host,
@@ -707,7 +1076,7 @@ impl App {
             th,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
         );
-        if was_hidden {
+        if !was_iconic && (was_hidden || (was_parked && parks_by_hide(kind))) {
             ShowWindowAsync(
                 w,
                 if activate && !self.modal_open {
@@ -718,19 +1087,86 @@ impl App {
             );
         }
         self.taskbar_badge.set_tab(w, false);
-        if activate && !self.modal_open {
+        if needs_async_settle {
+            self.dock_refit_retries = DOCK_REFIT_MAX_RETRIES;
+            self.dock_pending_activate = activate && !self.modal_open;
+            SetTimer(self.host, DOCK_REFIT_TIMER, DOCK_REFIT_MS, None);
+        }
+        if activate && !self.modal_open && IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
             activate_native_dock_window(w);
+            self.dock_pending_activate = false;
         }
         self.sync_native_dock_zorder();
         // 先显新窗、后藏旧窗，切换过程零露底帧。
         self.park_other_native_docks(idx);
-        if let Some(fresh) = measure_frame_insets(w, kind) {
+        if let Some(fresh) = measure_frame_insets(w) {
             if let Some(d) = self.clients[idx].native_dock.as_mut() {
                 if fresh != d.cached_insets {
                     d.cached_insets = fresh;
                     self.fit_native_dock();
                 }
             }
+        }
+        desktop::invalidate_host_iconic_thumbnail(self.host);
+    }
+
+    pub(super) unsafe fn handle_dock_refit_timer(&mut self) {
+        if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            KillTimer(self.host, DOCK_REFIT_TIMER);
+            self.dock_refit_retries = 0;
+            self.dock_pending_activate = false;
+            return;
+        }
+        self.dock_refit_retries = self.dock_refit_retries.saturating_sub(1);
+        let Some(idx) = self.active_native_dock_index() else {
+            KillTimer(self.host, DOCK_REFIT_TIMER);
+            self.dock_refit_retries = 0;
+            self.dock_pending_activate = false;
+            return;
+        };
+        let w = self.clients[idx].hwnd;
+        if self.clients[idx].valid() && IsHungAppWindow(w) == 0 {
+            if IsIconic(w) != 0 {
+                ShowWindowAsync(w, SW_RESTORE);
+            } else if IsWindowVisible(w) == 0 {
+                ShowWindowAsync(
+                    w,
+                    if self.dock_pending_activate && !self.modal_open {
+                        SW_SHOW
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+            }
+        }
+        self.fit_native_dock();
+        self.hide_native_dock_tabs();
+        self.sync_native_dock_zorder();
+        if self.dock_pending_activate
+            && !self.modal_open
+            && !self.keyboard_focus
+            && IsWindowVisible(w) != 0
+            && IsIconic(w) == 0
+        {
+            let fg = GetForegroundWindow();
+            if fg == self.host || fg == w {
+                activate_native_dock_window(w);
+            }
+            self.dock_pending_activate = false;
+        }
+        let target = self.clients[idx]
+            .native_dock
+            .as_ref()
+            .and_then(|d| d.last_target_rect);
+        let mut cur = RECT::default();
+        let rect_ok = target.is_some_and(|t| GetWindowRect(w, &mut cur) != 0 && rect_eq(cur, t));
+        let settled =
+            IsIconic(w) == 0 && IsWindowVisible(w) != 0 && !self.dock_pending_activate && rect_ok;
+        if settled || self.dock_refit_retries == 0 {
+            KillTimer(self.host, DOCK_REFIT_TIMER);
+            self.dock_refit_retries = 0;
+            self.dock_pending_activate = false;
+            desktop::invalidate_host_iconic_thumbnail(self.host);
         }
     }
 
@@ -757,7 +1193,7 @@ impl App {
         if d.parked {
             return;
         }
-        if let Some(fresh) = measure_frame_insets(c.hwnd, c.kind) {
+        if let Some(fresh) = measure_frame_insets(c.hwnd) {
             d.cached_insets = fresh;
         }
         let target = native_dock_rect_for_stage(stage, header_px, d.cached_insets);
@@ -838,7 +1274,9 @@ impl App {
             if disable_transitions {
                 set_transitions_disabled(w, false);
             }
-            set_exstyle(w, d.orig_exstyle);
+            if !parks_by_hide(c.kind) {
+                set_exstyle(w, d.orig_exstyle);
+            }
             let mut placement = client::restore_placement(d.placement, reveal);
             placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
             let mut wr = RECT::default();
@@ -878,7 +1316,6 @@ impl App {
 
     unsafe fn sync_bar_from_dock_rect(&mut self, i: usize, clamp_to_work: bool) {
         let hwnd = self.clients[i].hwnd;
-        let kind = self.clients[i].kind;
         let mut dock_wr = RECT::default();
         if GetWindowRect(hwnd, &mut dock_wr) == 0
             || dock_wr.right - dock_wr.left < 100
@@ -886,7 +1323,7 @@ impl App {
         {
             return;
         }
-        let ins = if let Some(fresh) = measure_frame_insets(hwnd, kind) {
+        let ins = if let Some(fresh) = measure_frame_insets(hwnd) {
             if let Some(d) = self.clients[i].native_dock.as_mut() {
                 d.cached_insets = fresh;
             }
@@ -997,7 +1434,11 @@ impl App {
                 }
             }
             EVENT_OBJECT_LOCATIONCHANGE if is_main && !parked && is_active && !self.resizing => {
-                if !host_live || self.syncing_from_native_dock {
+                if !host_live
+                    || self.syncing_from_native_dock
+                    || IsIconic(hwnd) != 0
+                    || (self.dock_refit_retries > 0 && !primary_mouse_down())
+                {
                     return true;
                 }
                 if IsZoomed(hwnd) != 0 {
@@ -1031,6 +1472,7 @@ impl App {
                     self.sync_bar_from_dock_rect(i, true);
                     self.sync_native_dock_zorder();
                     self.save_window_rect();
+                    desktop::invalidate_host_iconic_thumbnail(self.host);
                 }
             }
             EVENT_SYSTEM_MINIMIZESTART if is_main && !parked && is_active => {
@@ -1057,6 +1499,20 @@ impl App {
                     if had_pending {
                         self.focus_unread(i, false);
                     }
+                } else if !parked
+                    && is_active
+                    && self.dock_pending_activate
+                    && !self.modal_open
+                    && !self.keyboard_focus
+                    && IsIconic(hwnd) == 0
+                {
+                    self.fit_native_dock();
+                    let fg = GetForegroundWindow();
+                    if fg == self.host || fg == hwnd {
+                        activate_native_dock_window(hwnd);
+                    }
+                    self.dock_pending_activate = false;
+                    self.sync_native_dock_zorder();
                 }
             }
             _ => {}
@@ -1093,14 +1549,16 @@ fn native_dock_geometry_round_trips_all_clients_and_bar_height() {
     assert_eq!((wx.left, wx.top, wx.right, wx.bottom), (193, 140, 1107, 847));
     assert!(rect_eq(stage_rect_from_native_dock(wx, wx_ins, 40, 696, 560), stage));
 
-    // QQ (4,0,4,4) 内部边框
-    let qq_ins = client::FrameInsets {
-        left: 4,
-        top: 0,
-        right: 4,
-        bottom: 4,
-    };
+    // QQ 原生顶层窗口可见边框与 WindowRect 一致 (0,0,0,0)
+    let qq_ins = client::FrameInsets::default();
     let qq = native_dock_rect_for_stage(stage, 40, qq_ins);
-    assert_eq!((qq.left, qq.top, qq.right, qq.bottom), (196, 140, 1104, 844));
+    assert_eq!((qq.left, qq.top, qq.right, qq.bottom), (200, 140, 1100, 840));
     assert!(rect_eq(stage_rect_from_native_dock(qq, qq_ins, 40, 696, 560), stage));
+}
+
+#[test]
+fn iconic_thumbnail_preserves_full_stage_aspect_ratio() {
+    assert_eq!(compute_iconic_thumbnail_size(1023, 786, 40, 240, 160), (208, 160, 8));
+    assert_eq!(compute_iconic_thumbnail_size(1600, 600, 40, 240, 160), (240, 90, 6));
+    assert_eq!(compute_iconic_thumbnail_size(600, 1000, 40, 240, 160), (96, 160, 6));
 }

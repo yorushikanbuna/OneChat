@@ -186,11 +186,22 @@ impl Canvas {
         l: &Layout,
         header_only: bool,
     ) {
-        let prev = self.active_dcomp.replace(false);
         let mut r = rect(host);
         if header_only {
             r.bottom = r.bottom.min(l.embed.top).max(r.top + 1);
         }
+        self.paint_host_dc_rect(host, dc, r, v, l);
+    }
+
+    pub unsafe fn paint_host_dc_rect(
+        &mut self,
+        host: HWND,
+        dc: HDC,
+        r: RECT,
+        v: &HostView,
+        l: &Layout,
+    ) {
+        let prev = self.active_dcomp.replace(false);
         let dpi = l.dpi as u32;
         if self.begin(dc, r, dpi) {
             let p = palette(v.dark);

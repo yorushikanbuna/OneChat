@@ -4594,13 +4594,14 @@ fn qq_ime_focus_activation_and_unpark_order() {
         assert!(aligned_below(host, q));
 
         ShowWindowAsync(host, SW_MINIMIZE);
-        wait_for("host minimized and QQ parked off-screen keeping WS_VISIBLE", || {
-            IsIconic(host) != 0 && rect(q).right <= vx && IsWindowVisible(q) != 0
+        wait_for("host minimized and QQ hidden-parked", || {
+            IsIconic(host) != 0 && IsWindowVisible(q) == 0
         });
         ShowWindowAsync(host, SW_RESTORE);
         SetForegroundWindow(host);
         wait_for("host restored and QQ returned below 40 DIP bar with TSF active", || {
             IsIconic(host) == 0
+                && IsWindowVisible(q) != 0
                 && aligned_below(host, q)
                 && send(q, MOCK_IME_DIAG, 0, 0) == 1
         });
@@ -4625,17 +4626,18 @@ fn qq_ime_focus_activation_and_unpark_order() {
             IsWindow(set_dlg) == 0 && send(q, MOCK_IME_DIAG, 0, 0) == 1
         });
 
-        // 4) 微信 <-> QQ 切号：双端均保持顶层窗（无 SetParent），后台窗屏外停靠，切回即时归位且 TSF 有效。
+        // 4) 微信 <-> QQ 切号：双端均保持顶层窗（无 SetParent），QQ 隐藏停靠、微信屏外停靠，切回即时归位且 TSF 有效。
         send(host, WM_APP + 4, wx_idx, 0);
-        wait_for("switched to wx below 40 DIP bar and QQ parked off-screen", || {
+        wait_for("switched to wx below 40 DIP bar and QQ hidden-parked", || {
             GetParent(wx).is_null()
                 && aligned_below(host, wx)
                 && GetParent(q).is_null()
-                && rect(q).right <= vx
+                && IsWindowVisible(q) == 0
         });
         send(host, WM_APP + 4, qq_idx, 0);
         wait_for("switch back restores QQ below 40 DIP bar with TSF active", || {
             GetParent(q).is_null()
+                && IsWindowVisible(q) != 0
                 && aligned_below(host, q)
                 && rect(wx).right <= vx
                 && send(q, MOCK_IME_DIAG, 0, 0) == 1
@@ -4645,7 +4647,9 @@ fn qq_ime_focus_activation_and_unpark_order() {
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
         assert!(GetParent(wx).is_null() && GetParent(q).is_null());
-        assert!(rect(q).right > vx, "QQ must return on-screen after OneChat exit");
+        wait_for("QQ restored visible after OneChat exit", || {
+            IsWindowVisible(q) != 0 && rect(q).right > vx
+        });
         assert!(rect(wx).right > vx, "WeChat must return on-screen after OneChat exit");
         drop(qq_proc);
         drop(wx_proc);
@@ -4740,7 +4744,7 @@ fn startup_auto_attach_policy_and_boundaries() {
                 && hr.bottom - hr.top == px_h(40)
                 && GetParent(wx1).is_null()
                 && GetParent(q).is_null()
-                && (q_r.right <= vx || q_r.top == hr.bottom)
+                && (IsWindowVisible(q) == 0 || q_r.top == hr.bottom)
                 && (wx_r.right <= vx || wx_r.top == hr.bottom)
         });
         let qq_idx = (0..2)
@@ -9246,10 +9250,10 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         });
 
         send(host, WM_APP + 4, wc_idx, 0);
-        wait_for("wecom aligned below 40 DIP bar, qq and wx parked offscreen", || {
+        wait_for("wecom aligned below 40 DIP bar, qq hidden-parked and wx offscreen-parked", || {
             IsWindowVisible(wc) != 0
                 && aligned_below(host, wc)
-                && rect(q).right <= vx
+                && IsWindowVisible(q) == 0
                 && rect(wx).right <= vx
         });
 
@@ -9350,12 +9354,60 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         });
 
         send(host, WM_APP + 4, wx_idx, 0);
-        wait_for("wx visible below 40 DIP bar, qq offscreen-parked, wecom hidden-parked", || {
+        wait_for("wx visible below 40 DIP bar, qq hidden-parked, wecom hidden-parked", || {
             GetParent(wx).is_null()
                 && aligned_below(host, wx)
                 && IsWindowVisible(wc) == 0
-                && rect(q).right <= vx
+                && IsWindowVisible(q) == 0
         });
+
+        // 5b) 最小化聊天窗 -> 宿主跟随最小化 -> 还原宿主 -> 聊天窗同步解除 WS_MINIMIZE 并对齐顶栏下方。
+        ShowWindowAsync(wx, SW_MINIMIZE);
+        wait_for("minimizing wx minimizes host", || IsIconic(host) != 0);
+        ShowWindowAsync(host, SW_RESTORE);
+        SetForegroundWindow(host);
+        wait_for("restoring host un-minimizes wx below 40 DIP bar", || {
+            IsIconic(host) == 0
+                && IsIconic(wx) == 0
+                && IsWindowVisible(wx) != 0
+                && aligned_below(host, wx)
+        });
+
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("switched to qq before minimize test", || {
+            IsWindowVisible(q) != 0 && aligned_below(host, q)
+        });
+        ShowWindowAsync(q, SW_MINIMIZE);
+        wait_for("minimizing qq minimizes host", || IsIconic(host) != 0);
+        ShowWindowAsync(host, SW_RESTORE);
+        SetForegroundWindow(host);
+        wait_for("restoring host un-minimizes qq below 40 DIP bar", || {
+            IsIconic(host) == 0
+                && IsIconic(q) == 0
+                && IsWindowVisible(q) != 0
+                && aligned_below(host, q)
+        });
+
+        // 5c) 任务栏悬停缩略图与实时预览位图消息在 40 DIP 顶栏模式下须正常处理。
+        assert_eq!(
+            send(
+                host,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_DWMSENDICONICTHUMBNAIL,
+                0,
+                ((240usize << 16) | 160usize) as isize,
+            ),
+            0
+        );
+        assert_eq!(
+            send(
+                host,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_DWMSENDICONICLIVEPREVIEWBITMAP,
+                0,
+                0,
+            ),
+            0
+        );
+        assert!(aligned_below(host, q));
 
         // 6) 全部弹出后宿主自动展开回完整欢迎页高度（>= 560 DIP）。
         for idx in [wx_idx, qq_idx, wc_idx] {
@@ -9365,7 +9417,7 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         wait_for("popping all accounts expands host back to full height", || {
             rect(host).bottom - rect(host).top >= px(560)
                 && IsWindowVisible(wc) != 0
-                && rect(q).right > vx
+                && IsWindowVisible(q) != 0
                 && rect(wx).right > vx
         });
 
@@ -9376,8 +9428,10 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         });
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
-        wait_for("wecom restored visible to original rect", || {
-            IsWindowVisible(wc) != 0 && same_rc(rect(wc), orig_wc_rect)
+        wait_for("wecom and qq restored visible to original rect", || {
+            IsWindowVisible(wc) != 0
+                && IsWindowVisible(q) != 0
+                && same_rc(rect(wc), orig_wc_rect)
         });
         assert!(GetParent(wx).is_null() && GetParent(q).is_null() && GetParent(wc).is_null());
         assert!(rect(q).right > vx && rect(wx).right > vx);

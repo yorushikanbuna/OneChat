@@ -17,7 +17,7 @@ pub(crate) use ocr::parse_wechat_ocr_row;
 pub use uia::account_worker;
 pub(crate) use uia::{format_qq_preview_parts, parse_wechat_cell_preview};
 pub(crate) use window::restore_placement;
-pub use window::{disable_window_ime_tsf, nc_insets};
+pub use window::disable_window_ime_tsf;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);

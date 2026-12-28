@@ -22,23 +22,6 @@ pub unsafe fn disable_window_ime_tsf(hwnd: HWND) {
     });
 }
 
-pub unsafe fn nc_insets(w: HWND) -> RECT {
-    let (mut wr, mut cr) = (RECT::default(), RECT::default());
-    let mut origin = POINT::default();
-    if GetWindowRect(w, &mut wr) == 0
-        || GetClientRect(w, &mut cr) == 0
-        || ClientToScreen(w, &mut origin) == 0
-    {
-        return RECT::default();
-    }
-    RECT {
-        left: (origin.x - wr.left).clamp(0, 32),
-        top: (origin.y - wr.top).clamp(0, 32),
-        right: (wr.right - (origin.x + cr.right)).clamp(0, 32),
-        bottom: (wr.bottom - (origin.y + cr.bottom)).clamp(0, 32),
-    }
-}
-
 pub(crate) fn restore_placement(
     mut placement: WINDOWPLACEMENT,
     reveal_if_minimized: bool,
@@ -65,7 +48,12 @@ impl Client {
         if self.kind != Kind::Qq || self.native_dock.is_none() {
             return false;
         }
-        if !self.valid() || IsHungAppWindow(self.hwnd) != 0 {
+        if !self.valid()
+            || self.parked()
+            || IsWindowVisible(self.hwnd) == 0
+            || IsIconic(self.hwnd) != 0
+            || IsHungAppWindow(self.hwnd) != 0
+        {
             return false;
         }
         let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
@@ -77,13 +65,8 @@ impl Client {
             return false;
         }
         let dpi = GetDpiForWindow(self.hwnd).max(96) as i32;
-        let pad = if nc_insets(self.hwnd).top <= 8 {
-            ui::scale(4, dpi)
-        } else {
-            0
-        };
-        let width = (r.right - r.left) - 2 * pad;
-        let height = (r.bottom - r.top) - pad;
+        let width = r.right - r.left;
+        let height = r.bottom - r.top;
         width < 500 * dpi / 96 && height >= 350 * dpi / 96
     }
 
