@@ -84,8 +84,10 @@ impl App {
         self.update_badges_inner(true);
         self.sync_host_geometry_mode();
         if target_docked {
-            self.show_native_dock(i, activate);
             self.redraw_host();
+            // WM_PAINT 只借用 RENDER，可在切换聊天窗前同步提交顶栏高亮。
+            UpdateWindow(self.host);
+            self.show_native_dock(i, activate);
             self.probe_accounts();
         } else {
             self.park_all_native_docks();
@@ -242,6 +244,7 @@ impl App {
             self.tray_flash.refresh_ids();
             self.refresh_list();
             self.select(target, true);
+            self.sync_parked_native_dock_sizes();
             self.probe_accounts();
         } else if let Some(failed_i) = first_failed {
             self.refresh_list();

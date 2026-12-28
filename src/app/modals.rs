@@ -522,7 +522,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                     toggle: None,
                     danger: false,
                 });
-                let choice = ui::show_popover_sized(host, dark, "账号菜单", rows, anchor, 188, true);
+                let choice = ui::show_popover_sized(host, dark, "账号菜单", rows, anchor, 188, false);
                 if let Some(act) = choice {
                     APP.with(|cell| {
                         if let Ok(mut state) = cell.try_borrow_mut() {

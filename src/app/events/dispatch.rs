@@ -587,6 +587,7 @@ impl App {
                 badge::set_paused(false);
                 self.save_window_rect();
                 self.layout();
+                self.sync_parked_native_dock_sizes();
                 self.sync_native_dock_zorder();
                 if self.docked_bar_mode {
                     desktop::invalidate_host_iconic_thumbnail(w);

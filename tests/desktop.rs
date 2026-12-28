@@ -9380,6 +9380,11 @@ fn native_dock_wecom_and_header_logo_add_layout() {
 
         // 4) 双击 40 DIP 顶栏空白处触发伪最大化：顶栏保持 40 DIP 高、宽度铺满工作区，聊天窗铺满下方。
         let before_max_host = rect(host);
+        let width = |w: HWND| {
+            let r = rect(w);
+            r.right - r.left
+        };
+        let (before_qq_width, before_wx_width) = (width(q), width(wx));
         let mon = MonitorFromWindow(host, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -9387,6 +9392,8 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         };
         assert_ne!(GetMonitorInfoW(mon, &mut mi), 0);
         let work = mi.rcWork;
+        // 原生窗口宽度包含各自的不可见边框，最大化时两者都应增加相同的舞台宽度差。
+        let width_delta = (work.right - work.left) - (before_max_host.right - before_max_host.left);
         send(host, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
         wait_for("pseudo-maximize keeps 40 DIP bar and fills work area", || {
             let hr_m = rect(host);
@@ -9401,9 +9408,18 @@ fn native_dock_wecom_and_header_logo_add_layout() {
                 && wc_m.right == work.right
                 && wc_m.bottom == work.bottom
         });
+        wait_for("parked qq and wx resize to the maximized stage width off-screen", || {
+            parked(q)
+                && parked(wx)
+                && width(q) == before_qq_width + width_delta
+                && width(wx) == before_wx_width + width_delta
+        });
         send(host, WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
         wait_for("second dblclk restores stage rect", || {
             same_rc(rect(host), before_max_host) && aligned_below(host, wc)
+        });
+        wait_for("parked qq and wx restore their widths off-screen", || {
+            parked(q) && parked(wx) && width(q) == before_qq_width && width(wx) == before_wx_width
         });
 
         // 5) 切到 QQ / 微信：三端切换均保持顶层且停靠行为一致。

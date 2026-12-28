@@ -912,6 +912,7 @@ impl App {
         );
         self.syncing_from_native_dock = false;
         self.fit_native_dock();
+        self.sync_parked_native_dock_sizes();
         self.sync_native_dock_zorder();
         self.save_window_rect();
         desktop::invalidate_host_iconic_thumbnail(self.host);
@@ -1848,6 +1849,50 @@ impl App {
         );
     }
 
+    pub(super) unsafe fn sync_parked_native_dock_sizes(&mut self) {
+        if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            return;
+        }
+        let header_px = self.header_px();
+        let stage = self.stage_rect;
+        let active = self.active_native_dock_index();
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        for (i, c) in self.clients.iter_mut().enumerate() {
+            if Some(i) == active
+                || !c.native_dock.as_ref().is_some_and(|d| d.parked)
+                || !c.valid()
+                || IsHungAppWindow(c.hwnd) != 0
+                || IsWindowVisible(c.hwnd) == 0
+                || IsIconic(c.hwnd) != 0
+            {
+                continue;
+            }
+            let Some(d) = c.native_dock.as_mut() else {
+                continue;
+            };
+            let target = native_dock_rect_for_stage(stage, header_px, d.cached_insets);
+            let width = target.right - target.left;
+            let height = target.bottom - target.top;
+            let mut current = RECT::default();
+            if GetWindowRect(c.hwnd, &mut current) == 0
+                || current.right > vx
+                || (current.right - current.left, current.bottom - current.top) == (width, height)
+            {
+                continue;
+            }
+            d.self_move_until = Some(Instant::now() + Duration::from_millis(FIT_MOVE_GUARD_MS));
+            SetWindowPos(
+                c.hwnd,
+                null_mut(),
+                offscreen_x_for_width(width),
+                target.top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+
     pub(super) unsafe fn activate_active_native_dock(&self) {
         let Some(i) = self.active_native_dock_index() else {
             return;
@@ -2181,6 +2226,7 @@ impl App {
             EVENT_SYSTEM_MOVESIZEEND if is_main && !parked && is_active && host_live => {
                 if !self.resizing && !self.syncing_from_native_dock {
                     self.sync_bar_from_dock_rect(i, true);
+                    self.sync_parked_native_dock_sizes();
                     self.sync_native_dock_zorder();
                     self.save_window_rect();
                     desktop::invalidate_host_iconic_thumbnail(self.host);

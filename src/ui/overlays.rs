@@ -464,6 +464,31 @@ unsafe extern "system" fn popover_proc(w: HWND, m: u32, wp: usize, lp: isize) ->
     DefWindowProcW(w, m, wp, lp)
 }
 
+fn compute_popover_y(
+    anchor_top: i32,
+    anchor_bottom: i32,
+    pop_h: i32,
+    gap_below: i32,
+    gap_above: i32,
+    work_top: i32,
+    work_bottom: i32,
+) -> i32 {
+    let below_y = anchor_bottom + gap_below;
+    let above_y = anchor_top - pop_h - gap_above;
+    if below_y + pop_h > work_bottom && above_y >= work_top {
+        above_y
+    } else {
+        below_y
+    }
+}
+
+#[test]
+fn popover_y_prefers_below_top_bar_and_flips_near_bottom() {
+    assert_eq!(compute_popover_y(200, 240, 150, 4, 8, 0, 800), 244);
+    assert_eq!(compute_popover_y(720, 760, 150, 4, 8, 0, 800), 562);
+    assert_eq!(compute_popover_y(20, 60, 150, 4, 8, 0, 100), 64);
+}
+
 pub unsafe fn show_popover_sized(
     host: HWND,
     dark: bool,
@@ -526,15 +551,7 @@ pub unsafe fn show_popover_sized(
                     bottom: i32::MAX / 2,
                 }
             };
-            let above_y = br.top - ph - gap;
-            let below_y = br.bottom + scale(4, dpi);
-            let y = if above_y < work.top && below_y + ph <= work.bottom {
-                below_y
-            } else if above_y < work.top {
-                below_y
-            } else {
-                above_y
-            };
+            let y = compute_popover_y(br.top, br.bottom, ph, scale(4, dpi), gap, work.top, work.bottom);
             (br.left, y, POINT { x: br.left, y: br.top })
         }
     } else {

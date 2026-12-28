@@ -425,7 +425,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         ),
         (
             "启动时自动接入候选窗口",
-            "启动时接入微信和 QQ 主窗",
+            "启动时接入微信、QQ 和企业微信主窗",
             st.snap.auto_attach,
         ),
         (
