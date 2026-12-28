@@ -584,7 +584,8 @@ pub fn worker(host: HWND) -> (Sender, Receiver<SampleResult>) {
 }
 
 // 查找微信 4.x 内部的实际渲染子窗口（MMUIRenderSubWindow / MMUIRenderSubWindowHW）及其相对主窗口客户区的偏移。
-pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> {
+// 返回元组末尾 bool 为 is_hw（true 表示 MMUIRenderSubWindowHW 硬件渲染子窗，PW_CLIENTONLY 必返回全黑帧）。
+pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32, bool)> {
     unsafe extern "system" fn visit(child: HWND, data: LPARAM) -> i32 {
         let mut cls = [0u16; 64];
         let len = GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32);
@@ -594,21 +595,21 @@ pub(crate) unsafe fn find_render_subwindow(w: HWND) -> Option<(HWND, i32, i32)> 
         }
         let mut r = RECT::default();
         if GetClientRect(child, &mut r) != 0 && r.right >= 100 && r.bottom >= 100 {
-            *(data as *mut HWND) = child;
+            *(data as *mut (HWND, bool)) = (child, name == "MMUIRenderSubWindowHW");
             return 0;
         }
         1
     }
-    let mut sub: HWND = null_mut();
-    EnumChildWindows(w, Some(visit), &mut sub as *mut HWND as _);
-    if sub.is_null() {
+    let mut found: (HWND, bool) = (null_mut(), false);
+    EnumChildWindows(w, Some(visit), &mut found as *mut (HWND, bool) as _);
+    if found.0.is_null() {
         return None;
     }
     let (mut p_main, mut p_sub) = (POINT::default(), POINT::default());
-    if ClientToScreen(w, &mut p_main) == 0 || ClientToScreen(sub, &mut p_sub) == 0 {
-        return Some((sub, 0, 0));
+    if ClientToScreen(w, &mut p_main) == 0 || ClientToScreen(found.0, &mut p_sub) == 0 {
+        return Some((found.0, 0, 0, found.1));
     }
-    Some((sub, p_sub.x - p_main.x, p_sub.y - p_main.y))
+    Some((found.0, p_sub.x - p_main.x, p_sub.y - p_main.y, found.1))
 }
 
 // 按客户区坐标裁剪并只读取左上角消息图标的角标区，不使用桌面 DC、不落盘。
@@ -616,7 +617,7 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     let dpi = GetDpiForWindow(w).clamp(96, 480) as i32;
     let px = |n: i32| (n * dpi + 48) / 96;
     let (left, top, width, height) = match kind {
-        Kind::WeChat => (px(20), px(56), px(76), px(124)),
+        Kind::WeChat => (px(20), px(56), px(76), px(132)),
         // QQ NT 96 DPI 的消息角标中心约 (42, 55)，位于微信采样范围上方。
         Kind::Qq => (px(20), px(40), px(64), px(74)),
     };
@@ -676,10 +677,21 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     let result = match kind {
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
-        Kind::WeChat => find_render_subwindow(w)
-            .and_then(|(sub, ox, oy)| capture(sub, PW_CLIENTONLY, ox, oy))
-            .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
-            .or_else(|| if allow_full { composed() } else { None }),
+        Kind::WeChat => match find_render_subwindow(w) {
+            // MMUIRenderSubWindowHW 的 PW_CLIENTONLY 常返回陈旧/空白帧，跳过避免短路 PW_RENDERFULLCONTENT。
+            Some((_, _, _, true)) => {
+                if allow_full {
+                    composed()
+                } else {
+                    None
+                }
+            }
+            Some((sub, ox, oy, false)) => capture(sub, PW_CLIENTONLY, ox, oy)
+                .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
+                .or_else(|| if allow_full { composed() } else { None }),
+            None => capture(w, PW_CLIENTONLY, 0, 0)
+                .or_else(|| if allow_full { composed() } else { None }),
+        },
     };
     DeleteDC(dc);
     result
@@ -852,10 +864,14 @@ pub(crate) unsafe fn find_wechat_badge_row(
         DeleteObject(bmp);
         out
     };
-    let strip = find_render_subwindow(w)
-        .and_then(|(sub, ox, oy)| grab(sub, PW_CLIENTONLY, ox, oy))
-        .or_else(|| grab(w, PW_CLIENTONLY, 0, 0))
-        .or_else(|| grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0));
+    let strip = match find_render_subwindow(w) {
+        Some((_, _, _, true)) => grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0),
+        Some((sub, ox, oy, false)) => grab(sub, PW_CLIENTONLY, ox, oy)
+            .or_else(|| grab(w, PW_CLIENTONLY, 0, 0))
+            .or_else(|| grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0)),
+        None => grab(w, PW_CLIENTONLY, 0, 0)
+            .or_else(|| grab(w, PW_CLIENTONLY | PW_RENDERFULLCONTENT, 0, 0)),
+    };
     DeleteDC(dc);
     let strip = strip?;
     find_badge_row_in_strip(

@@ -684,6 +684,26 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadPreview {
+    pub sender: String,
+    pub snippet: String,
+}
+
+impl UnreadPreview {
+    pub fn summary(&self) -> String {
+        let s = self.sender.trim();
+        let m = self.snippet.trim();
+        if m.is_empty() {
+            s.to_owned()
+        } else if s.is_empty() {
+            m.to_owned()
+        } else {
+            format!("{s}：{m}")
+        }
+    }
+}
+
 pub struct Client {
     #[allow(dead_code)]
     pub id: u64,
@@ -713,6 +733,9 @@ pub struct Client {
     pub pending: Option<Instant>,
     pub failed: Option<&'static str>,
     pub embedded: Option<Embedded>,
+    pub unread_preview: Option<UnreadPreview>,
+    pub preview_probe_at: Option<Instant>,
+    pub last_notified_preview: Option<(String, String)>,
 }
 
 pub struct Embedded {
@@ -1150,6 +1173,9 @@ pub unsafe fn discover() -> Vec<Client> {
                     pending: None,
                     failed: None,
                     embedded: None,
+                    unread_preview: None,
+                    preview_probe_at: None,
+                    last_notified_preview: None,
                 });
             }
         }
@@ -1298,12 +1324,16 @@ impl Client {
     pub fn notify(&mut self) {
         if self.embedded.is_some() {
             self.pending = Some(Instant::now());
+            self.preview_probe_at = None;
         }
     }
     pub fn acknowledge(&mut self) {
         self.pending = None;
         self.flash = false;
         self.tray_flash = false;
+        self.unread_preview = None;
+        self.preview_probe_at = None;
+        self.last_notified_preview = None;
     }
     pub fn set_count(&mut self, count: u32) -> bool {
         if self.count == count {
@@ -1442,6 +1472,8 @@ impl Client {
             self.failed = Some(msg);
             return Err(msg);
         }
+        // 容器本身不接管输入法上下文，避免输入法候选框漂移到容器原点。
+        windows_sys::Win32::UI::Input::Ime::ImmAssociateContext(pane, null_mut());
         if AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(pane), dpi) == 0 {
             DestroyWindow(pane);
             let msg = "窗口与容器的 DPI 模式不一致，已保留独立窗口。请检查应用兼容性设置。";
@@ -1894,6 +1926,12 @@ impl Client {
             e.parked = false;
             e.gpu_child_missing_since = None;
             e.last_screen_pos.set(None);
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
             return SurfaceSync::Restored;
         }
         let mut r = RECT::default();
@@ -2046,6 +2084,12 @@ impl Client {
         }
         e.last_screen_pos.set(Some(pos));
         PostMessageW(self.hwnd, WM_MOVE, 0, pack_screen_point(pos.0, pos.1));
+    }
+    pub unsafe fn force_sync_screen_pos(&self) {
+        if let Some(e) = &self.embedded {
+            e.last_screen_pos.set(None);
+        }
+        self.sync_screen_pos();
     }
     // 异步缩放晚于 FIT_TIMER 重试预算时，sample() 兜底补发一次真实客户区屏幕坐标 WM_MOVE。
     pub unsafe fn sync_pending_screen_pos(&self) {
@@ -2277,11 +2321,12 @@ impl Client {
             self.sync_edge_overlay(false, false);
             return;
         }
-        // 缩放期间不改 Z-order；子窗贴合始终使用 SWP_ASYNCWINDOWPOS 异步投递，拖拽中跟手且不阻塞宿主。
+        // 缩放期间不改 Z-order；仅在连续拖拽缩放时传 SWP_NOCOPYBITS，避免还原/切换时刷白已缓存画面。
+        let copy_flag = if resizing { SWP_NOCOPYBITS } else { 0 };
         let z_flags = if reorder && !resizing {
-            SWP_NOACTIVATE | SWP_NOCOPYBITS
+            SWP_NOACTIVATE
         } else {
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS
+            SWP_NOACTIVATE | SWP_NOZORDER
         };
         let show_flag = if GetWindowLongW(e.pane, GWL_STYLE) as u32 & WS_VISIBLE == 0 {
             SWP_SHOWWINDOW
@@ -2295,7 +2340,7 @@ impl Client {
             area.top,
             width,
             height,
-            z_flags | show_flag,
+            z_flags | show_flag | copy_flag,
         );
         self.sync_edge_overlay(active, visible);
         self.fit_child();
@@ -2465,13 +2510,10 @@ impl Client {
     }
     pub unsafe fn deactivate(&self) {
         if self.embedded.is_some() && self.valid() && IsHungAppWindow(self.hwnd) == 0 {
-            // Win32 不会给 WS_CHILD 窗口发送 WM_ACTIVATE：异步通知微信主窗口失活，
-            // 避免微信 Qt 误以为自身仍在活跃前台而吞掉新消息红点或停止闪烁原生托盘。
-            // QQ (Chromium) 带 WS_CHILD 后 IsTopLevelWindow 为 false，避免误发 WA_INACTIVE 干扰其激活态。
+            // Win32 不会给 WS_CHILD 窗口发送 WM_ACTIVATE：异步通知微信/QQ 主窗口失活，
+            // 避免客户端误以为自身仍在活跃前台而吞掉新消息红点、托盘闪烁或通知提示音。
             PostMessageW(self.hwnd, WM_NCACTIVATE, 0, 0);
-            if self.kind != Kind::Qq {
-                PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
-            }
+            PostMessageW(self.hwnd, WM_ACTIVATE, WA_INACTIVE as usize, 0);
         }
     }
     pub unsafe fn activate(&mut self) {
@@ -2497,13 +2539,16 @@ impl Client {
         }
         let focused = self.focus_embedded();
         if self.kind == Kind::Qq {
-            // 切忌在 GetFocus() != qq 时发 WM_ACTIVATE(WA_ACTIVE)，否则可能触发 Chromium TSFBridge::client_ 死锁。
+            // 仅在确认焦点已落入 QQ 内部后才发 WM_ACTIVATE(WA_ACTIVE)，避免触发 Chromium TSFBridge::client_ 死锁。
             if focused {
                 PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
+                PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+                self.force_sync_screen_pos();
             }
         } else {
             PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
             PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            self.force_sync_screen_pos();
         }
     }
 }
@@ -2537,6 +2582,12 @@ pub enum UiaRequest {
         pid: u32,
         kind: Kind,
     },
+    ProbePreview {
+        id: u64,
+        hwnd: usize,
+        pid: u32,
+        kind: Kind,
+    },
     FocusUnread {
         hwnd: usize,
         pid: u32,
@@ -2555,6 +2606,7 @@ pub struct AccountResult {
     pub pid: u32,
     pub account: Option<String>,
     pub avatar: Option<Avatar>,
+    pub preview: Option<Option<UnreadPreview>>,
 }
 
 impl AccountResult {
@@ -2667,18 +2719,16 @@ unsafe fn variant_i4(val: i32) -> windows::Win32::System::Variant::VARIANT {
 }
 
 #[inline]
-fn catmull_rom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let v = 0.5
-        * ((2.0 * p1)
-            + (-p0 + p2) * t
-            + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-            + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
-    // 限制在邻域极值外扩极小范围内，保留清晰度同时避免高对比边缘振铃白边。
-    let lo = p1.min(p2) - 4.0;
-    let hi = p1.max(p2) + 4.0;
-    v.clamp(lo, hi).clamp(0.0, 255.0)
+fn lanczos3(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-5 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let px = std::f32::consts::PI * ax;
+        (px.sin() / px) * ((px / 3.0).sin() / (px / 3.0))
+    }
 }
 
 // 仅保留头像内的原始像素，绘制时直接采样到当前 DPI 的物理尺寸。
@@ -2762,15 +2812,26 @@ pub(crate) fn extract_avatar(
     }
     if kind == Kind::Qq {
         // 24px 顶栏头像的状态圆点中心约 (20,20)，直径 10px。
-        // 只沿对角线延伸遮挡边缘的颜色，避免插值混入状态色或放大全图。
+        // 用左上方已有效的相邻像素均值柔化填补遮挡区，避免硬复制条纹或混入状态色。
         let center = side as f32 * (20.0 / 24.0);
         let radius = side as f32 * (5.0 / 24.0) + 0.8;
+        let in_dot = |x: usize, y: usize| -> bool {
+            (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center) <= radius
+        };
         for y in side / 2..side {
             for x in side / 2..side {
-                if (x as f32 + 0.5 - center).hypot(y as f32 + 0.5 - center) <= radius {
+                if in_dot(x, y) {
+                    let diag = ((y - 1) * side + (x - 1)) * 4;
+                    let left = (y * side + (x - 1)) * 4;
+                    let top = ((y - 1) * side + x) * 4;
                     let dst = (y * side + x) * 4;
-                    let prev = dst - (side + 1) * 4;
-                    pixels.copy_within(prev..prev + 4, dst);
+                    for ch_i in 0..3 {
+                        let sum = pixels[diag + ch_i] as u32 * 2
+                            + pixels[left + ch_i] as u32
+                            + pixels[top + ch_i] as u32;
+                        pixels[dst + ch_i] = ((sum + 2) / 4) as u8;
+                    }
+                    pixels[dst + 3] = pixels[diag + 3];
                 }
             }
         }
@@ -2804,45 +2865,146 @@ impl Avatar {
     pub fn rounded_square(&self, dim: usize, radius_ratio: f32) -> Vec<u8> {
         let src_w = self.side;
         let src = &self.pixels;
-        let side = src_w as f32 * 0.96;
+        // 24px 等小尺寸 QQ 头像不额外裁边以免损失细节；微信 36px+ 继续轻裁 4% 去除原生圆角底边。
+        let side = if src_w <= 28 {
+            src_w as f32
+        } else {
+            src_w as f32 * 0.96
+        };
         let inset = (src_w as f32 - side) * 0.5;
         let center = dim as f32 * 0.5;
         let half = center - 0.5;
         let r = (dim as f32 * radius_ratio).clamp(2.0, half);
         let inner_half = (half - r).max(0.0);
-        let mut out = vec![0u8; dim * dim * 4];
         let last = src_w as isize - 1;
+        let mut rgb_buf = vec![[0.0f32; 3]; dim * dim];
+        let mut masks = vec![0.0f32; dim * dim];
+
         for y in 0..dim {
+            let sy = inset + (y as f32 + 0.5) * side / dim as f32 - 0.5;
+            let iy = sy.floor() as isize;
+            let mut wy = [0.0f32; 6];
+            let mut wy_sum = 0.0f32;
+            for k in -2..=3 {
+                let w = lanczos3(sy - (iy + k) as f32);
+                wy[(k + 2) as usize] = w;
+                wy_sum += w;
+            }
+            if wy_sum.abs() > 1e-6 {
+                for w in &mut wy {
+                    *w /= wy_sum;
+                }
+            }
             for x in 0..dim {
                 let qx = (x as f32 + 0.5 - center).abs() - inner_half;
                 let qy = (y as f32 + 0.5 - center).abs() - inner_half;
                 let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
                 let mask = (0.5 - sdf).clamp(0.0, 1.0);
+                masks[y * dim + x] = mask;
                 if mask <= 0.0 {
                     continue;
                 }
-                // 以像素中心对齐重采样，避免 0.5px 偏移
                 let sx = inset + (x as f32 + 0.5) * side / dim as f32 - 0.5;
-                let sy = inset + (y as f32 + 0.5) * side / dim as f32 - 0.5;
                 let ix = sx.floor() as isize;
-                let iy = sy.floor() as isize;
-                let tx = sx - ix as f32;
-                let ty = sy - iy as f32;
-                let mut rgb = [0.0f32; 3];
-                for ch_i in 0..3 {
-                    let mut rows = [0.0f32; 4];
-                    for dy in -1..=2 {
-                        let yy = (iy + dy).clamp(0, last) as usize;
-                        let mut cols = [0.0f32; 4];
-                        for dx in -1..=2 {
-                            let xx = (ix + dx).clamp(0, last) as usize;
-                            cols[(dx + 1) as usize] = src[(yy * src_w + xx) * 4 + ch_i] as f32;
-                        }
-                        rows[(dy + 1) as usize] = catmull_rom(cols[0], cols[1], cols[2], cols[3], tx);
-                    }
-                    rgb[ch_i] = catmull_rom(rows[0], rows[1], rows[2], rows[3], ty);
+                let mut wx = [0.0f32; 6];
+                let mut wx_sum = 0.0f32;
+                for k in -2..=3 {
+                    let w = lanczos3(sx - (ix + k) as f32);
+                    wx[(k + 2) as usize] = w;
+                    wx_sum += w;
                 }
-                let dst = (y * dim + x) * 4;
+                if wx_sum.abs() > 1e-6 {
+                    for w in &mut wx {
+                        *w /= wx_sum;
+                    }
+                }
+                let mut acc = [0.0f32; 3];
+                for dy in 0..6usize {
+                    let yy = (iy + dy as isize - 2).clamp(0, last) as usize;
+                    let w_row = wy[dy];
+                    let mut row_acc = [0.0f32; 3];
+                    for dx in 0..6usize {
+                        let xx = (ix + dx as isize - 2).clamp(0, last) as usize;
+                        let p = (yy * src_w + xx) * 4;
+                        let w_col = wx[dx];
+                        row_acc[0] += src[p] as f32 * w_col;
+                        row_acc[1] += src[p + 1] as f32 * w_col;
+                        row_acc[2] += src[p + 2] as f32 * w_col;
+                    }
+                    acc[0] += row_acc[0] * w_row;
+                    acc[1] += row_acc[1] * w_row;
+                    acc[2] += row_acc[2] * w_row;
+                }
+                let x0 = ix.clamp(0, last) as usize;
+                let x1 = (ix + 1).clamp(0, last) as usize;
+                let y0 = iy.clamp(0, last) as usize;
+                let y1 = (iy + 1).clamp(0, last) as usize;
+                for ch_i in 0..3 {
+                    let s00 = src[(y0 * src_w + x0) * 4 + ch_i] as f32;
+                    let s10 = src[(y0 * src_w + x1) * 4 + ch_i] as f32;
+                    let s01 = src[(y1 * src_w + x0) * 4 + ch_i] as f32;
+                    let s11 = src[(y1 * src_w + x1) * 4 + ch_i] as f32;
+                    let lo = s00.min(s10).min(s01).min(s11) - 4.0;
+                    let hi = s00.max(s10).max(s01).max(s11) + 4.0;
+                    acc[ch_i] = acc[ch_i].clamp(lo, hi).clamp(0.0, 255.0);
+                }
+                rgb_buf[y * dim + x] = acc;
+            }
+        }
+
+        // 小图放大时（如 QQ 24→30px）叠加轻量抗振铃锐化，按亮度差调制以保留肤色与线条质感。
+        let upscale = dim > src_w;
+        let mut out = vec![0u8; dim * dim * 4];
+        for y in 0..dim {
+            for x in 0..dim {
+                let idx = y * dim + x;
+                let mask = masks[idx];
+                if mask <= 0.0 {
+                    continue;
+                }
+                let mut rgb = rgb_buf[idx];
+                if upscale {
+                    let luma_of = |c: [f32; 3]| c[2] * 0.299 + c[1] * 0.587 + c[0] * 0.114;
+                    let c_luma = luma_of(rgb);
+                    let mut blur_luma = 0.0f32;
+                    let mut w_sum = 0.0f32;
+                    let mut lo = [255.0f32; 3];
+                    let mut hi = [0.0f32; 3];
+                    for dy in -1isize..=1 {
+                        let ny = (y as isize + dy).clamp(0, dim as isize - 1) as usize;
+                        for dx in -1isize..=1 {
+                            let nx = (x as isize + dx).clamp(0, dim as isize - 1) as usize;
+                            let ni = ny * dim + nx;
+                            if masks[ni] <= 0.0 {
+                                continue;
+                            }
+                            let nc = rgb_buf[ni];
+                            let w = match (dx == 0, dy == 0) {
+                                (true, true) => 4.0,
+                                (true, false) | (false, true) => 2.0,
+                                _ => 1.0,
+                            };
+                            blur_luma += luma_of(nc) * w;
+                            w_sum += w;
+                            for ch_i in 0..3 {
+                                lo[ch_i] = lo[ch_i].min(nc[ch_i]);
+                                hi[ch_i] = hi[ch_i].max(nc[ch_i]);
+                            }
+                        }
+                    }
+                    if w_sum > 0.0 {
+                        let diff = c_luma - blur_luma / w_sum;
+                        if diff.abs() >= 3.0 {
+                            let delta = diff * 0.38;
+                            for ch_i in 0..3 {
+                                rgb[ch_i] = (rgb[ch_i] + delta)
+                                    .clamp(lo[ch_i] - 8.0, hi[ch_i] + 8.0)
+                                    .clamp(0.0, 255.0);
+                            }
+                        }
+                    }
+                }
+                let dst = idx * 4;
                 out[dst] = (rgb[0] * mask).round().clamp(0.0, 255.0) as u8;
                 out[dst + 1] = (rgb[1] * mask).round().clamp(0.0, 255.0) as u8;
                 out[dst + 2] = (rgb[2] * mask).round().clamp(0.0, 255.0) as u8;
@@ -3015,10 +3177,12 @@ unsafe fn capture_avatar_from_rect(
         result
     };
     if kind == Kind::WeChat && !allow_screen {
-        if let Some(avatar) = badge::find_render_subwindow(hwnd)
-            .and_then(|(sub, ox, oy)| capture(sub, ox, oy, PW_CLIENTONLY))
-        {
-            return Some(avatar);
+        if let Some((sub, ox, oy, is_hw)) = badge::find_render_subwindow(hwnd) {
+            if !is_hw {
+                if let Some(avatar) = capture(sub, ox, oy, PW_CLIENTONLY) {
+                    return Some(avatar);
+                }
+            }
         }
     }
     // QQ 嵌入时左右各有 4 DIP 藏在容器外。合成帧按可见容器原点取图。
@@ -3031,6 +3195,231 @@ unsafe fn capture_avatar_from_rect(
     }
     capture(hwnd, 0, 0, PW_CLIENTONLY | PW_RENDERFULLCONTENT)
         .or_else(|| capture(hwnd, 0, 0, PW_CLIENTONLY))
+}
+
+// 在微信左栏纯色顶部区域（57x92 DIP）定位圆角方形头像矩形，兜底适配 UIA 树被关闭的微信 4.x。
+pub(crate) fn detect_wechat_rail_avatar_rect(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
+    dpi: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if w < 24 || h < 32 || bgra.len() < w * h * 4 {
+        return None;
+    }
+    let dpi = dpi.max(96);
+    let px = |n: usize| (n * dpi + 48) / 96;
+    let sample_rgb = |x: usize, y: usize| -> [u8; 3] {
+        let p = (y * w + x) * 4;
+        [bgra[p], bgra[p + 1], bgra[p + 2]]
+    };
+    let s1 = sample_rgb(2.min(w - 1), 2.min(h - 1));
+    let s2 = sample_rgb(2.min(w - 1), h.saturating_sub(3));
+    let s3 = sample_rgb(w.saturating_sub(3), 2.min(h - 1));
+    let med = |a: u8, b: u8, c: u8| -> u8 {
+        let mut arr = [a, b, c];
+        arr.sort_unstable();
+        arr[1]
+    };
+    let bg = [
+        med(s1[0], s2[0], s3[0]),
+        med(s1[1], s2[1], s3[1]),
+        med(s1[2], s2[2], s3[2]),
+    ];
+
+    let x_start = px(4).min(w);
+    let x_end = w.saturating_sub(px(3)).max(x_start);
+    let y_start = px(8).min(h);
+    let y_end = h.saturating_sub(px(2)).max(y_start);
+    let min_row_diff = px(12).max(6);
+    let min_side = px(22).max(16);
+    let max_side = px(48).max(min_side);
+
+    let mut band_start: Option<usize> = None;
+    let (mut band_min_x, mut band_max_x) = (w, 0usize);
+    let check_band = |sy: usize, ey: usize, lx: usize, rx: usize| -> Option<(usize, usize, usize, usize)> {
+        if rx < lx {
+            return None;
+        }
+        let bw = rx - lx + 1;
+        let bh = ey - sy + 1;
+        if (min_side..=max_side).contains(&bw)
+            && (min_side..=max_side).contains(&bh)
+            && bw.max(bh) * 10 <= bw.min(bh) * 13
+        {
+            Some((lx, sy, bw, bh))
+        } else {
+            None
+        }
+    };
+
+    for y in y_start..y_end {
+        let mut diff = 0usize;
+        let (mut r_min_x, mut r_max_x) = (w, 0usize);
+        for x in x_start..x_end {
+            let c = sample_rgb(x, y);
+            let dist = c[0].abs_diff(bg[0]) as u16
+                + c[1].abs_diff(bg[1]) as u16
+                + c[2].abs_diff(bg[2]) as u16;
+            if dist > 24 {
+                diff += 1;
+                r_min_x = r_min_x.min(x);
+                r_max_x = r_max_x.max(x);
+            }
+        }
+        if diff >= min_row_diff {
+            if band_start.is_none() {
+                band_start = Some(y);
+                band_min_x = r_min_x;
+                band_max_x = r_max_x;
+            } else {
+                band_min_x = band_min_x.min(r_min_x);
+                band_max_x = band_max_x.max(r_max_x);
+            }
+        } else if let Some(sy) = band_start.take() {
+            if let Some(found) = check_band(sy, y - 1, band_min_x, band_max_x) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(sy) = band_start {
+        return check_band(sy, y_end.saturating_sub(1), band_min_x, band_max_x);
+    }
+    None
+}
+
+unsafe fn probe_wechat_rail_avatar(hwnd: HWND, allow_screen: bool) -> Option<Avatar> {
+    use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
+    let mut cr = RECT::default();
+    if GetClientRect(hwnd, &mut cr) == 0 || cr.right < 120 || cr.bottom < 120 {
+        return None;
+    }
+    let dpi = GetDpiForWindow(hwnd).clamp(96, 480) as i32;
+    let rw = ((57 * dpi + 48) / 96).min(cr.right);
+    let rh = ((92 * dpi + 48) / 96).min(cr.bottom);
+    if rw < 32 || rh < 48 {
+        return None;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    let pane = GetParent(hwnd);
+    let stable = || {
+        GetAncestor(hwnd, GA_ROOT) == root
+            && GetParent(hwnd) == pane
+            && IsWindowVisible(hwnd) != 0
+            && IsIconic(root) == 0
+    };
+    let mut origin = POINT::default();
+    if ClientToScreen(hwnd, &mut origin) == 0 {
+        return None;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        return None;
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as _,
+            biWidth: rw,
+            biHeight: -rh,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = null_mut();
+    let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        DeleteDC(dc);
+        return None;
+    }
+    let old = SelectObject(dc, bmp as _);
+    let len = (rw * rh * 4) as usize;
+    let mut result = None;
+
+    if allow_screen && stable() {
+        let belongs = |x, y| {
+            let hit = WindowFromPoint(POINT { x, y });
+            hit == hwnd || (!hit.is_null() && IsChild(hwnd, hit) != 0)
+        };
+        if belongs(origin.x + rw / 2, origin.y + rh / 2)
+            && belongs(origin.x + 8, origin.y + 8)
+            && belongs(origin.x + rw - 8, origin.y + rh - 8)
+        {
+            let screen = GetDC(null_mut());
+            if !screen.is_null() {
+                std::ptr::write_bytes(bits.cast::<u8>(), 0, len);
+                let ok = BitBlt(dc, 0, 0, rw, rh, screen, origin.x, origin.y, SRCCOPY) != 0
+                    && GdiFlush() != 0
+                    && stable();
+                ReleaseDC(null_mut(), screen);
+                if ok {
+                    let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), len);
+                    if let Some((ax, ay, aw, ah)) =
+                        detect_wechat_rail_avatar_rect(pixels, rw as usize, rh as usize, dpi as usize)
+                    {
+                        result = extract_avatar(
+                            pixels,
+                            rw as usize,
+                            rh as usize,
+                            ax,
+                            ay,
+                            aw,
+                            ah,
+                            Kind::WeChat,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if result.is_none() && stable() {
+        let front_in_root = root == hwnd || {
+            let mut pt = POINT {
+                x: origin.x + rw / 2,
+                y: origin.y + rh / 2,
+            };
+            !pane.is_null()
+                && ScreenToClient(root, &mut pt) != 0
+                && ChildWindowFromPointEx(root, pt, CWP_SKIPINVISIBLE) == pane
+        };
+        if front_in_root {
+            std::ptr::write_bytes(bits.cast::<u8>(), 0, len);
+            let printed = if IntersectClipRect(dc, 0, 0, rw, rh) > 1 {
+                if let Some(_pw) = badge::try_enter_print_window_for(hwnd as usize) {
+                    PrintWindow(hwnd, dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT) != 0
+                        && GdiFlush() != 0
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if printed && stable() {
+                let pixels = std::slice::from_raw_parts(bits.cast::<u8>(), len);
+                if let Some((ax, ay, aw, ah)) =
+                    detect_wechat_rail_avatar_rect(pixels, rw as usize, rh as usize, dpi as usize)
+                {
+                    result = extract_avatar(
+                        pixels,
+                        rw as usize,
+                        rh as usize,
+                        ax,
+                        ay,
+                        aw,
+                        ah,
+                        Kind::WeChat,
+                    );
+                }
+            }
+        }
+    }
+
+    SelectObject(dc, old);
+    DeleteObject(bmp as _);
+    DeleteDC(dc);
+    result
 }
 
 // 仅通过 Windows 标准 UIA 读取窗口左上角头像按钮的公开 Name 与头像小区域，绝不读进程内存或聊天内容。
@@ -3067,7 +3456,16 @@ unsafe fn probe_account(
                 .ok()?;
             card.FindFirst(TreeScope_Descendants, &cond).ok()
         }),
-    }?;
+    };
+    let Some(target) = target else {
+        if kind == Kind::WeChat && want_avatar {
+            let avatar = probe_wechat_rail_avatar(hwnd, allow_screen);
+            if avatar.is_some() {
+                return Some((None, avatar));
+            }
+        }
+        return None;
+    };
     if kind == Kind::WeChat && target.CurrentProcessId().ok()? != root.CurrentProcessId().ok()? {
         return None;
     }
@@ -3094,12 +3492,15 @@ unsafe fn probe_account(
     } else {
         target.CurrentBoundingRectangle().ok()
     };
-    let avatar = avatar_rect.and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen));
+    let mut avatar = avatar_rect.and_then(|br| capture_avatar_from_rect(hwnd, kind, br, allow_screen));
     if avatar.is_some() && kind == Kind::WeChat
         && (target.CurrentBoundingRectangle().ok() != avatar_rect
             || parse_account_name(kind, &target.CurrentName().ok()?.to_string()) != account)
     {
         return None;
+    }
+    if avatar.is_none() && kind == Kind::WeChat {
+        avatar = probe_wechat_rail_avatar(hwnd, allow_screen);
     }
     if account.is_none() && avatar.is_none() {
         return None;
@@ -3751,17 +4152,158 @@ unsafe fn switch_qq_to_messages_tab(
     false
 }
 
-unsafe fn qq_contact_item_unread(
+fn is_timestamp_like(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t == "刚刚"
+        || t.starts_with("昨天")
+        || t.starts_with("前天")
+        || t.starts_with("星期")
+        || t.starts_with("周")
+    {
+        return true;
+    }
+    if let Some((h, m)) = t.split_once(':') {
+        if (1..=2).contains(&h.len())
+            && m.len() == 2
+            && h.bytes().all(|b| b.is_ascii_digit())
+            && m.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    let slash_parts: Vec<&str> = t.split('/').collect();
+    if (2..=3).contains(&slash_parts.len())
+        && slash_parts
+            .iter()
+            .all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_badge_count_token(s: &str) -> bool {
+    let t = s.trim();
+    let num = t.strip_suffix('+').unwrap_or(t);
+    !num.is_empty() && num.len() <= 4 && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn parse_wechat_cell_preview(name: &str) -> Option<UnreadPreview> {
+    if wechat_cell_status(name) != WeChatCellStatus::NormalUnread {
+        return None;
+    }
+    let mut sender: Option<String> = None;
+    let mut snippet = String::new();
+    for raw in name.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if sender.is_none() {
+            sender = Some(line.to_owned());
+            continue;
+        }
+        if parse_unread_label(line) || is_timestamp_like(line) || line.contains("免打扰") {
+            continue;
+        }
+        if snippet.is_empty() {
+            snippet = line.to_owned();
+            break;
+        }
+    }
+    Some(UnreadPreview {
+        sender: sender?,
+        snippet,
+    })
+}
+
+pub(crate) fn format_qq_preview_parts(parts: &[String]) -> Option<UnreadPreview> {
+    let mut cleaned: Vec<&str> = parts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let sender = cleaned.remove(0).to_owned();
+    while cleaned.last().is_some_and(|s| is_badge_count_token(s)) {
+        cleaned.pop();
+    }
+    let mut snippet = String::new();
+    for part in cleaned {
+        if parse_unread_label(part)
+            || is_timestamp_like(part)
+            || part == "免打扰"
+            || part == "消息免打扰"
+        {
+            continue;
+        }
+        let no_space_before = snippet.is_empty()
+            || snippet.ends_with('[')
+            || snippet.ends_with('：')
+            || snippet.ends_with(':')
+            || part == "]"
+            || part == "："
+            || part == ":";
+        if !no_space_before && snippet.ends_with(']') {
+            snippet.push(' ');
+        }
+        snippet.push_str(part);
+    }
+    Some(UnreadPreview { sender, snippet })
+}
+
+unsafe fn find_wechat_session_list_ro(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    root: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    use windows::Win32::System::Variant::VariantClear;
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId,
+    };
+    let has_valid_rect = |el: &windows::Win32::UI::Accessibility::IUIAutomationElement| {
+        el.CurrentBoundingRectangle()
+            .is_ok_and(|r| r.right > r.left && r.bottom > r.top)
+    };
+    if let Some(list) =
+        find_by_str_prop(uia, root, UIA_AutomationIdPropertyId, "session_list")
+            .filter(&has_valid_rect)
+    {
+        return Some(list);
+    }
+    let mut val = variant_bstr("mmui::XTableView");
+    let cond = uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &val);
+    let _ = VariantClear(&mut val);
+    let all = cond
+        .ok()
+        .and_then(|c| root.FindAll(TreeScope_Descendants, &c).ok())?;
+    let len = all.Length().unwrap_or(0).min(8);
+    for idx in 0..len {
+        let Ok(table) = all.GetElement(idx) else {
+            continue;
+        };
+        if has_valid_rect(&table) && wechat_table_has_session_cells(uia, &table) {
+            return Some(table);
+        }
+    }
+    None
+}
+
+unsafe fn qq_contact_item_unread_inner(
     raw: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
     item: &windows::Win32::UI::Accessibility::IUIAutomationElement,
-    cancel_gen: u64,
+    cancel_gen: Option<u64>,
 ) -> bool {
     let mut q = VecDeque::new();
     q.push_back(item.clone());
     let (mut visited, mut has_red, mut has_grey, mut has_label, mut has_no_disturb) =
         (0usize, false, false, false, false);
     while let Some(cur) = q.pop_front() {
-        if !focus_gen_active(cancel_gen) {
+        if cancel_gen.is_some_and(|g| !focus_gen_active(g)) {
             return false;
         }
         if visited >= 80 {
@@ -3786,7 +4328,7 @@ unsafe fn qq_contact_item_unread(
         }
         let mut child = raw.GetFirstChildElement(&cur).ok();
         while let Some(ch) = child {
-            if !focus_gen_active(cancel_gen) {
+            if cancel_gen.is_some_and(|g| !focus_gen_active(g)) {
                 return false;
             }
             q.push_back(ch.clone());
@@ -3794,6 +4336,173 @@ unsafe fn qq_contact_item_unread(
         }
     }
     qq_item_is_normal_unread(has_red, has_grey, has_label, has_no_disturb)
+}
+
+unsafe fn qq_contact_item_unread(
+    raw: &windows::Win32::UI::Accessibility::IUIAutomationTreeWalker,
+    item: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    cancel_gen: u64,
+) -> bool {
+    qq_contact_item_unread_inner(raw, item, Some(cancel_gen))
+}
+
+unsafe fn probe_unread_preview(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    hwnd: HWND,
+    kind: Kind,
+) -> Option<UnreadPreview> {
+    use windows::Win32::UI::Accessibility::{UIA_AutomationIdPropertyId, UIA_TextControlTypeId};
+    let root = uia
+        .ElementFromHandle(windows::Win32::Foundation::HWND(hwnd))
+        .ok()?;
+    let walker = uia.ControlViewWalker().ok()?;
+    match kind {
+        Kind::WeChat => {
+            let list = find_wechat_session_list_ro(uia, &root)?;
+            let list_rect = list.CurrentBoundingRectangle().ok()?;
+            let mut items = Vec::new();
+            let mut cur = walker.GetFirstChildElement(&list).ok();
+            while let Some(el) = cur {
+                if items.len() >= 15 {
+                    break;
+                }
+                if let Ok(br) = el.CurrentBoundingRectangle() {
+                    if br.right > br.left
+                        && br.bottom > br.top
+                        && br.bottom > list_rect.top
+                        && br.top < list_rect.bottom
+                    {
+                        items.push((br.top, el.clone()));
+                    }
+                }
+                cur = walker.GetNextSiblingElement(&el).ok();
+            }
+            items.sort_by_key(|(top, _)| *top);
+            for (_, el) in items {
+                let name = el.CurrentName().map(|s| s.to_string()).unwrap_or_default();
+                if let Some(preview) = parse_wechat_cell_preview(&name) {
+                    return Some(preview);
+                }
+            }
+            None
+        }
+        Kind::Qq => {
+            let raw = uia.RawViewWalker().ok()?;
+            let scope =
+                find_by_str_prop(uia, &root, UIA_AutomationIdPropertyId, "RootWebArea")
+                    .unwrap_or(root);
+            let mut q = VecDeque::new();
+            q.push_back(scope);
+            let mut visited = 0usize;
+            let mut list = None;
+            while let Some(cur) = q.pop_front() {
+                if visited >= 2000 {
+                    break;
+                }
+                visited += 1;
+                if let Ok(cls) = cur.CurrentClassName() {
+                    let s = cls.to_string();
+                    if class_has_token(&s, "recent-contact-list")
+                        && cur
+                            .CurrentBoundingRectangle()
+                            .is_ok_and(|r| r.right > r.left && r.bottom > r.top)
+                    {
+                        list = Some(cur);
+                        break;
+                    }
+                    if class_has_token(&s, "ml-list") || class_has_token(&s, "chat-msg-area") {
+                        continue;
+                    }
+                }
+                let mut child = walker.GetFirstChildElement(&cur).ok();
+                while let Some(ch) = child {
+                    q.push_back(ch.clone());
+                    child = walker.GetNextSiblingElement(&ch).ok();
+                }
+            }
+            let list = list?;
+            let list_rect = list.CurrentBoundingRectangle().ok()?;
+            let mut items = Vec::new();
+            let mut lq = VecDeque::new();
+            lq.push_back(list);
+            let mut lv = 0usize;
+            while let Some(cur) = lq.pop_front() {
+                if lv >= 400 || items.len() >= 15 {
+                    break;
+                }
+                lv += 1;
+                let cls = cur
+                    .CurrentClassName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if class_has_token(&cls, "recent-contact-item") {
+                    if let Ok(br) = cur.CurrentBoundingRectangle() {
+                        if br.right > br.left
+                            && br.bottom > br.top
+                            && br.bottom > list_rect.top
+                            && br.top < list_rect.bottom
+                        {
+                            items.push((br.top, cur));
+                        }
+                    }
+                    continue;
+                }
+                let mut child = walker.GetFirstChildElement(&cur).ok();
+                while let Some(ch) = child {
+                    lq.push_back(ch.clone());
+                    child = walker.GetNextSiblingElement(&ch).ok();
+                }
+            }
+            items.sort_by_key(|(top, _)| *top);
+            for (_, item) in items {
+                if !qq_contact_item_unread_inner(&raw, &item, None) {
+                    continue;
+                }
+                let mut parts = Vec::new();
+                let mut tq = VecDeque::new();
+                tq.push_back(item);
+                let mut tv = 0usize;
+                while let Some(cur) = tq.pop_front() {
+                    if tv >= 80 {
+                        break;
+                    }
+                    tv += 1;
+                    let cls = cur
+                        .CurrentClassName()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    if class_has_token(&cls, "q-badge-sub")
+                        || class_has_token(&cls, "q-badge-num")
+                        || class_has_token(&cls, "q-badge__red")
+                        || class_has_token(&cls, "q-badge__grey")
+                        || class_has_token(&cls, "q-badge__gray")
+                    {
+                        continue;
+                    }
+                    if cur
+                        .CurrentControlType()
+                        .is_ok_and(|t| t == UIA_TextControlTypeId)
+                    {
+                        if let Ok(nm) = cur.CurrentName() {
+                            let s = nm.to_string();
+                            if !s.trim().is_empty() {
+                                parts.push(s);
+                            }
+                        }
+                    }
+                    let mut child = raw.GetFirstChildElement(&cur).ok();
+                    while let Some(ch) = child {
+                        tq.push_back(ch.clone());
+                        child = raw.GetNextSiblingElement(&ch).ok();
+                    }
+                }
+                if let Some(preview) = format_qq_preview_parts(&parts) {
+                    return Some(preview);
+                }
+            }
+            None
+        }
+    }
 }
 
 unsafe fn focus_qq_unread(
@@ -4016,11 +4725,42 @@ pub fn account_worker(host: HWND) -> (SyncSender<UiaRequest>, Receiver<AccountRe
                                 pid,
                                 account,
                                 avatar,
+                                preview: None,
                             })
                             .is_ok()
                         {
                             PostMessageW(owner as _, ACCOUNT_READY, 0, 0);
                         }
+                    }
+                }
+                UiaRequest::ProbePreview {
+                    id,
+                    hwnd,
+                    pid,
+                    kind,
+                } => {
+                    let hwnd_ptr = hwnd as HWND;
+                    let mut cur_pid = 0;
+                    if GetWindowThreadProcessId(hwnd_ptr, &mut cur_pid) == 0
+                        || cur_pid != pid
+                        || IsHungAppWindow(hwnd_ptr) != 0
+                    {
+                        continue;
+                    }
+                    let preview = probe_unread_preview(uia, hwnd_ptr, kind);
+                    if out_tx
+                        .send(AccountResult {
+                            id,
+                            avatar_at: None,
+                            hwnd,
+                            pid,
+                            account: None,
+                            avatar: None,
+                            preview: Some(preview),
+                        })
+                        .is_ok()
+                    {
+                        PostMessageW(owner as _, ACCOUNT_READY, 0, 0);
                     }
                 }
                 UiaRequest::FocusUnread {
@@ -4282,6 +5022,95 @@ fn unread_session_filtering_rules() {
         assert_eq!((lp & 0xffff) as i16 as i32, x);
         assert_eq!(((lp >> 16) & 0xffff) as i16 as i32, y);
     }
+}
+
+#[test]
+fn wechat_rail_avatar_detection_light_and_dark() {
+    let make_rail = |bg: [u8; 3], ax: usize, ay: usize, side: usize| {
+        let (w, h) = (57usize, 92usize);
+        let mut buf = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 4;
+                let inside = x >= ax && x < ax + side && y >= ay && y < ay + side;
+                let c = if inside { [60, 180, 220] } else { bg };
+                buf[p] = c[0];
+                buf[p + 1] = c[1];
+                buf[p + 2] = c[2];
+                buf[p + 3] = 255;
+            }
+        }
+        (buf, w, h)
+    };
+    let (light, w, h) = make_rail([224, 224, 224], 12, 42, 36);
+    assert_eq!(
+        detect_wechat_rail_avatar_rect(&light, w, h, 96),
+        Some((12, 42, 36, 36))
+    );
+    let (dark, w, h) = make_rail([38, 38, 38], 10, 14, 36);
+    assert_eq!(
+        detect_wechat_rail_avatar_rect(&dark, w, h, 96),
+        Some((10, 14, 36, 36))
+    );
+}
+
+#[test]
+fn unread_preview_parsers() {
+    assert_eq!(
+        parse_wechat_cell_preview("工作群\n[4条] 收到\n11:22\n消息免打扰\n"),
+        None
+    );
+    assert_eq!(
+        parse_wechat_cell_preview("服务号\n[3条] 账单提醒\n00:03"),
+        None
+    );
+    assert_eq!(
+        parse_wechat_cell_preview("张三\n2条未读\n晚上一起吃饭吗\n11:23"),
+        Some(UnreadPreview {
+            sender: "张三".into(),
+            snippet: "晚上一起吃饭吗".into(),
+        })
+    );
+    let qq_parts: Vec<String> = [
+        "励行测试仪",
+        "1条未读",
+        "11:27",
+        "[",
+        "有新文件",
+        "]",
+        "肖迪：",
+        "不是这么问的",
+        "14",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(
+        format_qq_preview_parts(&qq_parts),
+        Some(UnreadPreview {
+            sender: "励行测试仪".into(),
+            snippet: "[有新文件] 肖迪：不是这么问的".into(),
+        })
+    );
+    let qq_dot: Vec<String> = ["张三", "昨天23:56", "好的", "99+"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        format_qq_preview_parts(&qq_dot),
+        Some(UnreadPreview {
+            sender: "张三".into(),
+            snippet: "好的".into(),
+        })
+    );
+    assert_eq!(
+        UnreadPreview {
+            sender: "张三".into(),
+            snippet: "收到".into(),
+        }
+        .summary(),
+        "张三：收到"
+    );
 }
 
 #[test]

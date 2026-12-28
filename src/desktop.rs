@@ -10,6 +10,7 @@ pub const TRAY: u32 = WM_APP + 1;
 pub const OPEN_ACCOUNT: u32 = WM_APP + 22;
 pub const TRAY_UID: u32 = 1;
 pub const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
+pub const NIN_BALLOONUSERCLICK: u32 = NIN_SELECT + 5;
 pub const OPEN: usize = 201;
 pub const EXIT: usize = 202;
 pub const AUTOSTART: usize = 203;
@@ -62,8 +63,15 @@ pub fn format_tray_tip(unread: &[ui::ItemView]) -> String {
     for item in unread {
         tip.push('\n');
         tip.push_str(&item.name);
-        tip.push('：');
-        tip.push_str(&format_unread_badge(item.count));
+        if let Some(preview) = &item.preview {
+            tip.push('(');
+            tip.push_str(&format_unread_badge(item.count));
+            tip.push_str(")：");
+            tip.push_str(&preview.summary());
+        } else {
+            tip.push('：');
+            tip.push_str(&format_unread_badge(item.count));
+        }
     }
     tip
 }
@@ -98,6 +106,7 @@ pub enum TrayEvent {
     ContextMenu,
     PopupOpen(Option<(i32, i32)>),
     PopupClose,
+    BalloonClick,
     Ignore,
 }
 
@@ -133,6 +142,7 @@ pub fn parse_tray_callback(v4: bool, wp: usize, lp: isize) -> TrayEvent {
         WM_RBUTTONUP | WM_CONTEXTMENU => TrayEvent::ContextMenu,
         NIN_POPUPOPEN => TrayEvent::PopupOpen(anchor),
         NIN_POPUPCLOSE => TrayEvent::PopupClose,
+        NIN_BALLOONUSERCLICK => TrayEvent::BalloonClick,
         _ => TrayEvent::Ignore,
     }
 }
@@ -555,6 +565,22 @@ pub unsafe fn tray(
     Shell_NotifyIconW(op, &data) != 0
 }
 
+pub unsafe fn tray_notify_balloon(host: HWND, title: &str, body: &str) -> bool {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as _,
+        hWnd: host,
+        uID: TRAY_UID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_NONE | NIIF_NOSOUND,
+        ..Default::default()
+    };
+    let title_units = truncate_utf16(title, data.szInfoTitle.len().saturating_sub(1));
+    data.szInfoTitle[..title_units.len()].copy_from_slice(&title_units);
+    let body_units = truncate_utf16(body, data.szInfo.len().saturating_sub(1));
+    data.szInfo[..body_units.len()].copy_from_slice(&body_units);
+    Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+}
+
 // NIM_ADD 成功后自动尝试升级到 NOTIFYICON_VERSION_4，失败时安全退回 v0。
 pub unsafe fn tray_add(host: HWND, unread: &[ui::ItemView], icon: HICON) -> (bool, bool) {
     if !tray(host, NIM_ADD, unread, icon, false) {
@@ -607,6 +633,7 @@ fn tray_lifecycle() {
             failed: None,
             unread: true,
             count: 3,
+            preview: None,
         }];
         if let Some(rect) = tray_icon_rect(w) {
             assert!(rect.right > rect.left && rect.bottom > rect.top);
@@ -846,6 +873,9 @@ fn account_notes_persist_across_offline_and_restart() {
         pending: None,
         failed: None,
         embedded: None,
+        unread_preview: None,
+        preview_probe_at: None,
+        last_notified_preview: None,
     };
     let mut s = Settings::default();
     let wx = make(
@@ -973,6 +1003,7 @@ fn unread_ranking_badges_and_tray_tip_utf16_truncation() {
         failed: None,
         unread,
         count,
+        preview: None,
     };
     let ranked = rank_unread_items(vec![
         mk(10, Kind::WeChat, "未知号", true, true, 0),
@@ -995,6 +1026,13 @@ fn unread_ranking_badges_and_tray_tip_utf16_truncation() {
     assert!(tip.contains("高未读QQ：99+"));
     assert!(tip.contains("同数先：5"));
     assert!(format_tray_tip(&ranked[3..4]).contains("未知号：新消息"));
+
+    let mut with_preview = mk(20, Kind::Qq, "测试QQ", true, true, 2);
+    with_preview.preview = Some(client::UnreadPreview {
+        sender: "张三".into(),
+        snippet: "收到".into(),
+    });
+    assert!(format_tray_tip(&[with_preview]).contains("测试QQ(2)：张三：收到"));
 
     // UTF-16 127 单元安全截断：代理对 emoji（占 2 UTF-16 单元）落在边界时绝不被劈开。
     let mut s = "a".repeat(125);
@@ -1068,6 +1106,14 @@ fn tray_callback_parsing_flags_and_client_id_roundtrip() {
     assert_eq!(
         parse_tray_callback(true, 0, make_v4_lp(NIN_POPUPCLOSE, TRAY_UID)),
         TrayEvent::PopupClose
+    );
+    assert_eq!(
+        parse_tray_callback(true, 0, make_v4_lp(NIN_BALLOONUSERCLICK, TRAY_UID)),
+        TrayEvent::BalloonClick
+    );
+    assert_eq!(
+        parse_tray_callback(false, TRAY_UID as usize, NIN_BALLOONUSERCLICK as isize),
+        TrayEvent::BalloonClick
     );
     assert_eq!(
         parse_tray_callback(true, make_v4_wp(100, 100), make_v4_lp(NIN_POPUPOPEN, 99)),

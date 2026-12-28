@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::{
     core::w,
@@ -42,6 +42,8 @@ const CLASS: *const u16 = w!("FocusWindow.Host");
 const CLIENT_EVENT: u32 = WM_APP + 5;
 const RESIZE: u32 = WM_APP + 6;
 const MODAL_TRIGGER: u32 = WM_APP + 13;
+const ESC_BLOCKED: u32 = WM_APP + 38;
+static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
 const SCAN_TIMER: usize = 1;
 const BADGE_TIMER: usize = 2;
 const FIT_TIMER: usize = 6;
@@ -162,6 +164,145 @@ fn should_skip_badge_sample(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_intercept_esc(
+    vk: u32,
+    is_keydown: bool,
+    injected: bool,
+    mod_down: bool,
+    fg_is_host: bool,
+    modal_open: bool,
+    keyboard_focus: bool,
+    active_embedded_visible: bool,
+    client_has_popup_or_menu: bool,
+) -> bool {
+    vk == VK_ESCAPE as u32
+        && is_keydown
+        && !injected
+        && !mod_down
+        && fg_is_host
+        && !modal_open
+        && !keyboard_focus
+        && active_embedded_visible
+        && !client_has_popup_or_menu
+}
+
+unsafe fn client_has_active_popup_or_menu(client_hwnd: HWND, client_pid: u32) -> bool {
+    let tid = GetWindowThreadProcessId(client_hwnd, null_mut());
+    if tid != 0 {
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut gui) != 0
+            && ((gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)) != 0
+                || !gui.hwndCapture.is_null())
+        {
+            return true;
+        }
+    }
+    struct Probe {
+        main_hwnd: HWND,
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn visit(w: HWND, lp: LPARAM) -> i32 {
+        let p = &mut *(lp as *mut Probe);
+        if w == p.main_hwnd || IsWindowVisible(w) == 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        if pid != p.pid {
+            return 1;
+        }
+        let style = GetWindowLongW(w, GWL_STYLE) as u32;
+        let has_owner = !GetWindow(w, GW_OWNER).is_null();
+        if !has_owner && (style & WS_POPUP) == 0 {
+            return 1;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(w, &mut r) != 0 && r.right > r.left && r.bottom > r.top {
+            p.found = true;
+            return 0;
+        }
+        1
+    }
+    let mut probe = Probe {
+        main_hwnd: client_hwnd,
+        pid: client_pid,
+        found: false,
+    };
+    EnumWindows(Some(visit), &mut probe as *mut Probe as isize);
+    probe.found
+}
+
+unsafe extern "system" fn esc_guard_hook(code: i32, wp: usize, lp: isize) -> isize {
+    if code < 0 {
+        return CallNextHookEx(null_mut(), code, wp, lp);
+    }
+    let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+    if kb.vkCode != VK_ESCAPE as u32 {
+        return CallNextHookEx(null_mut(), code, wp, lp);
+    }
+    let msg = wp as u32;
+    if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+        if ESC_SWALLOWED.swap(false, Ordering::SeqCst) {
+            return 1;
+        }
+        return CallNextHookEx(null_mut(), code, wp, lp);
+    }
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let injected = (kb.flags & LLKHF_INJECTED) != 0;
+        let mod_down = GetAsyncKeyState(VK_CONTROL as i32) < 0
+            || GetAsyncKeyState(VK_MENU as i32) < 0
+            || GetAsyncKeyState(VK_SHIFT as i32) < 0
+            || GetAsyncKeyState(VK_LWIN as i32) < 0
+            || GetAsyncKeyState(VK_RWIN as i32) < 0;
+        let host_to_notify = APP.with(|cell| {
+            let Ok(state) = cell.try_borrow() else {
+                return None;
+            };
+            let app = state.as_ref()?;
+            let fg_is_host = GetForegroundWindow() == app.host;
+            let active_client = app.current().filter(|c| {
+                c.embedded.is_some()
+                    && c.valid()
+                    && !c.parked()
+                    && !c.hidden_by_close()
+                    && IsWindowVisible(app.host) != 0
+                    && IsIconic(app.host) == 0
+                    && IsWindowVisible(c.hwnd) != 0
+            });
+            let active_visible = active_client.is_some();
+            if !should_intercept_esc(
+                kb.vkCode,
+                true,
+                injected,
+                mod_down,
+                fg_is_host,
+                app.modal_open,
+                app.keyboard_focus,
+                active_visible,
+                false,
+            ) {
+                return None;
+            }
+            let c = active_client?;
+            if client_has_active_popup_or_menu(c.hwnd, c.pid) {
+                return None;
+            }
+            Some(app.host)
+        });
+        if let Some(host) = host_to_notify {
+            ESC_SWALLOWED.store(true, Ordering::SeqCst);
+            PostMessageW(host, ESC_BLOCKED, 0, 0);
+            return 1;
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
 unsafe fn primary_mouse_down() -> bool {
     let btn = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
         VK_RBUTTON
@@ -276,6 +417,10 @@ struct App {
     hover_card: ui::HoverCard,
     rail_overlay: ui::RailOverlay,
     rail_hover_vis: Option<usize>,
+    keep_rail_during_modal: bool,
+    last_esc_toast: Option<Instant>,
+    wechat_self_hide_at: Option<(u64, Instant)>,
+    last_balloon_client_id: Option<u64>,
     tray_popup: ui::TrayUnreadPopup,
     tile_scales: HashMap<u64, f32>,
     text_alpha: f32,
@@ -378,6 +523,10 @@ impl App {
             hover_card: ui::HoverCard::new(),
             rail_overlay: ui::RailOverlay::new(),
             rail_hover_vis: None,
+            keep_rail_during_modal: false,
+            last_esc_toast: None,
+            wechat_self_hide_at: None,
+            last_balloon_client_id: None,
             tray_popup: ui::TrayUnreadPopup::new(),
             tile_scales: HashMap::new(),
             text_alpha: 1.0,
@@ -994,7 +1143,16 @@ impl App {
             String::new()
         };
         let title = c.name();
-        let subtitle = format!("{} · {state}{unread_str}", c.kind.label());
+        let subtitle = if c.unread() {
+            if let Some(preview) = &c.unread_preview {
+                let badge = desktop::format_unread_badge(c.unread_count());
+                format!("{} · {badge}", preview.summary())
+            } else {
+                format!("{} · {state}{unread_str}", c.kind.label())
+            }
+        } else {
+            format!("{} · {state}", c.kind.label())
+        };
         self.hover_card
             .show(self.host, self.dark, c.id, &title, &subtitle, anchor);
     }
@@ -1065,7 +1223,7 @@ impl App {
             show_rail,
             kind,
             self.dark,
-            self.modal_open,
+            self.modal_open && !self.keep_rail_during_modal,
             &visible_items,
             self.active_id,
             self.only_unread,
@@ -1074,6 +1232,10 @@ impl App {
     }
 
     unsafe fn sync_render(&mut self) {
+        self.sync_render_inner(true);
+    }
+
+    unsafe fn sync_render_inner(&mut self, update_rail: bool) {
         self.ensure_active();
         let vis = self.visible_indices();
         let layout = self.current_layout();
@@ -1124,7 +1286,9 @@ impl App {
                 r.pulse_bits = pulse_bits;
             }
         });
-        self.sync_rail_overlay();
+        if update_rail {
+            self.sync_rail_overlay();
+        }
     }
 
     unsafe fn invalidate_host(&self) {
@@ -1186,9 +1350,8 @@ impl App {
         let focused = c.focus_embedded();
         if notify_activate && focused {
             PostMessageW(c.hwnd, WM_NCACTIVATE, 1, 0);
-            if c.kind != Kind::Qq {
-                PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
-            }
+            PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            c.force_sync_screen_pos();
         }
         focused
     }
@@ -1263,6 +1426,33 @@ impl App {
     }
 
     unsafe fn update_badges(&mut self) {
+        let now = Instant::now();
+        for c in &mut self.clients {
+            if c.embedded.is_none() || !c.valid() {
+                continue;
+            }
+            if !c.unread() {
+                c.unread_preview = None;
+                c.preview_probe_at = None;
+                c.last_notified_preview = None;
+            } else if c.preview_probe_at.is_none()
+                || (c.unread_preview.is_none()
+                    && c.preview_probe_at.is_some_and(|due| now >= due))
+            {
+                if self
+                    .account_tx
+                    .try_send(client::UiaRequest::ProbePreview {
+                        id: c.id,
+                        hwnd: c.hwnd as usize,
+                        pid: c.pid,
+                        kind: c.kind,
+                    })
+                    .is_ok()
+                {
+                    c.preview_probe_at = Some(now + Duration::from_secs(2));
+                }
+            }
+        }
         self.pulse.sync(self.host, self.pending().is_some());
         self.sync_render();
         let unread = self.unread();
@@ -1409,15 +1599,58 @@ impl App {
             self.deferred_work = None;
         }
         let reorder = reorder || sync.restored;
-        self.sync_render();
         if IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            self.sync_render();
             KillTimer(self.host, FIT_TIMER);
             return sync.restored;
         }
         let area = ui::embed_area(self.host);
+        // 先放置嵌入客户端窗口再同步透明寄生左栏，避免恢复瞬间左栏先浮现露出旧底色。
+        self.sync_render_inner(false);
         self.position_clients(area, reorder);
+        self.sync_rail_overlay();
         self.invalidate_host();
         sync.restored
+    }
+
+    unsafe fn sync_surfaces_for_restore(&mut self) {
+        let mut wp = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(self.host, &mut wp) == 0 {
+            return;
+        }
+        let rect = if (wp.flags & WPF_RESTORETOMAXIMIZED) != 0 {
+            let mon = MonitorFromWindow(self.host, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi) != 0 {
+                mi.rcWork
+            } else {
+                wp.rcNormalPosition
+            }
+        } else {
+            wp.rcNormalPosition
+        };
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: (rect.right - rect.left).max(100),
+            bottom: (rect.bottom - rect.top).max(100),
+        };
+        let Some(a) = self.active_index() else {
+            return;
+        };
+        let host = self.host;
+        let c = &mut self.clients[a];
+        if c.embedded.is_some() && c.valid() && !c.hidden_by_close() && c.parked() {
+            if c.sync_surface(host, true, true, area) == client::SurfaceSync::Restored {
+                c.place(area, true, true, false, true);
+            }
+        }
     }
 
     unsafe fn position_clients(&mut self, area: RECT, reorder: bool) {
@@ -1677,11 +1910,30 @@ impl App {
             client::ControlAction::Close => {
                 let is_wechat = self.clients.get(i).is_some_and(|c| c.kind == Kind::WeChat);
                 if is_wechat {
-                    // 微信自带 × 由覆盖窗拦截；若仍检测到微信自身隐藏，统一把宿主收至 Focus 托盘，保持嵌入不脱离。
-                    if self.clients.get(i).is_some_and(|c| IsWindow(c.hwnd) != 0) {
-                        self.control_guard = Some(Instant::now());
-                        PostMessageW(self.host, WM_CLOSE, 0, 0);
-                        return true;
+                    if let Some(c) = self.clients.get(i) {
+                        if IsWindow(c.hwnd) != 0 {
+                            let cid = c.id;
+                            let hwnd = c.hwnd;
+                            let repeated = self.wechat_self_hide_at.is_some_and(|(id, t)| {
+                                id == cid && t.elapsed() < Duration::from_millis(1500)
+                            });
+                            if repeated && !self.clients[i].hidden_by_close() {
+                                // 微信短时间内连续自隐（原生托盘锁态），安全脱离到原生托盘避免卡死白屏。
+                                self.wechat_self_hide_at = None;
+                                self.clients[i].set_hidden_by_close(true);
+                                KillTimer(self.host, FIT_TIMER);
+                                KillTimer(self.host, FAST_BADGE_TIMER);
+                                let _ = self.try_detach_closed_client(i);
+                                self.control_guard = Some(Instant::now());
+                                PostMessageW(self.host, WM_CLOSE, 0, 0);
+                                return true;
+                            }
+                            self.wechat_self_hide_at = Some((cid, Instant::now()));
+                            ShowWindowAsync(hwnd, SW_SHOWNA);
+                            self.control_guard = Some(Instant::now());
+                            PostMessageW(self.host, WM_CLOSE, 0, 0);
+                            return true;
+                        }
                     }
                 } else if self
                     .clients
@@ -1983,7 +2235,10 @@ impl App {
         let mut ui_changed = false;
         let mut sort_needed = false;
         let mut save_needed = false;
+        let mut balloons: Vec<(u64, String, String)> = Vec::new();
         let now = Instant::now();
+        let host_visible = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
+        let fg_hwnd = GetForegroundWindow();
         while let Ok(res) = self.account_rx.try_recv() {
             // id 跨接入保持不变，销毁后即使 HWND 和 PID 被复用也不会串号。
             let Some(i) = self
@@ -1994,6 +2249,30 @@ impl App {
                 continue;
             };
             let c = &mut self.clients[i];
+            if let Some(next_preview) = res.preview {
+                if c.unread() {
+                    if c.unread_preview != next_preview {
+                        c.unread_preview = next_preview.clone();
+                        ui_changed = true;
+                    }
+                    if let Some(ref p) = next_preview {
+                        let host_away =
+                            !host_visible || fg_hwnd != self.host || self.active_id != Some(c.id);
+                        let dedupe_key = (p.sender.clone(), p.snippet.clone());
+                        if host_away && c.last_notified_preview.as_ref() != Some(&dedupe_key) {
+                            c.last_notified_preview = Some(dedupe_key);
+                            let title = format!("{} · {}", c.name(), p.sender);
+                            let body = if p.snippet.trim().is_empty() {
+                                "发来一条新消息".to_owned()
+                            } else {
+                                p.snippet.clone()
+                            };
+                            balloons.push((c.id, title, body));
+                        }
+                    }
+                }
+                continue;
+            }
             if c.account.is_some() && res.account.is_some() && c.account != res.account {
                 // 同一窗口重新登录时，旧账号的图不能留给新账号。
                 ui_changed |= c.account_avatar.take().is_some();
@@ -2049,6 +2328,12 @@ impl App {
         if save_needed {
             self.settings.remember(&self.clients);
             self.save();
+        }
+        if self.tray {
+            for (cid, title, body) in balloons {
+                self.last_balloon_client_id = Some(cid);
+                let _ = desktop::tray_notify_balloon(self.host, &title, &body);
+            }
         }
     }
 
@@ -2395,7 +2680,7 @@ impl App {
             pane: e.pane as usize,
             generation: c.generation,
             root: self.host as usize,
-            allow_full: is_qq,
+            allow_full: true,
         });
         e.last_badge_sample = Some(now);
     }
@@ -3937,6 +4222,20 @@ impl App {
             client::ACCOUNT_READY => self.apply_accounts(),
             client::PANE_CLICK => self.handle_pane_click(wp as HWND, lp),
             client::PANE_INPUT => self.handle_pane_input(wp as HWND),
+            ESC_BLOCKED => {
+                let allow = self
+                    .last_esc_toast
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(4));
+                if allow {
+                    self.last_esc_toast = Some(Instant::now());
+                    self.show_toast("已拦截 Esc 防止窗口隐藏（关闭请点右上角 ×）");
+                }
+            }
+            WM_SYSCOMMAND if (wp & 0xfff0) == SC_RESTORE as usize && IsIconic(w) != 0 => {
+                KillTimer(w, PARK_TIMER);
+                self.sync_surfaces_for_restore();
+                return None;
+            }
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
@@ -4160,6 +4459,13 @@ impl App {
                 desktop::TrayEvent::PopupClose => {
                     self.tray_popup.notify_popup_close();
                 }
+                desktop::TrayEvent::BalloonClick => {
+                    if let Some(cid) = self.last_balloon_client_id {
+                        self.open_unread_account(cid);
+                    } else {
+                        self.open_from_tray();
+                    }
+                }
                 desktop::TrayEvent::Ignore => (),
             },
             _ if m == self.taskbar_btn && m != 0 => {
@@ -4222,6 +4528,7 @@ unsafe fn run_pending_modal(host: HWND) {
             modal,
             PendingModal::TrayMenu | PendingModal::AccountMenu(..) | PendingModal::RailMoreMenu(_)
         );
+        app.keep_rail_during_modal = keep_rail;
         if !keep_rail {
             app.rail_overlay.hide();
         }
@@ -4717,6 +5024,7 @@ unsafe fn run_pending_modal(host: HWND) {
                         if let Ok(mut state) = cell.try_borrow_mut() {
                             if let Some(app) = state.as_mut() {
                                 app.modal_open = false;
+                                app.keep_rail_during_modal = false;
                                 client::set_pane_modal_open(false);
                                 match act {
                                     1 => {
@@ -4810,6 +5118,7 @@ unsafe fn run_pending_modal(host: HWND) {
                     if let Ok(mut state) = cell.try_borrow_mut() {
                         if let Some(app) = state.as_mut() {
                             app.modal_open = false;
+                            app.keep_rail_during_modal = false;
                             client::set_pane_modal_open(false);
                             app.command(act, 0);
                             app.sync_rail_overlay();
@@ -4824,6 +5133,7 @@ unsafe fn run_pending_modal(host: HWND) {
         if let Ok(mut state) = cell.try_borrow_mut() {
             if let Some(app) = state.as_mut() {
                 app.modal_open = false;
+                app.keep_rail_during_modal = false;
                 client::set_pane_modal_open(false);
                 app.sync_rail_overlay();
                 if app.pending_apply.is_some() {
@@ -5294,6 +5604,8 @@ unsafe fn run() {
         alert(null_mut(), "窗口创建失败。");
         return;
     }
+    // 宿主外壳自身不绑定输入法上下文，防止切换焦点时候选框漂移到 (0, 0)。
+    windows_sys::Win32::UI::Input::Ime::ImmAssociateContext(host, null_mut());
     // 立即触发布局与非客户区框架重算，使无标题栏 WM_NCCALCSIZE 生效。
     SetWindowPos(
         host,
@@ -5360,10 +5672,14 @@ unsafe fn run() {
             });
         }
     }
+    let esc_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(esc_guard_hook), null_mut(), 0);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+    if !esc_hook.is_null() {
+        UnhookWindowsHookEx(esc_hook);
     }
     for hook in hooks {
         if !hook.is_null() {
@@ -5537,6 +5853,9 @@ fn test_client(number: usize) -> Client {
         pending: None,
         failed: None,
         embedded: None,
+        unread_preview: None,
+        preview_probe_at: None,
+        last_notified_preview: None,
     }
 }
 
@@ -5552,6 +5871,7 @@ fn avatar_result_rejects_old_request_or_reused_window() {
         avatar_at: Some(at),
         account: None,
         avatar: None,
+        preview: None,
     };
     assert!(reply.matches(&c));
     c.avatar_probe_at = Some(at + Duration::from_millis(1));
@@ -5823,4 +6143,39 @@ fn avatar_recheck_budget_and_convergence() {
     assert!(prepare_avatar_probe(&mut manual, t3));
     record_avatar_probe_sent(&mut manual, Some(t3 + Duration::from_secs(2)));
     assert_eq!(manual.avatar_rechecks_left, 0);
+}
+
+#[test]
+fn esc_guard_decision_rules() {
+    let esc = VK_ESCAPE as u32;
+    assert!(should_intercept_esc(
+        esc, true, false, false, true, false, false, true, false
+    ));
+    assert!(!should_intercept_esc(
+        VK_RETURN as u32, true, false, false, true, false, false, true, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, false, false, false, true, false, false, true, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, true, true, false, true, false, false, true, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, true, false, true, true, false, false, true, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, true, false, false, false, false, false, true, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, true, false, false, true, true, false, true, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, true, false, false, true, false, true, true, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, true, false, false, true, false, false, false, false
+    ));
+    assert!(!should_intercept_esc(
+        esc, true, false, false, true, false, false, true, true
+    ));
 }
