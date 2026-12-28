@@ -12,9 +12,11 @@ const SELF_MOVE_GUARD_MS: u64 = 180;
 const RESTORE_MOVE_GUARD_MS: u64 = 600;
 const SELF_HIDE_GUARD_MS: u64 = 500;
 const FIT_MOVE_GUARD_MS: u64 = 250;
-pub(super) const DOCK_REFIT_MS: u32 = 60;
-const DOCK_REFIT_MAX_RETRIES: u8 = 8;
-const DOCK_REFIT_QQ_WAKE_RETRIES: u8 = 16;
+pub(super) const DOCK_REFIT_MS: u32 = 40;
+const DOCK_REFIT_MAX_RETRIES: u8 = 12;
+const DOCK_REFIT_QQ_WAKE_RETRIES: u8 = 24;
+const DOCK_ZORDER_MS: u32 = 20;
+const DOCK_ZORDER_MAX_RETRIES: u8 = 15;
 const QQ_WAKE_COOLDOWN_MS: u64 = 600;
 const PREVIEW_MAX_W: i32 = 640;
 const PREVIEW_MAX_H: i32 = 480;
@@ -212,6 +214,43 @@ pub(super) struct DockPreviewSnapshot {
 #[inline]
 fn parks_by_hide(kind: Kind) -> bool {
     matches!(kind, Kind::WeCom | Kind::Qq)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ZOrderAction {
+    None,
+    LiftHostAfterDock,
+    PlaceDockAfterHost,
+}
+
+fn zorder_action(
+    fg: HWND,
+    host: HWND,
+    dock: HWND,
+    fg_owner: HWND,
+    next_after_dock: HWND,
+    next_after_host: HWND,
+) -> ZOrderAction {
+    if fg == dock || (!fg.is_null() && fg_owner == dock) {
+        if next_after_dock != host {
+            ZOrderAction::LiftHostAfterDock
+        } else {
+            ZOrderAction::None
+        }
+    } else if fg == host {
+        if next_after_host != dock {
+            ZOrderAction::PlaceDockAfterHost
+        } else {
+            ZOrderAction::None
+        }
+    } else {
+        ZOrderAction::None
+    }
+}
+
+#[inline]
+fn should_defer_park_others(kind: Kind, was_iconic: bool, was_hidden: bool) -> bool {
+    !was_iconic && was_hidden && parks_by_hide(kind)
 }
 
 pub(super) fn compute_iconic_thumbnail_size(
@@ -487,7 +526,76 @@ unsafe fn activate_native_dock_window(w: HWND) {
     }
 }
 
+unsafe fn wecom_titlebar_visible(main_hwnd: HWND) -> bool {
+    struct State {
+        owner: HWND,
+        has_any: bool,
+        any_visible: bool,
+    }
+    unsafe extern "system" fn cb(w: HWND, lp: LPARAM) -> i32 {
+        let st = &mut *(lp as *mut State);
+        if GetWindow(w, GW_OWNER) == st.owner {
+            let mut cls = [0u16; 32];
+            let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32);
+            if n > 0 && String::from_utf16_lossy(&cls[..n as usize]) == "TitleBarWindow" {
+                st.has_any = true;
+                if IsWindowVisible(w) != 0 {
+                    st.any_visible = true;
+                    return 0;
+                }
+            }
+        }
+        1
+    }
+    let tid = GetWindowThreadProcessId(main_hwnd, null_mut());
+    if tid == 0 {
+        return true;
+    }
+    let mut st = State {
+        owner: main_hwnd,
+        has_any: false,
+        any_visible: false,
+    };
+    EnumThreadWindows(tid, Some(cb), (&mut st as *mut State) as LPARAM);
+    !st.has_any || st.any_visible
+}
+
 impl App {
+    pub(super) unsafe fn schedule_zorder_settle(&mut self) {
+        if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            return;
+        }
+        self.dock_zorder_retries = DOCK_ZORDER_MAX_RETRIES;
+        SetTimer(self.host, DOCK_ZORDER_TIMER, DOCK_ZORDER_MS, None);
+    }
+
+    pub(super) unsafe fn cancel_zorder_settle(&mut self) {
+        if self.dock_zorder_retries > 0 {
+            KillTimer(self.host, DOCK_ZORDER_TIMER);
+            self.dock_zorder_retries = 0;
+        }
+    }
+
+    pub(super) unsafe fn handle_dock_zorder_timer(&mut self) {
+        if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            self.cancel_zorder_settle();
+            return;
+        }
+        let active_ok = self.active_native_dock_index().is_some_and(|i| {
+            let c = &self.clients[i];
+            c.valid() && c.native_dock.as_ref().is_some_and(|d| !d.parked)
+        });
+        if !active_ok {
+            self.cancel_zorder_settle();
+            return;
+        }
+        self.dock_zorder_retries = self.dock_zorder_retries.saturating_sub(1);
+        self.sync_native_dock_zorder();
+        if self.dock_zorder_retries == 0 {
+            KillTimer(self.host, DOCK_ZORDER_TIMER);
+        }
+    }
+
     pub(super) fn header_px(&self) -> i32 {
         let dpi = unsafe { GetDpiForWindow(self.host).max(96) as i32 };
         ui::scale(ui::HEADER_HEIGHT, dpi)
@@ -554,13 +662,23 @@ impl App {
             return;
         };
         let c = &self.clients[i];
-        if !c.valid()
-            || c.native_dock.as_ref().is_none_or(|d| d.parked)
-            || IsWindowVisible(c.hwnd) == 0
-            || IsIconic(c.hwnd) != 0
-        {
+        let Some(d) = c.native_dock.as_ref() else {
             self.seam.hide();
             return;
+        };
+        if !c.valid() || d.parked || IsIconic(c.hwnd) != 0 {
+            self.seam.hide();
+            return;
+        }
+        let client_visible = IsWindowVisible(c.hwnd) != 0;
+        if !client_visible {
+            // 切窗 SW_SHOW 在途期间保留接缝衬底，避免企微切换时出现约 40ms 闪烁缺口。
+            let keep_during_switch = self.dock_refit_retries > 0
+                && !(c.kind == Kind::Qq && !d.hidden_by_onechat);
+            if !keep_during_switch {
+                self.seam.hide();
+                return;
+            }
         }
         let dpi = GetDpiForWindow(self.host).max(96) as i32;
         let header_px = ui::scale(ui::HEADER_HEIGHT, dpi);
@@ -570,7 +688,11 @@ impl App {
             dpi,
             self.host_wants_rounded_corners(),
         );
-        let anchor = lower_zorder_anchor(self.host, c.hwnd);
+        let anchor = if client_visible {
+            lower_zorder_anchor(self.host, c.hwnd)
+        } else {
+            self.host
+        };
         self.seam.place(anchor, r);
     }
 
@@ -630,6 +752,8 @@ impl App {
             );
             self.syncing_from_native_dock = false;
         } else if self.docked_bar_mode && !want_bar {
+            self.dock_pending_park_others = false;
+            self.cancel_zorder_settle();
             self.seam.hide();
             self.park_all_native_docks();
             self.docked_bar_mode = false;
@@ -1012,7 +1136,7 @@ impl App {
         }
         let orig_exstyle = GetWindowLongW(w, GWL_EXSTYLE) as u32;
         let was_visible = IsWindowVisible(w) != 0;
-        let disable_transitions = c.kind != Kind::WeCom;
+        let disable_transitions = true;
         let cached_insets = measure_frame_insets(w).unwrap_or_default();
         emergency::record_native_dock(
             w,
@@ -1341,6 +1465,8 @@ impl App {
     }
 
     pub(super) unsafe fn handle_host_minimized(&mut self) {
+        self.dock_pending_park_others = false;
+        self.cancel_zorder_settle();
         self.seam.hide();
         if let Some(idx) = self.active_native_dock_index() {
             if !self.clients[idx].parked() {
@@ -1377,6 +1503,8 @@ impl App {
     }
 
     pub(super) unsafe fn park_all_native_docks(&mut self) {
+        self.dock_pending_park_others = false;
+        self.cancel_zorder_settle();
         for i in 0..self.clients.len() {
             if self.clients[i].native_dock.is_some() {
                 self.park_native_dock(i);
@@ -1442,6 +1570,7 @@ impl App {
         d.last_target_rect = Some(target);
         if qq_self_hidden {
             // QQ 自行关闭到托盘后严禁裸 SetWindowPos/SW_SHOW，须先经托盘回调让 Electron 自行恢复。
+            self.dock_pending_park_others = false;
             self.seam.hide();
             self.dock_refit_retries = DOCK_REFIT_QQ_WAKE_RETRIES;
             self.dock_restoring_from_iconic = false;
@@ -1498,8 +1627,15 @@ impl App {
             self.dock_pending_activate = false;
         }
         self.sync_native_dock_zorder();
-        // 先显新窗、后藏旧窗，切换过程零露底帧。
-        self.park_other_native_docks(idx);
+        // 先显新窗、后藏旧窗；hide-parked 客户端延后到新窗与企微标题栏出现后再隐藏旧窗，避免切窗闪白。
+        let defer_park_others = should_defer_park_others(kind, was_iconic, was_hidden);
+        if defer_park_others {
+            self.dock_pending_park_others = true;
+        } else {
+            self.dock_pending_park_others = false;
+            self.park_other_native_docks(idx);
+        }
+        self.schedule_zorder_settle();
         if let Some(fresh) = measure_frame_insets(w) {
             if let Some(d) = self.clients[idx].native_dock.as_mut() {
                 if fresh != d.cached_insets {
@@ -1569,6 +1705,16 @@ impl App {
         if !still_qq_self_hidden {
             self.fit_native_dock();
         }
+        if self.dock_pending_park_others
+            && ((IsWindowVisible(w) != 0
+                && (kind != Kind::WeCom
+                    || wecom_titlebar_visible(w)
+                    || self.dock_refit_retries <= DOCK_REFIT_MAX_RETRIES.saturating_sub(4)))
+                || self.dock_refit_retries == 0)
+        {
+            self.dock_pending_park_others = false;
+            self.park_other_native_docks(idx);
+        }
         self.hide_native_dock_tabs();
         self.sync_native_dock_zorder();
         if self.dock_pending_activate
@@ -1589,8 +1735,11 @@ impl App {
             .and_then(|d| d.last_target_rect);
         let mut cur = RECT::default();
         let rect_ok = target.is_some_and(|t| GetWindowRect(w, &mut cur) != 0 && rect_eq(cur, t));
-        let settled =
-            IsIconic(w) == 0 && IsWindowVisible(w) != 0 && !self.dock_pending_activate && rect_ok;
+        let settled = IsIconic(w) == 0
+            && IsWindowVisible(w) != 0
+            && !self.dock_pending_activate
+            && !self.dock_pending_park_others
+            && rect_ok;
         if settled || self.dock_refit_retries == 0 {
             KillTimer(self.host, DOCK_REFIT_TIMER);
             self.dock_refit_retries = 0;
@@ -1688,11 +1837,27 @@ impl App {
             return;
         }
         let fg = GetForegroundWindow();
-        if fg == dock_hwnd || (!fg.is_null() && GetWindow(fg, GW_OWNER) == dock_hwnd) {
-            SetWindowPos(self.host, dock_hwnd, 0, 0, 0, 0, flags);
-        } else if fg == self.host {
-            // host 仅 40 DIP 高，把聊天窗紧排在 host 之后，两者均高于其他软件且绝不互遮。
-            SetWindowPos(dock_hwnd, self.host, 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
+        let fg_owner = if fg.is_null() {
+            null_mut()
+        } else {
+            GetWindow(fg, GW_OWNER)
+        };
+        match zorder_action(
+            fg,
+            self.host,
+            dock_hwnd,
+            fg_owner,
+            GetWindow(dock_hwnd, GW_HWNDNEXT),
+            GetWindow(self.host, GW_HWNDNEXT),
+        ) {
+            ZOrderAction::LiftHostAfterDock => {
+                SetWindowPos(self.host, dock_hwnd, 0, 0, 0, 0, flags);
+            }
+            ZOrderAction::PlaceDockAfterHost => {
+                // host 仅 40 DIP 高，把聊天窗紧排在 host 之后，两者均高于其他软件且绝不互遮。
+                SetWindowPos(dock_hwnd, self.host, 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
+            }
+            ZOrderAction::None => {}
         }
         self.sync_seam_backing();
     }
@@ -1716,7 +1881,7 @@ impl App {
             return true;
         };
         let w = c.hwnd;
-        let disable_transitions = c.kind != Kind::WeCom;
+        let disable_transitions = true;
         emergency::forget_native_dock(w);
         if IsWindow(w) != 0 && GetAncestor(w, GA_ROOT) == w && IsHungAppWindow(w) == 0 {
             let qq_self_hidden =
@@ -1884,13 +2049,28 @@ impl App {
         match event {
             EVENT_SYSTEM_FOREGROUND => {
                 if parked && is_main {
-                    if !self_hide_active && !control_guarded && GetForegroundWindow() == hwnd {
+                    let fg = GetForegroundWindow();
+                    if !self_hide_active
+                        && !control_guarded
+                        && (fg == hwnd || fg == self.clients[i].hwnd)
+                    {
                         self.show(Some(i));
                     }
                 } else if is_active {
                     self.sync_native_dock_zorder();
+                    self.schedule_zorder_settle();
                     self.wake_badge_timer();
                     self.schedule_fast_badge();
+                }
+            }
+            EVENT_OBJECT_FOCUS if is_active && !parked && host_live => {
+                let dock_hwnd = self.clients[i].hwnd;
+                let fg = GetForegroundWindow();
+                if (fg == dock_hwnd || (!fg.is_null() && GetWindow(fg, GW_OWNER) == dock_hwnd))
+                    && GetWindow(dock_hwnd, GW_HWNDNEXT) != self.host
+                {
+                    self.sync_native_dock_zorder();
+                    self.schedule_zorder_settle();
                 }
             }
             EVENT_OBJECT_NAMECHANGE if is_main => {
@@ -1968,6 +2148,18 @@ impl App {
                     PostMessageW(self.host, WM_CLOSE, 0, 0);
                 }
             }
+            EVENT_OBJECT_SHOW if !is_main => {
+                if self.dock_pending_park_others
+                    && is_active
+                    && !parked
+                    && self.clients[i].kind == Kind::WeCom
+                    && wecom_titlebar_visible(self.clients[i].hwnd)
+                {
+                    self.dock_pending_park_others = false;
+                    self.park_other_native_docks(i);
+                    self.schedule_zorder_settle();
+                }
+            }
             EVENT_OBJECT_SHOW if is_main => {
                 // 停靠隐藏在途时忽略先前 SW_SHOW 的迟到事件，防止清掉 self_hide_until/hidden_by_onechat。
                 if !(parked && self_hide_active) {
@@ -1987,6 +2179,12 @@ impl App {
                     }
                 } else if !parked && is_active && IsIconic(hwnd) == 0 {
                     self.fit_native_dock();
+                    if self.dock_pending_park_others
+                        && (self.clients[i].kind != Kind::WeCom || wecom_titlebar_visible(hwnd))
+                    {
+                        self.dock_pending_park_others = false;
+                        self.park_other_native_docks(i);
+                    }
                     if self.dock_pending_activate && !self.modal_open && !self.keyboard_focus {
                         let fg = GetForegroundWindow();
                         if fg == self.host || fg == hwnd {
@@ -1995,6 +2193,7 @@ impl App {
                         self.dock_pending_activate = false;
                     }
                     self.sync_native_dock_zorder();
+                    self.schedule_zorder_settle();
                 }
             }
             _ => {}
@@ -2060,4 +2259,52 @@ fn seam_rect_bridges_top_bar_and_client_corners() {
     let hidpi = seam_rect_for_stage(stage, 60, 144, true);
     assert_eq!((hidpi.left, hidpi.top, hidpi.right, hidpi.bottom), (200, 145, 1100, 178));
     assert_eq!(rgb_to_colorref(0x1B2028), 0x28201B);
+}
+
+#[test]
+fn native_dock_zorder_and_deferred_park_rules() {
+    let host = 1usize as HWND;
+    let dock = 2usize as HWND;
+    let titlebar = 3usize as HWND;
+    let other = 4usize as HWND;
+    let none = null_mut();
+
+    assert_eq!(
+        zorder_action(dock, host, dock, none, other, dock),
+        ZOrderAction::LiftHostAfterDock
+    );
+    assert_eq!(
+        zorder_action(dock, host, dock, none, host, other),
+        ZOrderAction::None
+    );
+    assert_eq!(
+        zorder_action(titlebar, host, dock, dock, other, none),
+        ZOrderAction::LiftHostAfterDock
+    );
+    assert_eq!(
+        zorder_action(titlebar, host, dock, dock, host, none),
+        ZOrderAction::None
+    );
+    assert_eq!(
+        zorder_action(host, host, dock, none, none, other),
+        ZOrderAction::PlaceDockAfterHost
+    );
+    assert_eq!(
+        zorder_action(host, host, dock, none, none, dock),
+        ZOrderAction::None
+    );
+    assert_eq!(
+        zorder_action(other, host, dock, none, other, other),
+        ZOrderAction::None
+    );
+    assert_eq!(
+        zorder_action(none, host, dock, none, other, other),
+        ZOrderAction::None
+    );
+
+    assert!(should_defer_park_others(Kind::WeCom, false, true));
+    assert!(should_defer_park_others(Kind::Qq, false, true));
+    assert!(!should_defer_park_others(Kind::WeCom, true, true));
+    assert!(!should_defer_park_others(Kind::WeCom, false, false));
+    assert!(!should_defer_park_others(Kind::WeChat, false, true));
 }

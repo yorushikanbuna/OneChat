@@ -9290,6 +9290,24 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         SetWindowPos(host, null_mut(), hr.left + 40, hr.top + 30, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         wait_for("wecom follows 40 DIP bar move", || aligned_below(host, wc));
 
+        // 1b) QQ 与企微来回切换：隔离桌面无法产生真实前台焦点，改为回归校验切回企微期间接缝衬底保持可见、旧端收起且层级正确。
+        send(host, WM_APP + 4, qq_idx, 0);
+        wait_for("switched to qq before wecom switch regression", || {
+            IsWindowVisible(q) != 0
+                && IsWindowVisible(wc) == 0
+                && aligned_below(host, q)
+                && IsWindowVisible(seam) != 0
+        });
+        send(host, WM_APP + 4, wc_idx, 0);
+        wait_for("qq->wecom keeps seam visible, parks qq, and aligns wecom below host", || {
+            IsWindowVisible(wc) != 0
+                && IsWindowVisible(q) == 0
+                && aligned_below(host, wc)
+                && IsWindowVisible(seam) != 0
+                && is_below(host, seam)
+                && is_below(wc, seam)
+        });
+
         // 2) 拖动/缩放聊天窗：顶栏宽度和位置实时同步跟随且维持 40 DIP 高度。
         let wr = rect(wc);
         SetWindowPos(

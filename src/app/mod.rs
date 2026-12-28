@@ -17,6 +17,7 @@ const MODAL_TRIGGER: u32 = WM_APP + 13;
 const BOSS_KEY_HOTKEY_ID: i32 = 1;
 const DOCK_REFIT_TIMER: usize = 6;
 const TOAST_TIMER: usize = 8;
+const DOCK_ZORDER_TIMER: usize = 9;
 
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -71,6 +72,8 @@ pub(super) struct App {
     restore_stage_rect: Option<RECT>,
     syncing_from_native_dock: bool,
     dock_refit_retries: u8,
+    dock_zorder_retries: u8,
+    dock_pending_park_others: bool,
     dock_restoring_from_iconic: bool,
     dock_pending_activate: bool,
     host_minimize_pending: bool,
@@ -166,6 +169,8 @@ impl App {
             restore_stage_rect: None,
             syncing_from_native_dock: false,
             dock_refit_retries: 0,
+            dock_zorder_retries: 0,
+            dock_pending_park_others: false,
             dock_restoring_from_iconic: false,
             dock_pending_activate: false,
             host_minimize_pending: false,
@@ -606,6 +611,8 @@ impl App {
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
+        self.dock_pending_park_others = false;
+        self.cancel_zorder_settle();
         self.seam.hide();
         self.native_tray.restore_all();
         for i in 0..self.clients.len() {

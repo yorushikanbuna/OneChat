@@ -368,6 +368,9 @@ impl App {
             WM_TIMER if wp == DOCK_REFIT_TIMER => {
                 self.handle_dock_refit_timer();
             }
+            WM_TIMER if wp == DOCK_ZORDER_TIMER => {
+                self.handle_dock_zorder_timer();
+            }
             WM_TIMER if wp == notify::PULSE => {
                 self.pulse.tick();
                 let bits = self.pulse.state_bits() | ((self.total_unread() as isize) << 8);
@@ -435,6 +438,7 @@ impl App {
                         } else {
                             self.sync_native_dock_zorder();
                         }
+                        self.schedule_zorder_settle();
                     } else if parked && !self.host_minimize_pending {
                         self.show_native_dock(idx, want_activate);
                     } else if self.dock_refit_retries > 0 {
@@ -553,6 +557,8 @@ impl App {
             }
             WM_SHOWWINDOW if wp == 0 => {
                 self.host_minimize_pending = false;
+                self.seam.hide();
+                self.cancel_zorder_settle();
                 self.park_all_native_docks();
                 self.sync_badge_timer(false, IsIconic(w) != 0, false);
                 KillTimer(w, FAST_BADGE_TIMER);
@@ -655,6 +661,7 @@ impl App {
                     self.hover_card.hide();
                     self.host_minimize_pending = false;
                     self.control_guard = Some(Instant::now());
+                    self.cancel_zorder_settle();
                     self.seam.hide();
                     self.park_all_native_docks();
                     ShowWindow(w, SW_HIDE);
