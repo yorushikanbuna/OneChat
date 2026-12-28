@@ -156,9 +156,187 @@ unsafe fn fill_pane_bg(w: HWND, dc: HDC, r: &RECT) {
     DeleteObject(brush as _);
 }
 
-// 微信 4.2.x 客户区右上角关闭按钮实测几何（96 DPI 下 44×40 DIP，贴客户区右边界与顶边）。
+pub unsafe fn disable_window_ime_tsf(hwnd: HWND) {
+    if hwnd.is_null() {
+        return;
+    }
+    windows_sys::Win32::UI::Input::Ime::ImmAssociateContext(hwnd, null_mut());
+    thread_local! {
+        static TSF_MGR: Option<windows::Win32::UI::TextServices::ITfThreadMgr> = unsafe {
+            use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+            use windows::Win32::UI::TextServices::CLSID_TF_ThreadMgr;
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER).ok()
+        };
+    }
+    TSF_MGR.with(|opt| {
+        if let Some(mgr) = opt {
+            let _ = mgr.AssociateFocus(
+                windows::Win32::Foundation::HWND(hwnd),
+                None::<&windows::Win32::UI::TextServices::ITfDocumentMgr>,
+            );
+        }
+    });
+}
+
+// 微信 4.2.x 与 QQ NT 效率模式客户区右上角关闭按钮实测几何（96 DPI，贴右边界与顶边）。
 const WECHAT_CLOSE_BTN_W_DIP: i32 = 44;
 const WECHAT_CLOSE_BTN_H_DIP: i32 = 40;
+const QQ_CLOSE_BTN_W_DIP: i32 = 34;
+const QQ_CLOSE_BTN_H_DIP: i32 = 38;
+
+fn close_overlay_size_dip(kind: Kind) -> (i32, i32) {
+    match kind {
+        Kind::WeChat => (WECHAT_CLOSE_BTN_W_DIP, WECHAT_CLOSE_BTN_H_DIP),
+        Kind::Qq => (QQ_CLOSE_BTN_W_DIP, QQ_CLOSE_BTN_H_DIP),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QqPulseOutcome {
+    NotNeeded,
+    Busy,
+    Pulsed,
+    Skipped,
+}
+
+const CURTAIN_CLASS: *const u16 = w!("FocusWindow.Curtain");
+
+struct CurtainPaint {
+    dc: HDC,
+    w: i32,
+    h: i32,
+}
+
+unsafe extern "system" fn curtain_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isize {
+    match m {
+        WM_ERASEBKGND => 1,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_NCHITTEST => HTTRANSPARENT as isize,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(w, &mut ps);
+            let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *const CurtainPaint;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                BitBlt(dc, 0, 0, st.w, st.h, st.dc, 0, 0, SRCCOPY);
+            }
+            EndPaint(w, &ps);
+            0
+        }
+        WM_NCDESTROY => {
+            let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *mut CurtainPaint;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            0
+        }
+        _ => DefWindowProcW(w, m, wp, lp),
+    }
+}
+
+struct ScreenCurtain {
+    hwnd: HWND,
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl ScreenCurtain {
+    unsafe fn capture_rect(r: RECT) -> Option<Self> {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 16 || h <= 16 {
+            return None;
+        }
+        static REGISTERED: std::sync::Once = std::sync::Once::new();
+        let inst = GetModuleHandleW(null());
+        REGISTERED.call_once(|| {
+            let wc = WNDCLASSW {
+                hInstance: inst,
+                lpfnWndProc: Some(curtain_proc),
+                lpszClassName: CURTAIN_CLASS,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        });
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(screen);
+        if dc.is_null() {
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        let old = SelectObject(dc, bmp as _);
+        let copied = BitBlt(dc, 0, 0, w, h, screen, r.left, r.top, SRCCOPY) != 0 && GdiFlush() != 0;
+        ReleaseDC(null_mut(), screen);
+        if !copied {
+            SelectObject(dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(dc);
+            return None;
+        }
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            CURTAIN_CLASS,
+            null(),
+            WS_POPUP,
+            r.left,
+            r.top,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            inst,
+            null(),
+        );
+        if hwnd.is_null() {
+            SelectObject(dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(dc);
+            return None;
+        }
+        let paint_state = Box::into_raw(Box::new(CurtainPaint { dc, w, h }));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, paint_state as isize);
+        disable_window_ime_tsf(hwnd);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(hwnd);
+        Some(Self { hwnd, dc, bmp, old })
+    }
+}
+
+impl Drop for ScreenCurtain {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                DestroyWindow(self.hwnd);
+            }
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp as _);
+            DeleteDC(self.dc);
+        }
+    }
+}
 const OVERLAY_CLASS: *const u16 = w!("FocusWindow.CloseOverlay");
 const OVERLAY_HOST_PROP: *const u16 = w!("FocusWindow.CloseOverlayHost");
 const OVERLAY_LAYERED_PROP: *const u16 = w!("FocusWindow.CloseOverlayLayered");
@@ -397,6 +575,7 @@ unsafe fn create_edge_overlay(pane: HWND) -> HWND {
     // 应用 manifest 声明 Windows 10/11 supportedOS 后 layered 子窗可用；
     // 若仍不可用则不创建普通子窗，避免遮挡客户端像素形成灰/黑边（此时仅缺少边缘缩放热区）。
     if !overlay.is_null() {
+        disable_window_ime_tsf(overlay);
         SetWindowPos(
             overlay,
             HWND_TOP,
@@ -466,6 +645,7 @@ unsafe fn create_close_overlay(pane: HWND, host: HWND) -> HWND {
     if layered && SetLayeredWindowAttributes(overlay, 0, 1, LWA_ALPHA) != 0 {
         SetPropW(overlay, OVERLAY_LAYERED_PROP, 1 as HANDLE);
     }
+    disable_window_ime_tsf(overlay);
     SetPropW(overlay, OVERLAY_HOST_PROP, host as HANDLE);
     overlay
 }
@@ -604,7 +784,8 @@ unsafe extern "system" fn pane_proc(w: HWND, m: u32, wp: usize, lp: isize) -> is
                                 client_drag,
                                 cur == child,
                                 cur_is_descendant,
-                            ) {
+                            ) && badge::pause_guard_for(child as usize, Duration::ZERO).is_drained()
+                            {
                                 SetFocus(child);
                             }
                         }
@@ -757,6 +938,7 @@ pub struct Embedded {
     // 首次接入后同步状态机：同尺寸再接入时通过真实异步 1px 宽扰动再恢复，
     // 迫使 Chromium/Electron 产生真实不同宽度的 resize 并重建跨进程 DComp/Viz 表面，避免白屏。
     post_attach_sync: Cell<PostAttachSync>,
+    qq_tsf_dirty: Cell<bool>,
 }
 
 const POST_ATTACH_NUDGE_TIMEOUT_MS: u64 = 350;
@@ -1472,8 +1654,8 @@ impl Client {
             self.failed = Some(msg);
             return Err(msg);
         }
-        // 容器本身不接管输入法上下文，避免输入法候选框漂移到容器原点。
-        windows_sys::Win32::UI::Input::Ime::ImmAssociateContext(pane, null_mut());
+        // 容器本身不接管输入法上下文（IMM32 + TSF），避免输入法候选框漂移到容器原点。
+        disable_window_ime_tsf(pane);
         if AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(pane), dpi) == 0 {
             DestroyWindow(pane);
             let msg = "窗口与容器的 DPI 模式不一致，已保留独立窗口。请检查应用兼容性设置。";
@@ -1513,6 +1695,7 @@ impl Client {
             } else {
                 PostAttachSync::None
             }),
+            qq_tsf_dirty: Cell::new(false),
         };
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as _,
@@ -1530,6 +1713,7 @@ impl Client {
         // Chromium (QQ NT) 仅对顶层窗口处理 WM_ACTIVATE；接入加上 WS_CHILD 后再发会被忽略。
         // 趁 QQ 仍是顶层窗口且宿主（或其弹窗）持有前台时，借助临时 AttachThreadInput + SetActiveWindow
         // 同步完成一次真实顶层激活（此时 GetActiveWindow() == w），使 InputMethodWinTSF::OnFocus 恢复。
+        let mut already_active_before_attach = false;
         let prev_fg = if self.kind == Kind::Qq
             && IsWindowVisible(host) != 0
             && IsIconic(host) == 0
@@ -1541,6 +1725,7 @@ impl Client {
                 ..Default::default()
             };
             let already_active = GetGUIThreadInfo(tid, &mut info) != 0 && info.hwndActive == w;
+            already_active_before_attach = already_active;
             let fg = GetForegroundWindow();
             let active = GetActiveWindow();
             let host_owns_fg = fg.is_null()
@@ -1613,9 +1798,9 @@ impl Client {
                 );
                 saved.attached_at = GetTickCount64();
                 saved.edge_overlay = create_edge_overlay(pane);
-                if self.kind == Kind::WeChat {
-                    saved.overlay = create_close_overlay(pane, host);
-                }
+                saved.overlay = create_close_overlay(pane, host);
+                let activated_top_level = prev_fg.is_some() || already_active_before_attach;
+                saved.qq_tsf_dirty.set(self.kind == Kind::Qq && !activated_top_level);
                 self.generation = next_generation();
                 self.failed = None;
                 self.embedded = Some(saved);
@@ -1926,6 +2111,9 @@ impl Client {
             e.parked = false;
             e.gpu_child_missing_since = None;
             e.last_screen_pos.set(None);
+            if self.kind == Kind::Qq {
+                e.qq_tsf_dirty.set(true);
+            }
             RedrawWindow(
                 self.hwnd,
                 null(),
@@ -2019,6 +2207,9 @@ impl Client {
         e.parked = true;
         e.gpu_child_missing_since = None;
         e.last_screen_pos.set(None);
+        if self.kind == Kind::Qq {
+            e.qq_tsf_dirty.set(true);
+        }
         SetWindowPos(
             e.pane,
             null_mut(),
@@ -2431,21 +2622,32 @@ impl Client {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
-    // 微信关闭覆盖窗：贴在 pane 客户区右上角 × 区域之上，只在宿主可见、当前窗口未停靠时显示。
+    // 关闭覆盖窗：贴在 pane 客户区右上角 × 区域之上（微信 44×40 / QQ 34×38 DIP），仅在宿主可见且未停靠时显示。
     unsafe fn sync_close_overlay(&self, visible: bool) {
         let Some(e) = &self.embedded else { return };
-        if self.kind != Kind::WeChat || e.overlay.is_null() || IsWindow(e.overlay) == 0 {
+        if e.overlay.is_null() || IsWindow(e.overlay) == 0 {
             return;
         }
+        let hide_overlay = || {
+            if IsWindowVisible(e.overlay) != 0 {
+                SetWindowPos(
+                    e.overlay,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        };
         let show = visible
             && !e.parked
             && !e.hidden_by_close
             && self.valid()
             && IsWindowVisible(e.pane) != 0;
         if !show {
-            if IsWindowVisible(e.overlay) != 0 {
-                ShowWindow(e.overlay, SW_HIDE);
-            }
+            hide_overlay();
             return;
         }
         let mut pane_client = RECT::default();
@@ -2454,12 +2656,11 @@ impl Client {
         }
         let (width, height) = (pane_client.right, pane_client.bottom);
         let dpi = GetDpiForWindow(e.pane).max(96) as i32;
-        let bw = ui::scale(WECHAT_CLOSE_BTN_W_DIP, dpi);
-        let bh = ui::scale(WECHAT_CLOSE_BTN_H_DIP, dpi);
+        let (w_dip, h_dip) = close_overlay_size_dip(self.kind);
+        let bw = ui::scale(w_dip, dpi);
+        let bh = ui::scale(h_dip, dpi);
         if width <= bw || height <= bh {
-            if IsWindowVisible(e.overlay) != 0 {
-                ShowWindow(e.overlay, SW_HIDE);
-            }
+            hide_overlay();
             return;
         }
         SetWindowPos(
@@ -2472,6 +2673,110 @@ impl Client {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
+    pub fn qq_tsf_dirty(&self) -> bool {
+        self.kind == Kind::Qq
+            && self
+                .embedded
+                .as_ref()
+                .is_some_and(|e| e.qq_tsf_dirty.get())
+    }
+    pub unsafe fn pulse_qq_top_level_activation(
+        &self,
+        host: HWND,
+        taskbar: &mut notify::TaskbarBadge,
+    ) -> QqPulseOutcome {
+        if self.kind != Kind::Qq || !self.qq_tsf_dirty() {
+            return QqPulseOutcome::NotNeeded;
+        }
+        let Some(e) = &self.embedded else {
+            return QqPulseOutcome::NotNeeded;
+        };
+        let w = self.hwnd;
+        if e.parked
+            || e.hidden_by_close
+            || !self.valid()
+            || IsHungAppWindow(w) != 0
+            || IsWindowVisible(w) == 0
+            || IsWindowVisible(host) == 0
+            || IsIconic(host) != 0
+            || GetForegroundWindow() != host
+            || GetParent(w) != e.pane
+        {
+            return QqPulseOutcome::Skipped;
+        }
+        let pause = badge::pause_guard_for(w as usize, Duration::from_millis(80));
+        if !pause.is_drained() {
+            return QqPulseOutcome::Busy;
+        }
+        let (mut pane_r, mut wr) = (RECT::default(), RECT::default());
+        if GetWindowRect(e.pane, &mut pane_r) == 0
+            || GetWindowRect(w, &mut wr) == 0
+            || pane_r.right <= pane_r.left
+            || pane_r.bottom <= pane_r.top
+            || wr.right <= wr.left
+            || wr.bottom <= wr.top
+        {
+            return QqPulseOutcome::Skipped;
+        }
+        let _curtain = ScreenCurtain::capture_rect(pane_r);
+        let cur_style = GetWindowLongW(w, GWL_STYLE) as u32;
+        let cur_ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+        let ins = nc_insets(w);
+        let pad = self.frame_padding();
+        let top_ex = (cur_ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+        let top_style = (cur_style & !WS_CHILD) | WS_POPUP | WS_VISIBLE;
+
+        // 瞬时恢复为无任务栏按钮的顶层 popup，触发 Chromium 真实顶层激活重建 InputMethodWinTSF。
+        set_style(w, GWL_EXSTYLE, top_ex);
+        SetParent(w, null_mut());
+        set_style(w, GWL_STYLE, top_style);
+        SetWindowPos(
+            w,
+            HWND_TOP,
+            wr.left,
+            wr.top,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOREDRAW,
+        );
+
+        let qq_tid = GetWindowThreadProcessId(w, null_mut());
+        let cur_tid = GetCurrentThreadId();
+        let attached =
+            qq_tid != 0 && qq_tid != cur_tid && AttachThreadInput(cur_tid, qq_tid, 1) != 0;
+        SetActiveWindow(w);
+        SetFocus(w);
+        if attached {
+            AttachThreadInput(cur_tid, qq_tid, 0);
+        }
+
+        // 在重新激活 host 之前立刻迁回 pane，防止系统向 QQ 回发 WA_INACTIVE 再次注销 TSF。
+        SetParent(w, e.pane);
+        set_style(w, GWL_STYLE, cur_style);
+        let mut pane_cr = RECT::default();
+        GetClientRect(e.pane, &mut pane_cr);
+        let target_w = pane_cr.right + ins.left + ins.right + 2 * pad;
+        let target_h = pane_cr.bottom + ins.top + ins.bottom + pad;
+        SetWindowPos(
+            w,
+            null_mut(),
+            -ins.left - pad,
+            -ins.top,
+            target_w,
+            target_h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+
+        SetForegroundWindow(host);
+        SetActiveWindow(host);
+        SetFocus(w);
+        self.hide_qq_tab(taskbar, true);
+        self.sync_edge_overlay(true, true);
+        self.sync_close_overlay(true);
+        self.force_sync_screen_pos();
+        e.qq_tsf_dirty.set(false);
+        QqPulseOutcome::Pulsed
+    }
     pub unsafe fn focus_embedded(&self) -> bool {
         let Some(e) = &self.embedded else {
             return false;
@@ -2481,6 +2786,7 @@ impl Client {
             || IsHungAppWindow(self.hwnd) != 0
             || IsWindowVisible(e.pane) == 0
             || IsWindowVisible(self.hwnd) == 0
+            || !badge::pause_guard_for(self.hwnd as usize, Duration::ZERO).is_drained()
         {
             return false;
         }
@@ -2509,6 +2815,11 @@ impl Client {
         }
     }
     pub unsafe fn deactivate(&self) {
+        if let Some(e) = &self.embedded {
+            if self.kind == Kind::Qq {
+                e.qq_tsf_dirty.set(true);
+            }
+        }
         if self.embedded.is_some() && self.valid() && IsHungAppWindow(self.hwnd) == 0 {
             // Win32 不会给 WS_CHILD 窗口发送 WM_ACTIVATE：异步通知微信/QQ 主窗口失活，
             // 避免客户端误以为自身仍在活跃前台而吞掉新消息红点、托盘闪烁或通知提示音。
@@ -2539,10 +2850,9 @@ impl Client {
         }
         let focused = self.focus_embedded();
         if self.kind == Kind::Qq {
-            // 仅在确认焦点已落入 QQ 内部后才发 WM_ACTIVATE(WA_ACTIVE)，避免触发 Chromium TSFBridge::client_ 死锁。
+            // Chromium 对 WS_CHILD 忽略 WA_ACTIVE；仅刷非客户区与真实坐标，TSF 恢复交由顶层激活脉冲处理。
             if focused {
                 PostMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
-                PostMessageW(self.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
                 self.force_sync_screen_pos();
             }
         } else {
@@ -5916,5 +6226,13 @@ mod edge_tests {
             DestroyWindow(qq_pane);
             DestroyWindow(host);
         }
+    }
+
+    #[test]
+    fn qq_and_wechat_close_overlay_geometry() {
+        assert_eq!(close_overlay_size_dip(Kind::WeChat), (44, 40));
+        assert_eq!(close_overlay_size_dip(Kind::Qq), (34, 38));
+        // QQ 最大化按钮右缘在 1168 - 40 = 1128 (距右 40 DIP)，34 DIP 宽度不遮挡最大化按钮。
+        assert!(close_overlay_size_dip(Kind::Qq).0 < 40);
     }
 }

@@ -677,21 +677,27 @@ unsafe fn sample(w: HWND, kind: Kind, allow_full: bool, templates: &Templates) -
     let result = match kind {
         Kind::Qq if allow_full => composed(),
         Kind::Qq => capture(w, PW_CLIENTONLY, 0, 0),
-        Kind::WeChat => match find_render_subwindow(w) {
-            // MMUIRenderSubWindowHW 的 PW_CLIENTONLY 常返回陈旧/空白帧，跳过避免短路 PW_RENDERFULLCONTENT。
-            Some((_, _, _, true)) => {
-                if allow_full {
-                    composed()
-                } else {
-                    None
-                }
+        Kind::WeChat => {
+            let is_hw = find_render_subwindow(w).is_some_and(|(_, _, _, hw)| hw);
+            if allow_full {
+                // 前台/离屏可用合成帧时优先取 PW_RENDERFULLCONTENT，避免 SW/HW 陈旧 GDI 帧短路。
+                composed().or_else(|| {
+                    if is_hw {
+                        None
+                    } else {
+                        find_render_subwindow(w)
+                            .and_then(|(sub, ox, oy, _)| capture(sub, PW_CLIENTONLY, ox, oy))
+                            .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
+                    }
+                })
+            } else if is_hw {
+                None
+            } else {
+                find_render_subwindow(w)
+                    .and_then(|(sub, ox, oy, _)| capture(sub, PW_CLIENTONLY, ox, oy))
+                    .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
             }
-            Some((sub, ox, oy, false)) => capture(sub, PW_CLIENTONLY, ox, oy)
-                .or_else(|| capture(w, PW_CLIENTONLY, 0, 0))
-                .or_else(|| if allow_full { composed() } else { None }),
-            None => capture(w, PW_CLIENTONLY, 0, 0)
-                .or_else(|| if allow_full { composed() } else { None }),
-        },
+        }
     };
     DeleteDC(dc);
     result
@@ -887,7 +893,7 @@ pub(crate) unsafe fn find_wechat_badge_row(
 
 fn is_badge_red(p: u32) -> bool {
     let [b, g, r, _] = p.to_le_bytes();
-    r > 190 && g < 128 && b < 145 && r.saturating_sub(g) > 95 && g.abs_diff(b) < 65
+    r > 180 && g < 128 && b < 145 && r.saturating_sub(g) > 85 && g.abs_diff(b) < 65
 }
 
 fn recognize_count(

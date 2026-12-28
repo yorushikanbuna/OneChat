@@ -4402,6 +4402,7 @@ impl RailOverlay {
             return false;
         }
         SetWindowLongPtrW(w, GWLP_USERDATA, data as isize);
+        client::disable_window_ime_tsf(w);
         apply_flat_overlay_window(w, dark);
         self.hwnd = w;
         self.last_rect = None;

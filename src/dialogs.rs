@@ -613,7 +613,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         st.canvas.text(msg, [24.0, 476.0, cw - 48.0, 20.0], F_SUB, p.danger);
     } else {
         st.canvas.text(
-            "配置保存于程序同目录 FocusWindow.json，不含聊天内容。",
+            "配置保存于 %APPDATA%\\FocusWindow\\FocusWindow.json，不含聊天内容。",
             [24.0, 476.0, cw - 48.0, 20.0],
             F_SUB,
             p.minor,

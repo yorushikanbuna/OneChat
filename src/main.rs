@@ -43,6 +43,10 @@ const CLIENT_EVENT: u32 = WM_APP + 5;
 const RESIZE: u32 = WM_APP + 6;
 const MODAL_TRIGGER: u32 = WM_APP + 13;
 const ESC_BLOCKED: u32 = WM_APP + 38;
+const QQ_TSF_PULSE: u32 = WM_APP + 39;
+const QQ_PULSE_TIMER: usize = 16;
+const QQ_PULSE_RETRY_MS: u32 = 25;
+const QQ_PULSE_MAX_RETRIES: u8 = 40;
 static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
 const SCAN_TIMER: usize = 1;
 const BADGE_TIMER: usize = 2;
@@ -303,6 +307,15 @@ unsafe extern "system" fn esc_guard_hook(code: i32, wp: usize, lp: isize) -> isi
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
+fn should_defer_qq_pulse(
+    primary_mouse_down: bool,
+    resizing: bool,
+    client_dragging: bool,
+    modal_open: bool,
+) -> bool {
+    primary_mouse_down || resizing || client_dragging || modal_open
+}
+
 unsafe fn primary_mouse_down() -> bool {
     let btn = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
         VK_RBUTTON
@@ -421,6 +434,8 @@ struct App {
     last_esc_toast: Option<Instant>,
     wechat_self_hide_at: Option<(u64, Instant)>,
     last_balloon_client_id: Option<u64>,
+    in_qq_pulse: bool,
+    qq_pulse_retries: u8,
     tray_popup: ui::TrayUnreadPopup,
     tile_scales: HashMap<u64, f32>,
     text_alpha: f32,
@@ -527,6 +542,8 @@ impl App {
             last_esc_toast: None,
             wechat_self_hide_at: None,
             last_balloon_client_id: None,
+            in_qq_pulse: false,
+            qq_pulse_retries: 0,
             tray_popup: ui::TrayUnreadPopup::new(),
             tile_scales: HashMap::new(),
             text_alpha: 1.0,
@@ -1350,10 +1367,80 @@ impl App {
         let focused = c.focus_embedded();
         if notify_activate && focused {
             PostMessageW(c.hwnd, WM_NCACTIVATE, 1, 0);
-            PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            if c.kind != Kind::Qq {
+                PostMessageW(c.hwnd, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            }
             c.force_sync_screen_pos();
         }
         focused
+    }
+
+    unsafe fn schedule_qq_tsf_pulse(&mut self) {
+        if self.in_qq_pulse {
+            return;
+        }
+        let need = self.current().is_some_and(|c| {
+            c.kind == Kind::Qq
+                && c.embedded.is_some()
+                && c.valid()
+                && !c.parked()
+                && !c.hidden_by_close()
+                && c.qq_tsf_dirty()
+        });
+        if need {
+            self.qq_pulse_retries = 0;
+            PostMessageW(self.host, QQ_TSF_PULSE, 0, 0);
+        }
+    }
+
+    unsafe fn run_qq_tsf_pulse(&mut self) {
+        KillTimer(self.host, QQ_PULSE_TIMER);
+        if self.in_qq_pulse
+            || IsWindowVisible(self.host) == 0
+            || IsIconic(self.host) != 0
+            || GetForegroundWindow() != self.host
+        {
+            return;
+        }
+        if should_defer_qq_pulse(
+            primary_mouse_down(),
+            self.resizing,
+            self.client_drag.is_some(),
+            self.modal_open,
+        ) {
+            if self.qq_pulse_retries < QQ_PULSE_MAX_RETRIES {
+                self.qq_pulse_retries += 1;
+                SetTimer(self.host, QQ_PULSE_TIMER, QQ_PULSE_RETRY_MS, None);
+            }
+            return;
+        }
+        let Some(i) = self.active_index() else {
+            self.qq_pulse_retries = 0;
+            return;
+        };
+        if !self.clients[i].qq_tsf_dirty() {
+            self.qq_pulse_retries = 0;
+            return;
+        }
+        self.in_qq_pulse = true;
+        self.control_guard = Some(Instant::now());
+        let outcome = self.clients[i].pulse_qq_top_level_activation(self.host, &mut self.taskbar_badge);
+        self.in_qq_pulse = false;
+        match outcome {
+            client::QqPulseOutcome::Busy => {
+                if self.qq_pulse_retries < QQ_PULSE_MAX_RETRIES {
+                    self.qq_pulse_retries += 1;
+                    SetTimer(self.host, QQ_PULSE_TIMER, QQ_PULSE_RETRY_MS, None);
+                }
+            }
+            client::QqPulseOutcome::Pulsed => {
+                self.qq_pulse_retries = 0;
+                self.sync_rail_overlay();
+            }
+            client::QqPulseOutcome::NotNeeded | client::QqPulseOutcome::Skipped => {
+                self.qq_pulse_retries = 0;
+            }
+        }
     }
 
     unsafe fn save(&mut self) {
@@ -1575,11 +1662,15 @@ impl App {
                     && GetForegroundWindow() == self.host
                 {
                     self.clients[i].activate();
+                    let need_pulse = self.clients[i].qq_tsf_dirty();
                     let c = &mut self.clients[i];
                     if (c.account.is_none() && c.avatar_probe_at.is_none())
                         || (c.badge_mode == desktop::BadgeMode::Account && c.account_avatar.is_none())
                     {
                         c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                    if need_pulse {
+                        self.schedule_qq_tsf_pulse();
                     }
                 }
             }
@@ -1929,7 +2020,8 @@ impl App {
                                 return true;
                             }
                             self.wechat_self_hide_at = Some((cid, Instant::now()));
-                            ShowWindowAsync(hwnd, SW_SHOWNA);
+                            // 投递 SW_SHOW 使 Qt 收到真实 WM_SHOWWINDOW(TRUE) 唤醒，防止后续重开假死。
+                            ShowWindowAsync(hwnd, SW_SHOW);
                             self.control_guard = Some(Instant::now());
                             PostMessageW(self.host, WM_CLOSE, 0, 0);
                             return true;
@@ -2097,6 +2189,7 @@ impl App {
             {
                 c.avatar_probe_at = Some(Instant::now() + Duration::from_millis(100));
             }
+            self.schedule_qq_tsf_pulse();
             self.schedule_fit_retry(true);
         }
     }
@@ -2946,6 +3039,7 @@ impl App {
         badge::set_paused(false);
         if let Some(c) = self.clients.iter().find(|c| c.hwnd == drag.hwnd) {
             c.fit_child();
+            c.force_sync_screen_pos();
         }
         self.sync_client_positions();
         self.save_window_rect();
@@ -3291,6 +3385,7 @@ impl App {
             if let Some(idx) = self.active_index() {
                 if self.clients[idx].embedded.is_some() && !self.clients[idx].hidden_by_close() {
                     self.clients[idx].activate();
+                    self.schedule_qq_tsf_pulse();
                     self.update_badges();
                     return;
                 }
@@ -4150,6 +4245,9 @@ impl App {
             notify::PULSE_STATE => {
                 return Some(self.pulse.state_bits() | ((self.total_unread() as isize) << 8));
             }
+            WM_TIMER if wp == QQ_PULSE_TIMER => self.run_qq_tsf_pulse(),
+            QQ_TSF_PULSE => self.run_qq_tsf_pulse(),
+            WM_ACTIVATE if self.in_qq_pulse => return Some(0),
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
                 self.hover_card.hide();
                 self.deactivate_all();
@@ -4163,10 +4261,12 @@ impl App {
                     self.layout_inner(false);
                 }
                 if self.focus_current_client(true) {
+                    self.schedule_qq_tsf_pulse();
                     return Some(0);
                 }
                 return None;
             }
+            WM_SETFOCUS if self.in_qq_pulse => return Some(0),
             WM_SETFOCUS => {
                 if self.focus_current_client(false) {
                     return Some(0);
@@ -4236,6 +4336,7 @@ impl App {
                 self.sync_surfaces_for_restore();
                 return None;
             }
+            CLIENT_EVENT if self.in_qq_pulse => return Some(0),
             CLIENT_EVENT => self.client_event(wp as u32, lp as HWND),
             WM_ENTERSIZEMOVE => {
                 self.resizing = true;
@@ -4263,6 +4364,7 @@ impl App {
                     self.save_window_rect();
                     if (restored || GetFocus() == w) && (GetActiveWindow() == w || GetFocus() == w) {
                         self.focus_current_client(true);
+                        self.schedule_qq_tsf_pulse();
                     }
                 }
             }
@@ -4305,6 +4407,9 @@ impl App {
                 badge::set_paused(false);
                 self.save_window_rect();
                 self.layout_inner(false);
+                if let Some(c) = self.current() {
+                    c.force_sync_screen_pos();
+                }
             }
             RESIZE => {
                 self.layout_inner(false);
@@ -5144,6 +5249,7 @@ unsafe fn run_pending_modal(host: HWND) {
                     app.queue_modal(next_modal);
                 } else if GetActiveWindow() == host || GetFocus() == host {
                     app.focus_current_client(true);
+                    app.schedule_qq_tsf_pulse();
                 }
             }
         }
@@ -5545,6 +5651,10 @@ unsafe fn initial_bounds(settings: &Settings, dpi: i32) -> (i32, i32, i32, i32) 
 
 unsafe fn run() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    let _ = windows::Win32::System::Com::CoInitializeEx(
+        None,
+        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+    );
     let startup_args = updater::parse_startup_args(std::env::args());
     if let Some(old_pid) = startup_args.updated_from {
         if let Ok(exe) = std::env::current_exe() {
@@ -5604,8 +5714,8 @@ unsafe fn run() {
         alert(null_mut(), "窗口创建失败。");
         return;
     }
-    // 宿主外壳自身不绑定输入法上下文，防止切换焦点时候选框漂移到 (0, 0)。
-    windows_sys::Win32::UI::Input::Ime::ImmAssociateContext(host, null_mut());
+    // 宿主外壳自身不绑定输入法上下文（IMM32 + TSF），防止切换焦点时候选框漂移到 (0, 0)。
+    client::disable_window_ime_tsf(host);
     // 立即触发布局与非客户区框架重算，使无标题栏 WM_NCCALCSIZE 生效。
     SetWindowPos(
         host,
@@ -6178,4 +6288,13 @@ fn esc_guard_decision_rules() {
     assert!(!should_intercept_esc(
         esc, true, false, false, true, false, false, true, true
     ));
+}
+
+#[test]
+fn qq_pulse_defer_rules() {
+    assert!(!should_defer_qq_pulse(false, false, false, false));
+    assert!(should_defer_qq_pulse(true, false, false, false));
+    assert!(should_defer_qq_pulse(false, true, false, false));
+    assert!(should_defer_qq_pulse(false, false, true, false));
+    assert!(should_defer_qq_pulse(false, false, false, true));
 }

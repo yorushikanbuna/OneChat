@@ -185,10 +185,6 @@ impl AccountProfile {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -200,7 +196,7 @@ pub struct Settings {
     pub notes: BTreeMap<String, String>,
     pub profiles: BTreeMap<String, AccountProfile>,
     pub auto_attach_authorized: Option<bool>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_check_update: bool,
 }
 
@@ -215,7 +211,8 @@ impl Default for Settings {
             notes: BTreeMap::new(),
             profiles: BTreeMap::new(),
             auto_attach_authorized: None,
-            auto_check_update: true,
+            // 私有分支默认关闭上游自动更新检查，避免静默提示覆盖闭源上游版本。
+            auto_check_update: false,
         }
     }
 }
@@ -224,8 +221,44 @@ fn is_account_key(key: &str) -> bool {
     key.starts_with("wechat:account:") || key.starts_with("qq:account:")
 }
 
-fn file() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_extension("json"))
+fn resolve_config_paths(appdata: Option<&std::path::Path>, exe: &std::path::Path) -> (PathBuf, Option<PathBuf>) {
+    let legacy = exe.with_extension("json");
+    let primary = appdata
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|d| d.join("FocusWindow").join("FocusWindow.json"))
+        .unwrap_or_else(|| legacy.clone());
+    let migrate_from = (primary != legacy).then_some(legacy);
+    (primary, migrate_from)
+}
+
+fn migrate_legacy_config_if_needed(primary: &std::path::Path, legacy: Option<&std::path::Path>) {
+    let Some(legacy_path) = legacy else {
+        return;
+    };
+    if primary.exists() || !legacy_path.is_file() {
+        return;
+    }
+    let Some(parent) = primary.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let Ok(bytes) = fs::read(legacy_path) else {
+        return;
+    };
+    let tmp = primary.with_extension("json.mig.tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, primary).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn config_paths() -> io::Result<(PathBuf, Option<PathBuf>)> {
+    let exe = std::env::current_exe()?;
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
+    Ok(resolve_config_paths(appdata.as_deref(), &exe))
 }
 
 impl Settings {
@@ -233,14 +266,19 @@ impl Settings {
         self.auto_attach_authorized != Some(false)
     }
     pub fn load() -> io::Result<Self> {
-        match fs::read(file()?) {
+        let (primary, legacy) = config_paths()?;
+        migrate_legacy_config_if_needed(&primary, legacy.as_deref());
+        match fs::read(&primary) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err),
         }
     }
     pub fn save(&self) -> io::Result<()> {
-        let path = file()?;
+        let (path, _) = config_paths()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let temp = path.with_extension("json.tmp");
         fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
         fs::rename(temp, path)
@@ -949,16 +987,54 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
     }"#;
     let parsed: Settings = serde_json::from_str(raw).unwrap();
     assert!(parsed.collapsed);
-    assert!(parsed.auto_check_update);
-    assert!(Settings::default().auto_check_update);
+    assert!(!parsed.auto_check_update);
+    assert!(!Settings::default().auto_check_update);
     assert_eq!(parsed.window, Some([100, 80, 1260, 850]));
     assert!(!matches!(parsed.theme, LIGHT | DARK));
     assert_eq!(
         parsed.notes.get("wechat:account:Legacy").map(String::as_str),
         Some("这是一个超过十六个字符的旧版超长备注名称")
     );
+    let enabled: Settings = serde_json::from_str(r#"{"auto_check_update": true}"#).unwrap();
+    assert!(enabled.auto_check_update);
     let disabled: Settings = serde_json::from_str(r#"{"auto_check_update": false}"#).unwrap();
     assert!(!disabled.auto_check_update);
+}
+
+#[test]
+fn config_appdata_migration_preserves_legacy_and_no_overwrite() {
+    let base = std::env::temp_dir().join(format!(
+        "focuswindow_cfg_mig_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let appdata = base.join("appdata");
+    let exe = base.join("bin").join("FocusWindow.exe");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    let (primary, legacy) = resolve_config_paths(Some(&appdata), &exe);
+    assert_eq!(primary, appdata.join("FocusWindow").join("FocusWindow.json"));
+    assert_eq!(legacy, Some(base.join("bin").join("FocusWindow.json")));
+
+    let legacy_path = legacy.unwrap();
+    let legacy_json = br#"{"theme":206}"#;
+    fs::write(&legacy_path, legacy_json).unwrap();
+    migrate_legacy_config_if_needed(&primary, Some(&legacy_path));
+    assert_eq!(fs::read(&primary).unwrap(), legacy_json);
+    assert_eq!(fs::read(&legacy_path).unwrap(), legacy_json);
+
+    // 新路径已存在时绝不覆盖
+    let new_json = br#"{"theme":205}"#;
+    fs::write(&primary, new_json).unwrap();
+    fs::write(&legacy_path, br#"{"theme":204}"#).unwrap();
+    migrate_legacy_config_if_needed(&primary, Some(&legacy_path));
+    assert_eq!(fs::read(&primary).unwrap(), new_json);
+
+    // APPDATA 缺省时退回 EXE 同目录
+    let (fb_primary, fb_legacy) = resolve_config_paths(None, &exe);
+    assert_eq!(fb_primary, legacy_path);
+    assert_eq!(fb_legacy, None);
+
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
