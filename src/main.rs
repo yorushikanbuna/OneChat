@@ -49,6 +49,9 @@ const QQ_PULSE_RETRY_MS: u32 = 25;
 const QQ_PULSE_MAX_RETRIES: u8 = 40;
 const QQ_CURTAIN_TIMER: usize = 17;
 const QQ_CURTAIN_HOLD_MS: u32 = 110;
+const RAIL_REVEAL_TIMER: usize = 18;
+const RAIL_REVEAL_DELAY_MS: u32 = 190;
+const QQ_REVEAL_PULSE_DEFER_MS: u64 = 260;
 static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
 const SCAN_TIMER: usize = 1;
 const BADGE_TIMER: usize = 2;
@@ -314,8 +317,9 @@ fn should_defer_qq_pulse(
     resizing: bool,
     client_dragging: bool,
     modal_open: bool,
+    reveal_animating: bool,
 ) -> bool {
-    primary_mouse_down || resizing || client_dragging || modal_open
+    primary_mouse_down || resizing || client_dragging || modal_open || reveal_animating
 }
 
 fn should_retry_qq_pulse(
@@ -454,6 +458,7 @@ struct App {
     in_qq_pulse: bool,
     qq_pulse_retries: u8,
     qq_curtain: Option<client::ScreenCurtain>,
+    host_reveal_at: Option<Instant>,
     tray_popup: ui::TrayUnreadPopup,
     tile_scales: HashMap<u64, f32>,
     text_alpha: f32,
@@ -564,6 +569,7 @@ impl App {
             in_qq_pulse: false,
             qq_pulse_retries: 0,
             qq_curtain: None,
+            host_reveal_at: None,
             tray_popup: ui::TrayUnreadPopup::new(),
             tile_scales: HashMap::new(),
             text_alpha: 1.0,
@@ -1246,6 +1252,10 @@ impl App {
     }
 
     unsafe fn sync_rail_overlay(&mut self) {
+        if self.is_host_reveal_animating(RAIL_REVEAL_DELAY_MS as u64) {
+            self.rail_overlay.hide();
+            return;
+        }
         let vis = self.visible_indices();
         let visible_items: Vec<ui::ItemView> = vis
             .iter()
@@ -1415,6 +1425,26 @@ impl App {
         }
     }
 
+    unsafe fn is_host_reveal_animating(&self, window_ms: u64) -> bool {
+        !ui::reduced_motion()
+            && self
+                .host_reveal_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(window_ms))
+    }
+
+    unsafe fn mark_host_reveal(&mut self) {
+        if !ui::reduced_motion() {
+            self.host_reveal_at = Some(Instant::now());
+            self.rail_overlay.hide();
+            SetTimer(self.host, RAIL_REVEAL_TIMER, RAIL_REVEAL_DELAY_MS, None);
+        }
+    }
+
+    unsafe fn clear_host_reveal(&mut self) {
+        self.host_reveal_at = None;
+        KillTimer(self.host, RAIL_REVEAL_TIMER);
+    }
+
     unsafe fn clear_qq_curtain(&mut self) {
         KillTimer(self.host, QQ_CURTAIN_TIMER);
         self.qq_curtain = None;
@@ -1443,6 +1473,7 @@ impl App {
             self.resizing,
             self.client_drag.is_some(),
             self.modal_open,
+            self.is_host_reveal_animating(QQ_REVEAL_PULSE_DEFER_MS),
         );
         if !host_fg || parked || defer {
             if should_retry_qq_pulse(
@@ -3435,6 +3466,10 @@ impl App {
             }
         }
         let has_blocked_hidden = self.has_blocked_hidden_client();
+        let was_hidden_or_iconic = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
+        if was_hidden_or_iconic && !has_blocked_hidden {
+            self.sync_surfaces_for_restore();
+        }
         if has_blocked_hidden {
             SetWindowPos(
                 self.host,
@@ -3456,6 +3491,9 @@ impl App {
             );
             SetForegroundWindow(self.host);
         }
+        if was_hidden_or_iconic {
+            self.mark_host_reveal();
+        }
         self.layout();
         self.flush_pending_close_toast();
         if !has_blocked_hidden {
@@ -3475,6 +3513,7 @@ impl App {
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
+        self.clear_host_reveal();
         self.clear_qq_curtain();
         self.native_tray.restore_all();
         let mut ok = true;
@@ -4331,6 +4370,10 @@ impl App {
             }
             WM_TIMER if wp == QQ_PULSE_TIMER => self.run_qq_tsf_pulse(),
             WM_TIMER if wp == QQ_CURTAIN_TIMER => self.clear_qq_curtain(),
+            WM_TIMER if wp == RAIL_REVEAL_TIMER => {
+                KillTimer(w, RAIL_REVEAL_TIMER);
+                self.sync_rail_overlay();
+            }
             QQ_TSF_PULSE => self.run_qq_tsf_pulse(),
             WM_ACTIVATE if self.in_qq_pulse => return Some(0),
             WM_ACTIVATE if wp as u16 == WA_INACTIVE as u16 => {
@@ -4423,6 +4466,7 @@ impl App {
             WM_SYSCOMMAND if (wp & 0xfff0) == SC_RESTORE as usize && IsIconic(w) != 0 => {
                 KillTimer(w, PARK_TIMER);
                 self.sync_surfaces_for_restore();
+                self.mark_host_reveal();
                 return None;
             }
             CLIENT_EVENT if self.in_qq_pulse => return Some(0),
@@ -4434,6 +4478,7 @@ impl App {
                 KillTimer(w, FIT_TIMER);
             }
             WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
+                self.clear_host_reveal();
                 self.clear_qq_curtain();
                 KillTimer(w, FAST_BADGE_TIMER);
                 self.clear_toast();
@@ -4471,6 +4516,7 @@ impl App {
                 return None;
             }
             WM_SHOWWINDOW if wp == 0 => {
+                self.clear_host_reveal();
                 self.clear_qq_curtain();
                 KillTimer(w, FIT_TIMER);
                 KillTimer(w, FAST_BADGE_TIMER);
@@ -4532,6 +4578,7 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE => {
+                self.clear_host_reveal();
                 self.clear_qq_curtain();
                 KillTimer(w, FAST_BADGE_TIMER);
                 KillTimer(w, FIT_TIMER);
@@ -6412,11 +6459,12 @@ fn esc_guard_decision_rules() {
 
 #[test]
 fn qq_pulse_defer_rules() {
-    assert!(!should_defer_qq_pulse(false, false, false, false));
-    assert!(should_defer_qq_pulse(true, false, false, false));
-    assert!(should_defer_qq_pulse(false, true, false, false));
-    assert!(should_defer_qq_pulse(false, false, true, false));
-    assert!(should_defer_qq_pulse(false, false, false, true));
+    assert!(!should_defer_qq_pulse(false, false, false, false, false));
+    assert!(should_defer_qq_pulse(true, false, false, false, false));
+    assert!(should_defer_qq_pulse(false, true, false, false, false));
+    assert!(should_defer_qq_pulse(false, false, true, false, false));
+    assert!(should_defer_qq_pulse(false, false, false, true, false));
+    assert!(should_defer_qq_pulse(false, false, false, false, true));
 }
 
 #[test]

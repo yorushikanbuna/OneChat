@@ -302,7 +302,7 @@ pub unsafe fn show_confirm(
 }
 
 // =========================================================================
-// 2. 432 DIP 设置弹窗（对齐 orbit.html#settings，排除重置示例与模拟发送）
+// 2. 432 DIP 设置弹窗
 // =========================================================================
 struct SettingsState<'a> {
     snap: SettingsSnap,
@@ -903,7 +903,7 @@ unsafe fn sync_dialog_size(w: HWND, width_dip: i32, height_dip: i32) {
 }
 
 // =========================================================================
-// 3. 400 DIP 窗口管理弹窗（对齐 orbit.html#manage，含 PID、实时刷新与批量防重入）
+// 3. 400 DIP 窗口管理弹窗（含 PID、实时刷新与批量防重入）
 // =========================================================================
 struct ManageState<'a> {
     dark: bool,
@@ -1334,7 +1334,7 @@ pub unsafe fn show_manage(
 }
 
 // =========================================================================
-// 4. 400 DIP 添加账号与具体候选窗口选择弹窗（对齐 orbit.html#add）
+// 4. 400 DIP 添加账号与具体候选窗口选择弹窗
 // =========================================================================
 struct AddState<'a> {
     dark: bool,
@@ -1768,7 +1768,7 @@ pub unsafe fn show_add(
 }
 
 // =========================================================================
-// 5. 400 DIP 快捷键说明弹窗（对齐 orbit.html#keys）
+// 5. 400 DIP 快捷键说明弹窗
 // =========================================================================
 struct ShortcutsState {
     dark: bool,
@@ -1781,9 +1781,9 @@ struct ShortcutsState {
 fn shortcuts_hit(dx: f32, dy: f32) -> i32 {
     if (352.0..=384.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
         1
-    } else if (188.0..=278.0).contains(&dx) && (418.0..=456.0).contains(&dy) {
+    } else if (188.0..=278.0).contains(&dx) && (379.0..=417.0).contains(&dy) {
         2
-    } else if (288.0..=376.0).contains(&dx) && (418.0..=456.0).contains(&dy) {
+    } else if (288.0..=376.0).contains(&dx) && (379.0..=417.0).contains(&dy) {
         3
     } else {
         0
@@ -1819,7 +1819,6 @@ unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
     let keys = [
         ("只看未读 / 显示全部", "Alt + U"),
         ("下一个未读", "Alt + ↓"),
-        ("收展侧栏", "Alt + B"),
         ("打开账号菜单", "Shift + F10"),
         ("修改备注与标识", "F2"),
         ("移动账号顺序", "Ctrl + ↑ / ↓"),
@@ -1837,10 +1836,10 @@ unsafe fn paint_shortcuts(w: HWND, dc: HDC, st: &mut ShortcutsState) {
         st.canvas.fill([24.0, y + 38.0, cw - 48.0, 1.0], 0.0, p.divider);
     }
 
-    st.canvas.fill([188.0, 418.0, 90.0, 38.0], 19.0, if st.hover == 2 { p.hover } else { p.muted });
-    st.canvas.text("返回设置", [188.0, 418.0, 90.0, 38.0], F_BTN, p.ink);
-    st.canvas.fill([288.0, 418.0, 88.0, 38.0], 19.0, if st.hover == 3 { p.indicator } else { p.accent });
-    st.canvas.text("完成", [288.0, 418.0, 88.0, 38.0], F_BTN, p.on_accent);
+    st.canvas.fill([188.0, 379.0, 90.0, 38.0], 19.0, if st.hover == 2 { p.hover } else { p.muted });
+    st.canvas.text("返回设置", [188.0, 379.0, 90.0, 38.0], F_BTN, p.ink);
+    st.canvas.fill([288.0, 379.0, 88.0, 38.0], 19.0, if st.hover == 3 { p.indicator } else { p.accent });
+    st.canvas.text("完成", [288.0, 379.0, 88.0, 38.0], F_BTN, p.on_accent);
     st.canvas.finish(w);
 }
 
@@ -1922,7 +1921,7 @@ pub unsafe fn show_shortcuts(host: HWND, dark: bool) -> bool {
     };
     RegisterClassW(&wc);
     let dpi = GetDpiForWindow(host).max(96) as i32;
-    let (dw, dh) = (scale(400, dpi), scale(476, dpi));
+    let (dw, dh) = (scale(400, dpi), scale(437, dpi));
     let mut hr = RECT::default();
     GetWindowRect(host, &mut hr);
     let (x, y) = clamp_to_monitor(

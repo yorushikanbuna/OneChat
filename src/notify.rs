@@ -141,8 +141,8 @@ impl Drop for Pulse {
     }
 }
 
-// 1:1 复刻 Kettu 的任务栏数字角标算法（#FF3B30 红圆 + 白色矢量抗锯齿数字，1..9 / 9+），
-// 通过 Windows 标准 ITaskbarList3::SetOverlayIcon 叠加显示，与 Kettu 在本机任务栏位置和观感一致。
+// 任务栏未读数字角标渲染（#FF3B30 红圆 + 白色矢量抗锯齿数字，1..9 / 9+），
+// 通过 Windows 标准 ITaskbarList3::SetOverlayIcon 叠加显示在宿主任务栏按钮右下角。
 pub fn badge_label(count: u32) -> Option<String> {
     if count == 0 {
         None

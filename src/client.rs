@@ -2140,13 +2140,14 @@ impl Client {
             e.last_screen_pos.set(None);
             if self.kind == Kind::Qq {
                 e.qq_tsf_dirty.set(true);
+            } else {
+                RedrawWindow(
+                    self.hwnd,
+                    null(),
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                );
             }
-            RedrawWindow(
-                self.hwnd,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN,
-            );
             return SurfaceSync::Restored;
         }
         let mut r = RECT::default();

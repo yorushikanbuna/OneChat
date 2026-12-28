@@ -1700,7 +1700,7 @@ unsafe fn render_and_control_checks(host: HWND, active: HWND) {
 }
 
 fn frame_output_dir() -> Option<PathBuf> {
-    let val = std::env::var_os("MOW_TEST_FRAMES")?;
+    let val = std::env::var_os("ONECHAT_TEST_FRAMES")?;
     let s = val.to_string_lossy();
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed == "0" {
@@ -1907,7 +1907,7 @@ unsafe fn notification_routes(host: HWND, first: HWND, second: HWND) {
         GetWindowTextLengthW(host) <= 16 && total_unread() == 0
     });
     stopped();
-    println!("PASS: tray-only pulse, Kettu-style total unread taskbar badge, child deactivation sync, native activation priority");
+    println!("PASS: tray-only pulse, OneChat total unread taskbar badge, child deactivation sync, native activation priority");
 }
 
 fn write_auto_attach_disabled(exe: &Path) {
@@ -8133,7 +8133,7 @@ fn dcomp_disable_env_keeps_dcrendertarget_and_printclient_consistent() {
         };
         let mut env_block: Vec<u16> = Vec::new();
         for (k, v) in std::env::vars_os() {
-            if k.eq_ignore_ascii_case("MOW_DISABLE_DCOMP") {
+            if k.eq_ignore_ascii_case("ONECHAT_DISABLE_DCOMP") {
                 continue;
             }
             env_block.extend(utf(&format!(
@@ -8142,7 +8142,7 @@ fn dcomp_disable_env_keeps_dcrendertarget_and_printclient_consistent() {
                 v.to_string_lossy()
             )));
         }
-        env_block.extend(utf("MOW_DISABLE_DCOMP=1"));
+        env_block.extend(utf("ONECHAT_DISABLE_DCOMP=1"));
         env_block.push(0);
         let mut pi = PROCESS_INFORMATION::default();
         let mut cmd = utf(&format!("\"{}\"", exe.display()));
@@ -8176,7 +8176,7 @@ fn dcomp_disable_env_keeps_dcrendertarget_and_printclient_consistent() {
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
         let _ = fs::remove_file(exe.with_extension("json"));
-        println!("PASS: MOW_DISABLE_DCOMP=1 falls back to DCRenderTarget with matching WM_PRINTCLIENT");
+        println!("PASS: ONECHAT_DISABLE_DCOMP=1 falls back to DCRenderTarget with matching WM_PRINTCLIENT");
     });
 }
 

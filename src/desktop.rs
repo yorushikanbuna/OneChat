@@ -193,7 +193,6 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct Settings {
     pub theme: usize,
-    pub collapsed: bool,
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
     pub order: Vec<(String, String)>,
@@ -210,7 +209,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: 0,
-            collapsed: false,
             window: None,
             maximized: false,
             order: Vec::new(),
@@ -218,7 +216,7 @@ impl Default for Settings {
             profiles: BTreeMap::new(),
             auto_attach_authorized: None,
             hide_client_tray: true,
-            // 私有分支默认关闭上游自动更新检查，避免静默提示覆盖闭源上游版本。
+            // 私有分支默认关闭自动更新检查。
             auto_check_update: false,
         }
     }
@@ -233,20 +231,13 @@ fn resolve_config_paths(
     exe: &std::path::Path,
 ) -> (PathBuf, Vec<PathBuf>) {
     let exe_json = exe.with_extension("json");
-    let old_portable = exe.with_file_name("FocusWindow.json");
     let appdata_dir = appdata.filter(|p| !p.as_os_str().is_empty());
     let primary = appdata_dir
         .map(|d| d.join("OneChat").join("OneChat.json"))
         .unwrap_or_else(|| exe_json.clone());
     let mut candidates = Vec::new();
-    if let Some(d) = appdata_dir {
-        candidates.push(d.join("FocusWindow").join("FocusWindow.json"));
-    }
     if exe_json != primary {
         candidates.push(exe_json);
-    }
-    if old_portable != primary && !candidates.contains(&old_portable) {
-        candidates.push(old_portable);
     }
     (primary, candidates)
 }
@@ -1006,7 +997,6 @@ fn legacy_settings_json_preserves_long_notes_and_falls_back_unknown_theme() {
         "notes": {"wechat:account:Legacy": "这是一个超过十六个字符的旧版超长备注名称"}
     }"#;
     let parsed: Settings = serde_json::from_str(raw).unwrap();
-    assert!(parsed.collapsed);
     assert!(!parsed.auto_check_update);
     assert!(!Settings::default().auto_check_update);
     assert_eq!(parsed.window, Some([100, 80, 1260, 850]));
@@ -1032,41 +1022,28 @@ fn config_appdata_migration_preserves_legacy_and_no_overwrite() {
     let exe = base.join("bin").join("OneChat.exe");
     fs::create_dir_all(exe.parent().unwrap()).unwrap();
     let (primary, candidates) = resolve_config_paths(Some(&appdata), &exe);
-    let old_appdata = appdata.join("FocusWindow").join("FocusWindow.json");
     let exe_json = base.join("bin").join("OneChat.json");
-    let old_portable = base.join("bin").join("FocusWindow.json");
     assert_eq!(primary, appdata.join("OneChat").join("OneChat.json"));
-    assert_eq!(candidates, vec![old_appdata.clone(), exe_json.clone(), old_portable.clone()]);
+    assert_eq!(candidates, vec![exe_json.clone()]);
 
-    // 1) 优先从旧版 %APPDATA%\FocusWindow\FocusWindow.json 迁移，且保留原文件。
-    fs::create_dir_all(old_appdata.parent().unwrap()).unwrap();
-    let old_appdata_json = br#"{"theme":206}"#;
-    let portable_json = br#"{"theme":204}"#;
-    fs::write(&old_appdata, old_appdata_json).unwrap();
-    fs::write(&old_portable, portable_json).unwrap();
+    // 1) 存在便携目录 OneChat.json 时单向迁移至 %APPDATA%\OneChat\OneChat.json，且保留原文件。
+    let portable_json = br#"{"theme":206}"#;
+    fs::write(&exe_json, portable_json).unwrap();
     migrate_legacy_config_if_needed(&primary, &candidates);
-    assert_eq!(fs::read(&primary).unwrap(), old_appdata_json);
-    assert_eq!(fs::read(&old_appdata).unwrap(), old_appdata_json);
-    assert_eq!(fs::read(&old_portable).unwrap(), portable_json);
+    assert_eq!(fs::read(&primary).unwrap(), portable_json);
+    assert_eq!(fs::read(&exe_json).unwrap(), portable_json);
 
     // 2) 新路径已存在时绝不覆盖。
     let new_json = br#"{"theme":205}"#;
     fs::write(&primary, new_json).unwrap();
-    fs::write(&old_appdata, br#"{"theme":204}"#).unwrap();
+    fs::write(&exe_json, br#"{"theme":204}"#).unwrap();
     migrate_legacy_config_if_needed(&primary, &candidates);
     assert_eq!(fs::read(&primary).unwrap(), new_json);
 
-    // 3) 无旧 AppData 时从便携目录 FocusWindow.json 迁移，且保留原文件。
-    let _ = fs::remove_file(&primary);
-    let _ = fs::remove_file(&old_appdata);
-    migrate_legacy_config_if_needed(&primary, &candidates);
-    assert_eq!(fs::read(&primary).unwrap(), portable_json);
-    assert_eq!(fs::read(&old_portable).unwrap(), portable_json);
-
-    // 4) APPDATA 缺省时退回 EXE 同目录，候选仅包含旧便携 FocusWindow.json。
+    // 3) APPDATA 缺省时退回 EXE 同目录，候选为空。
     let (fb_primary, fb_candidates) = resolve_config_paths(None, &exe);
     assert_eq!(fb_primary, exe_json);
-    assert_eq!(fb_candidates, vec![old_portable]);
+    assert!(fb_candidates.is_empty());
 
     let _ = fs::remove_dir_all(&base);
 }
