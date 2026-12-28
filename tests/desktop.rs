@@ -9256,6 +9256,34 @@ fn native_dock_wecom_and_header_logo_add_layout() {
                 && IsWindowVisible(q) == 0
                 && rect(wx).right <= vx
         });
+        let is_below = |above: HWND, target: HWND| -> bool {
+            let mut cur = GetWindow(above, GW_HWNDNEXT);
+            for _ in 0..16 {
+                if cur.is_null() {
+                    return false;
+                }
+                if cur == target {
+                    return true;
+                }
+                cur = GetWindow(cur, GW_HWNDNEXT);
+            }
+            false
+        };
+        let mut seam = null_mut();
+        wait_for("seam backing visible below host and active client", || {
+            seam = FindWindowW(w!("OneChat.Seam"), null());
+            if seam.is_null() || IsWindowVisible(seam) == 0 {
+                return false;
+            }
+            let hr_s = rect(host);
+            let sr = rect(seam);
+            sr.left == hr_s.left
+                && sr.right == hr_s.right
+                && sr.top <= hr_s.bottom
+                && sr.bottom >= hr_s.bottom + px(12)
+                && is_below(host, seam)
+                && is_below(wc, seam)
+        });
 
         // 1) 拖动 40 DIP 顶栏：企微实时同步跟随。
         let hr = rect(host);
@@ -9383,6 +9411,7 @@ fn native_dock_wecom_and_header_logo_add_layout() {
                     IsWindowVisible(target),
                     IsIconic(target)
                 );
+                assert_eq!(IsWindowVisible(seam), 0, "seam backing must hide while minimized");
                 ShowWindowAsync(host, SW_RESTORE);
                 SetForegroundWindow(host);
                 wait_for(&format!("restoring host (round {round}) un-minimizes {name} below 40 DIP bar"), || {
@@ -9390,6 +9419,9 @@ fn native_dock_wecom_and_header_logo_add_layout() {
                         && IsIconic(target) == 0
                         && IsWindowVisible(target) != 0
                         && aligned_below(host, target)
+                        && IsWindowVisible(seam) != 0
+                        && is_below(host, seam)
+                        && is_below(target, seam)
                 });
             }
         }
@@ -9425,6 +9457,7 @@ fn native_dock_wecom_and_header_logo_add_layout() {
                 && IsWindowVisible(wc) != 0
                 && IsWindowVisible(q) != 0
                 && rect(wx).right > vx
+                && IsWindowVisible(seam) == 0
         });
 
         // 重新接入后直接退出，验证三端均无损恢复可见并回到原位置。
@@ -9434,6 +9467,7 @@ fn native_dock_wecom_and_header_logo_add_layout() {
         });
         send(host, WM_COMMAND, 202, 0);
         assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        assert_eq!(IsWindow(seam), 0, "seam backing must be destroyed on exit");
         wait_for("wecom and qq restored visible to original rect", || {
             IsWindowVisible(wc) != 0
                 && IsWindowVisible(q) != 0

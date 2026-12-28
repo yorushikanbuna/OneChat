@@ -1,7 +1,9 @@
 use super::*;
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail,
-    DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PW_CLIENTONLY};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -17,6 +19,188 @@ const QQ_WAKE_COOLDOWN_MS: u64 = 600;
 const PREVIEW_MAX_W: i32 = 640;
 const PREVIEW_MAX_H: i32 = 480;
 const PW_RENDERFULLCONTENT_FLAG: u32 = 2;
+const SEAM_OVERLAP_TOP_DIP: i32 = 10;
+const SEAM_BELOW_DIP: i32 = 12;
+
+fn rgb_to_colorref(rgb: u32) -> u32 {
+    ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
+}
+
+pub(super) fn seam_rect_for_stage(
+    stage: RECT,
+    header_px: i32,
+    dpi: i32,
+    host_rounded: bool,
+) -> RECT {
+    let overlap_top = if host_rounded {
+        ui::scale(SEAM_OVERLAP_TOP_DIP, dpi).min(header_px / 2)
+    } else {
+        0
+    };
+    let below = ui::scale(SEAM_BELOW_DIP, dpi);
+    RECT {
+        left: stage.left,
+        top: stage.top + header_px - overlap_top,
+        right: stage.right,
+        bottom: stage.top + header_px + below,
+    }
+}
+
+unsafe fn lower_zorder_anchor(a: HWND, b: HWND) -> HWND {
+    let mut cur = GetWindow(b, GW_HWNDNEXT);
+    for _ in 0..8 {
+        if cur.is_null() {
+            break;
+        }
+        if cur == a {
+            return a;
+        }
+        cur = GetWindow(cur, GW_HWNDNEXT);
+    }
+    b
+}
+
+unsafe extern "system" fn seam_proc(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        WM_NCHITTEST => HTTRANSPARENT as isize,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(w, &mut ps);
+            if !dc.is_null() {
+                let color = GetWindowLongPtrW(w, GWLP_USERDATA) as u32;
+                let brush = CreateSolidBrush(color);
+                if !brush.is_null() {
+                    FillRect(dc, &ps.rcPaint, brush);
+                    DeleteObject(brush as _);
+                }
+            }
+            EndPaint(w, &ps);
+            0
+        }
+        _ => DefWindowProcW(w, m, wp, lp),
+    }
+}
+
+// 位于顶栏与聊天窗 Z 序正下方的固定主题色衬底，用来无缝填平三端接缝处圆角缺口且不拦截点击。
+pub(super) struct SeamBacking {
+    hwnd: HWND,
+    colorref: u32,
+}
+
+impl SeamBacking {
+    pub(super) unsafe fn new(rgb: u32) -> Self {
+        static REG: std::sync::Once = std::sync::Once::new();
+        let class = w!("OneChat.Seam");
+        let module = GetModuleHandleW(null());
+        REG.call_once(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(seam_proc),
+                hInstance: module,
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+        });
+        let colorref = rgb_to_colorref(rgb);
+        // 必须保持无 owner（hwndParent = null），否则 Windows 会强制把它压在宿主顶栏上方。
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            class,
+            null(),
+            WS_POPUP | WS_CLIPSIBLINGS,
+            0,
+            0,
+            1,
+            1,
+            null_mut(),
+            null_mut(),
+            module,
+            null(),
+        );
+        if !hwnd.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, colorref as isize);
+            let corner = DWMWCP_DONOTROUND;
+            let border = DWMWA_COLOR_NONE;
+            let disabled = 1i32;
+            let ncrp = DWMNCRP_DISABLED;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&corner as *const i32).cast(),
+                4,
+            );
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&border as *const u32).cast(),
+                4,
+            );
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&disabled as *const i32).cast(),
+                4,
+            );
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY as u32,
+                (&ncrp as *const i32).cast(),
+                4,
+            );
+        }
+        Self { hwnd, colorref }
+    }
+
+    pub(super) unsafe fn set_rgb(&mut self, rgb: u32) {
+        let colorref = rgb_to_colorref(rgb);
+        if self.colorref == colorref {
+            return;
+        }
+        self.colorref = colorref;
+        if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, colorref as isize);
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+
+    pub(super) unsafe fn hide(&self) {
+        if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 && IsWindowVisible(self.hwnd) != 0 {
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    pub(super) unsafe fn place(&self, insert_after: HWND, r: RECT) {
+        if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
+            return;
+        }
+        let mut cur = RECT::default();
+        if IsWindowVisible(self.hwnd) != 0
+            && GetWindowRect(self.hwnd, &mut cur) != 0
+            && rect_eq(cur, r)
+            && GetWindow(insert_after, GW_HWNDNEXT) == self.hwnd
+        {
+            return;
+        }
+        SetWindowPos(
+            self.hwnd,
+            insert_after,
+            r.left,
+            r.top,
+            (r.right - r.left).max(1),
+            (r.bottom - r.top).max(1),
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+        );
+    }
+
+    pub(super) unsafe fn destroy(&mut self) {
+        if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+            DestroyWindow(self.hwnd);
+        }
+        self.hwnd = null_mut();
+    }
+}
 
 pub(super) struct DockPreviewSnapshot {
     client_id: u64,
@@ -356,6 +540,40 @@ impl App {
         })
     }
 
+    pub(super) fn host_wants_rounded_corners(&self) -> bool {
+        !self.docked_bar_mode || !self.pseudo_maximized
+    }
+
+    pub(super) unsafe fn sync_seam_backing(&self) {
+        if !self.docked_bar_mode || IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0 {
+            self.seam.hide();
+            return;
+        }
+        let Some(i) = self.active_native_dock_index() else {
+            self.seam.hide();
+            return;
+        };
+        let c = &self.clients[i];
+        if !c.valid()
+            || c.native_dock.as_ref().is_none_or(|d| d.parked)
+            || IsWindowVisible(c.hwnd) == 0
+            || IsIconic(c.hwnd) != 0
+        {
+            self.seam.hide();
+            return;
+        }
+        let dpi = GetDpiForWindow(self.host).max(96) as i32;
+        let header_px = ui::scale(ui::HEADER_HEIGHT, dpi);
+        let r = seam_rect_for_stage(
+            self.stage_rect,
+            header_px,
+            dpi,
+            self.host_wants_rounded_corners(),
+        );
+        let anchor = lower_zorder_anchor(self.host, c.hwnd);
+        self.seam.place(anchor, r);
+    }
+
     pub(super) unsafe fn sync_host_geometry_mode(&mut self) {
         let want_bar = self.active_native_dock_index().is_some();
         let dpi = GetDpiForWindow(self.host).max(96) as i32;
@@ -393,7 +611,7 @@ impl App {
             }
             self.docked_bar_mode = true;
             self.push_stage_state();
-            desktop::set_host_corner_preference(self.host, false);
+            desktop::set_host_corner_preference(self.host, self.host_wants_rounded_corners());
             desktop::set_host_iconic_thumbnail(self.host, true);
 
             let bar = bar_rect_from_stage(self.stage_rect, header_px);
@@ -412,6 +630,7 @@ impl App {
             );
             self.syncing_from_native_dock = false;
         } else if self.docked_bar_mode && !want_bar {
+            self.seam.hide();
             self.park_all_native_docks();
             self.docked_bar_mode = false;
             let was_max = self.pseudo_maximized;
@@ -510,6 +729,7 @@ impl App {
             self.stage_rect = rest;
         }
         self.push_stage_state();
+        desktop::set_host_corner_preference(self.host, self.host_wants_rounded_corners());
         let bar = bar_rect_from_stage(self.stage_rect, header_px);
         self.syncing_from_native_dock = true;
         SetWindowPos(
@@ -562,6 +782,7 @@ impl App {
             let nx = pt.x - (rw as f32 * ratio).round() as i32;
             let ny = proposed.top;
             self.pseudo_maximized = false;
+            desktop::set_host_corner_preference(self.host, true);
             self.stage_rect = RECT {
                 left: nx,
                 top: ny,
@@ -614,6 +835,7 @@ impl App {
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
+        self.sync_seam_backing();
     }
 
     pub(super) unsafe fn handle_host_pos_changed(&mut self, wp_info: &WINDOWPOS) {
@@ -1119,6 +1341,7 @@ impl App {
     }
 
     pub(super) unsafe fn handle_host_minimized(&mut self) {
+        self.seam.hide();
         if let Some(idx) = self.active_native_dock_index() {
             if !self.clients[idx].parked() {
                 self.refresh_dock_preview_cache(idx);
@@ -1219,6 +1442,7 @@ impl App {
         d.last_target_rect = Some(target);
         if qq_self_hidden {
             // QQ 自行关闭到托盘后严禁裸 SetWindowPos/SW_SHOW，须先经托盘回调让 Electron 自行恢复。
+            self.seam.hide();
             self.dock_refit_retries = DOCK_REFIT_QQ_WAKE_RETRIES;
             self.dock_restoring_from_iconic = false;
             self.dock_pending_activate = activate && !self.modal_open;
@@ -1437,13 +1661,16 @@ impl App {
 
     pub(super) unsafe fn sync_native_dock_zorder(&self) {
         if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+            self.seam.hide();
             return;
         }
         let Some(i) = self.active_native_dock_index() else {
+            self.seam.hide();
             return;
         };
         let c = &self.clients[i];
         if !c.valid() || c.native_dock.as_ref().is_none_or(|d| d.parked) {
+            self.seam.hide();
             return;
         }
         let dock_hwnd = c.hwnd;
@@ -1451,12 +1678,13 @@ impl App {
         if self.modal_open {
             let scrim = ui::active_scrim_hwnd();
             if !scrim.is_null() && IsWindow(scrim) != 0 && IsWindowVisible(scrim) != 0 {
-                // Dialog > Scrim > chat > bar（bar 仅 40 DIP 高，位于 Scrim 下方不遮挡聊天窗）
+                // Dialog > Scrim > chat > bar > seam（seam 紧排在最下层两者之后）
                 SetWindowPos(dock_hwnd, scrim, 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
                 SetWindowPos(self.host, dock_hwnd, 0, 0, 0, 0, flags);
             } else {
                 SetWindowPos(dock_hwnd, self.host, 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
             }
+            self.sync_seam_backing();
             return;
         }
         let fg = GetForegroundWindow();
@@ -1466,6 +1694,7 @@ impl App {
             // host 仅 40 DIP 高，把聊天窗紧排在 host 之后，两者均高于其他软件且绝不互遮。
             SetWindowPos(dock_hwnd, self.host, 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
         }
+        self.sync_seam_backing();
     }
 
     pub(super) unsafe fn detach_native_dock(&mut self, idx: usize, reveal: bool) -> bool {
@@ -1593,6 +1822,7 @@ impl App {
         }
         if self.pseudo_maximized {
             self.pseudo_maximized = false;
+            desktop::set_host_corner_preference(self.host, true);
         }
         self.stage_rect = stage;
         self.push_stage_state();
@@ -1611,6 +1841,7 @@ impl App {
             );
             self.syncing_from_native_dock = false;
         }
+        self.sync_seam_backing();
         if need_fit_back {
             self.fit_native_dock();
         }
@@ -1733,6 +1964,7 @@ impl App {
                         d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
                     }
                     self.control_guard = Some(now);
+                    self.seam.hide();
                     PostMessageW(self.host, WM_CLOSE, 0, 0);
                 }
             }
@@ -1811,4 +2043,21 @@ fn iconic_thumbnail_preserves_full_stage_aspect_ratio() {
     assert_eq!(compute_iconic_thumbnail_size(1023, 786, 40, 240, 160), (208, 160, 8));
     assert_eq!(compute_iconic_thumbnail_size(1600, 600, 40, 240, 160), (240, 90, 6));
     assert_eq!(compute_iconic_thumbnail_size(600, 1000, 40, 240, 160), (96, 160, 6));
+}
+
+#[test]
+fn seam_rect_bridges_top_bar_and_client_corners() {
+    let stage = RECT {
+        left: 200,
+        top: 100,
+        right: 1100,
+        bottom: 840,
+    };
+    let rounded = seam_rect_for_stage(stage, 40, 96, true);
+    assert_eq!((rounded.left, rounded.top, rounded.right, rounded.bottom), (200, 130, 1100, 152));
+    let flat = seam_rect_for_stage(stage, 40, 96, false);
+    assert_eq!((flat.left, flat.top, flat.right, flat.bottom), (200, 140, 1100, 152));
+    let hidpi = seam_rect_for_stage(stage, 60, 144, true);
+    assert_eq!((hidpi.left, hidpi.top, hidpi.right, hidpi.bottom), (200, 145, 1100, 178));
+    assert_eq!(rgb_to_colorref(0x1B2028), 0x28201B);
 }

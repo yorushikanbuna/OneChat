@@ -74,6 +74,7 @@ pub(super) struct App {
     dock_restoring_from_iconic: bool,
     dock_pending_activate: bool,
     host_minimize_pending: bool,
+    pub(in crate::app) seam: native_dock::SeamBacking,
     dock_preview_cache: Option<native_dock::DockPreviewSnapshot>,
     active_id: Option<u64>,
     focused_id: Option<u64>,
@@ -138,6 +139,9 @@ impl App {
         startup: bool,
     ) -> Self {
         let dark = settings.dark();
+        let header_dark = desktop::system_dark();
+        let hp = ui::palette(header_dark);
+        let seam_rgb = if hp.high_contrast { hp.paper } else { hp.frame };
         desktop::title_style(host, dark, true);
         let mut stage_rect = RECT::default();
         GetWindowRect(host, &mut stage_rect);
@@ -165,6 +169,7 @@ impl App {
             dock_restoring_from_iconic: false,
             dock_pending_activate: false,
             host_minimize_pending: false,
+            seam: native_dock::SeamBacking::new(seam_rgb),
             dock_preview_cache: None,
             active_id: None,
             focused_id: None,
@@ -190,7 +195,7 @@ impl App {
             badge_interval_ms: 0,
             hidden_since: None,
             dark,
-            header_dark: desktop::system_dark(),
+            header_dark,
             tray,
             last_tray_open: None,
             skip_next_tray_up: false,
@@ -601,19 +606,24 @@ impl App {
 
     unsafe fn release(&mut self) -> bool {
         client::cancel_focus_unread();
+        self.seam.hide();
         self.native_tray.restore_all();
         for i in 0..self.clients.len() {
             if self.clients[i].native_dock.is_some() {
                 let _ = self.detach_native_dock(i, false);
             }
         }
+        self.seam.destroy();
         true
     }
 
     unsafe fn theme(&mut self) {
         self.dark = self.settings.dark();
         self.header_dark = desktop::system_dark();
-        desktop::title_style(self.host, self.dark, !self.docked_bar_mode);
+        let hp = ui::palette(self.header_dark);
+        self.seam
+            .set_rgb(if hp.high_contrast { hp.paper } else { hp.frame });
+        desktop::title_style(self.host, self.dark, self.host_wants_rounded_corners());
         if self.tray_popup.is_visible() {
             let unread = self.unread_items();
             self.tray_popup.update_items(self.host, self.dark, unread);

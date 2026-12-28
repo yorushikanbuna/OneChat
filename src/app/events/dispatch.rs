@@ -655,6 +655,7 @@ impl App {
                     self.hover_card.hide();
                     self.host_minimize_pending = false;
                     self.control_guard = Some(Instant::now());
+                    self.seam.hide();
                     self.park_all_native_docks();
                     ShowWindow(w, SW_HIDE);
                     self.sync_badge_timer(false, IsIconic(w) != 0, false);
