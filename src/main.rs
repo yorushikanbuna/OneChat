@@ -308,8 +308,9 @@ unsafe extern "system" fn client_win_event(
             return;
         }
         if event == EVENT_OBJECT_LOCATIONCHANGE
-            && !(app.is_active_unparked_dock_main(w)
-                && (primary_mouse_down() || IsZoomed(w) != 0))
+            && !(app.is_pending_park_others_for(w)
+                || (app.is_active_unparked_dock_main(w)
+                    && (primary_mouse_down() || IsZoomed(w) != 0)))
         {
             return;
         }

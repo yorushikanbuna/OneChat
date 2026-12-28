@@ -141,7 +141,9 @@ pub(crate) unsafe fn emergency_restore_once() {
                 4,
             );
         }
-        SetWindowLongW(w, GWL_EXSTYLE, dock.exstyle as i32);
+        if GetWindowLongW(w, GWL_EXSTYLE) as u32 != dock.exstyle {
+            SetWindowLongW(w, GWL_EXSTYLE, dock.exstyle as i32);
+        }
         let mut placement = dock.placement;
         placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
         let mut wr = RECT::default();

@@ -12,9 +12,9 @@ const SELF_MOVE_GUARD_MS: u64 = 180;
 const RESTORE_MOVE_GUARD_MS: u64 = 600;
 const SELF_HIDE_GUARD_MS: u64 = 500;
 const FIT_MOVE_GUARD_MS: u64 = 250;
-pub(super) const DOCK_REFIT_MS: u32 = 40;
-const DOCK_REFIT_MAX_RETRIES: u8 = 12;
-const DOCK_REFIT_QQ_WAKE_RETRIES: u8 = 24;
+pub(super) const DOCK_REFIT_MS: u32 = 25;
+const DOCK_REFIT_MAX_RETRIES: u8 = 20;
+const DOCK_REFIT_QQ_WAKE_RETRIES: u8 = 40;
 const DOCK_ZORDER_MS: u32 = 20;
 const DOCK_ZORDER_MAX_RETRIES: u8 = 15;
 const QQ_WAKE_COOLDOWN_MS: u64 = 600;
@@ -212,8 +212,8 @@ pub(super) struct DockPreviewSnapshot {
 }
 
 #[inline]
-fn parks_by_hide(kind: Kind) -> bool {
-    matches!(kind, Kind::WeCom | Kind::Qq)
+fn uses_toolwindow_when_parked(kind: Kind) -> bool {
+    kind == Kind::WeChat
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,8 +249,8 @@ fn zorder_action(
 }
 
 #[inline]
-fn should_defer_park_others(kind: Kind, was_iconic: bool, was_hidden: bool) -> bool {
-    !was_iconic && was_hidden && parks_by_hide(kind)
+fn should_defer_park_others(was_iconic: bool, was_hidden: bool, was_offscreen: bool) -> bool {
+    !was_iconic && (was_hidden || was_offscreen)
 }
 
 pub(super) fn compute_iconic_thumbnail_size(
@@ -479,6 +479,39 @@ unsafe fn set_transitions_disabled(w: HWND, disabled: bool) {
     );
 }
 
+unsafe fn set_wecom_owned_transitions_disabled(main_hwnd: HWND, disabled: bool) {
+    struct State {
+        owner: HWND,
+        disabled: bool,
+    }
+
+    unsafe extern "system" fn visit(w: HWND, lp: LPARAM) -> i32 {
+        let state = &*(lp as *const State);
+        if GetWindow(w, GW_OWNER) == state.owner {
+            let mut class = [0u16; 32];
+            let n = GetClassNameW(w, class.as_mut_ptr(), class.len() as i32);
+            if n > 0
+                && matches!(
+                    String::from_utf16_lossy(&class[..n as usize]).as_str(),
+                    "TitleBarWindow" | "PerryShadowWnd"
+                )
+            {
+                set_transitions_disabled(w, state.disabled);
+            }
+        }
+        1
+    }
+
+    let tid = GetWindowThreadProcessId(main_hwnd, null_mut());
+    if tid != 0 {
+        let state = State {
+            owner: main_hwnd,
+            disabled,
+        };
+        EnumThreadWindows(tid, Some(visit), (&state as *const State) as LPARAM);
+    }
+}
+
 unsafe fn offscreen_x_for_width(width: i32) -> i32 {
     GetSystemMetrics(SM_XVIRTUALSCREEN) - width.max(100) - 64
 }
@@ -560,6 +593,14 @@ unsafe fn wecom_titlebar_visible(main_hwnd: HWND) -> bool {
     !st.has_any || st.any_visible
 }
 
+unsafe fn is_dock_ready_on_screen(w: HWND, kind: Kind) -> bool {
+    let mut r = RECT::default();
+    IsWindowVisible(w) != 0
+        && GetWindowRect(w, &mut r) != 0
+        && r.right > GetSystemMetrics(SM_XVIRTUALSCREEN)
+        && (kind != Kind::WeCom || wecom_titlebar_visible(w))
+}
+
 impl App {
     pub(super) unsafe fn schedule_zorder_settle(&mut self) {
         if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
@@ -637,6 +678,10 @@ impl App {
         };
         let c = &self.clients[i];
         c.hwnd == hwnd && c.native_dock.as_ref().is_some_and(|d| !d.parked)
+    }
+
+    pub(crate) unsafe fn is_pending_park_others_for(&self, hwnd: HWND) -> bool {
+        self.dock_pending_park_others && self.is_active_unparked_dock_main(hwnd)
     }
 
     pub(crate) unsafe fn has_native_dock_window(&self, hwnd: HWND) -> bool {
@@ -1085,8 +1130,9 @@ impl App {
                     }
                 }
             }
-            if !parks_by_hide(kind)
+            if uses_toolwindow_when_parked(kind)
                 && parked
+                && IsWindowVisible(w) != 0
                 && IsIconic(w) == 0
                 && IsHungAppWindow(w) == 0
             {
@@ -1148,6 +1194,9 @@ impl App {
         );
         if disable_transitions {
             set_transitions_disabled(w, true);
+            if kind == Kind::WeCom {
+                set_wecom_owned_transitions_disabled(w, true);
+            }
         }
         self.taskbar_badge.set_tab(w, false);
         c.generation = client::next_generation();
@@ -1406,7 +1455,6 @@ impl App {
             d.parked = true;
             return;
         }
-        let was_parked = d.parked;
         let now = Instant::now();
         d.parked = true;
         d.last_target_rect = None;
@@ -1414,54 +1462,47 @@ impl App {
         if IsHungAppWindow(w) != 0 {
             return;
         }
-        if parks_by_hide(kind) {
-            // QQ 与企业微信直接 SW_HIDE 且不改 GWL_EXSTYLE，避免 Chromium 离屏遮挡冻结渲染子窗。
-            if kind == Kind::Qq && IsWindowVisible(w) == 0 && !d.hidden_by_onechat {
-                // 保留用户自行关闭到托盘的状态，避免后续恢复误走裸 SW_SHOW。
-                d.self_hide_until = None;
-                emergency::set_native_dock_hidden_by_onechat(w, false);
-            } else if !was_parked || IsWindowVisible(w) != 0 || IsIconic(w) != 0 {
-                d.hidden_by_onechat = true;
-                d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
-                emergency::set_native_dock_hidden_by_onechat(w, true);
-                ShowWindowAsync(w, SW_HIDE);
-            }
-            self.taskbar_badge.set_tab(w, false);
+        let visible = IsWindowVisible(w) != 0;
+        if kind == Kind::Qq && !visible && !d.hidden_by_onechat {
+            // 保留用户自行关闭到托盘的状态，避免后续恢复误走裸 SW_SHOW。
+            d.self_hide_until = None;
+            emergency::set_native_dock_hidden_by_onechat(w, false);
         } else if IsIconic(w) != 0 {
-            // 微信已被最小化时直接隐藏，避免带 WS_EX_TOOLWINDOW 的最小化残留块。
+            // 隐藏已最小化的窗口，避免留下最小化残块。
             d.hidden_by_onechat = true;
             d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
             emergency::set_native_dock_hidden_by_onechat(w, true);
             ShowWindowAsync(w, SW_HIDE);
-            self.taskbar_badge.set_tab(w, false);
-        } else {
-            // 微信保持 WS_VISIBLE 并移到虚拟屏左外侧，确保后台 PrintWindow 与 OCR 继续工作。
+        } else if visible {
+            // 移到虚拟屏左外侧并保持 WS_VISIBLE，让客户端保留合成表面。
             d.self_hide_until = Some(now + Duration::from_millis(SELF_HIDE_GUARD_MS));
-            let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
-            let parked_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
-            if ex != parked_ex {
-                set_exstyle(w, parked_ex);
+            if uses_toolwindow_when_parked(kind) {
+                let ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+                let parked_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+                if ex != parked_ex {
+                    set_exstyle(w, parked_ex);
+                }
             }
             let mut wr = RECT::default();
-            let (cur_w, cur_y) = if GetWindowRect(w, &mut wr) != 0 && wr.right - wr.left >= 100 {
-                (wr.right - wr.left, wr.top)
-            } else {
-                ((self.stage_rect.right - self.stage_rect.left).max(540), 0)
-            };
-            let target_x = offscreen_x_for_width(cur_w);
-            if GetWindowRect(w, &mut wr) == 0 || wr.right > GetSystemMetrics(SM_XVIRTUALSCREEN) {
+            let has_rect = GetWindowRect(w, &mut wr) != 0;
+            if !has_rect || wr.right > GetSystemMetrics(SM_XVIRTUALSCREEN) {
+                let (cur_w, cur_y) = if has_rect && wr.right - wr.left >= 100 {
+                    (wr.right - wr.left, wr.top)
+                } else {
+                    ((self.stage_rect.right - self.stage_rect.left).max(540), 0)
+                };
                 SetWindowPos(
                     w,
                     HWND_BOTTOM,
-                    target_x,
+                    offscreen_x_for_width(cur_w),
                     cur_y,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
                 );
             }
-            self.taskbar_badge.set_tab(w, false);
         }
+        self.taskbar_badge.set_tab(w, false);
     }
 
     pub(super) unsafe fn handle_host_minimized(&mut self) {
@@ -1547,14 +1588,20 @@ impl App {
         let was_iconic = IsIconic(w) != 0;
         let was_zoomed = IsZoomed(w) != 0;
         let was_hidden = IsWindowVisible(w) == 0;
+        let mut cur_r = RECT::default();
+        let has_cur = GetWindowRect(w, &mut cur_r) != 0;
+        let was_offscreen = has_cur && cur_r.right <= GetSystemMetrics(SM_XVIRTUALSCREEN);
+        if !was_iconic && !was_hidden {
+            // 屏外移回不会触发 SHOW，需在此解除停靠守卫，才能立即响应客户端关闭到托盘。
+            d.self_hide_until = None;
+        }
         if !was_parked && !was_hidden {
             d.hidden_by_onechat = false;
             d.last_qq_wake = None;
             emergency::set_native_dock_hidden_by_onechat(w, false);
         }
         let qq_self_hidden = kind == Kind::Qq && !was_iconic && was_hidden && !d.hidden_by_onechat;
-        let needs_async_settle =
-            was_iconic || was_zoomed || was_hidden || (was_parked && parks_by_hide(kind));
+        let needs_async_settle = was_iconic || was_zoomed || was_hidden || was_offscreen;
         let guard_ms = if needs_async_settle {
             RESTORE_MOVE_GUARD_MS
         } else {
@@ -1582,7 +1629,7 @@ impl App {
             desktop::invalidate_host_iconic_thumbnail(self.host);
             return;
         }
-        if !parks_by_hide(kind) {
+        if uses_toolwindow_when_parked(kind) {
             // 先在屏外恢复原始 exstyle（保留原生圆角），再迁回目标位置，杜绝闪烁。
             let cur_ex = GetWindowLongW(w, GWL_EXSTYLE) as u32;
             if cur_ex != orig_exstyle {
@@ -1594,16 +1641,17 @@ impl App {
         }
         let tw = target.right - target.left;
         let th = target.bottom - target.top;
-        SetWindowPos(
-            w,
-            self.host,
-            target.left,
-            target.top,
-            tw,
-            th,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS,
-        );
-        if !was_iconic && (was_hidden || (was_parked && parks_by_hide(kind))) {
+        let same_size = has_cur
+            && !was_iconic
+            && !was_zoomed
+            && cur_r.right - cur_r.left == tw
+            && cur_r.bottom - cur_r.top == th;
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+        if same_size {
+            flags |= SWP_NOSIZE;
+        }
+        SetWindowPos(w, self.host, target.left, target.top, tw, th, flags);
+        if !was_iconic && was_hidden {
             ShowWindowAsync(
                 w,
                 if activate && !self.modal_open {
@@ -1627,9 +1675,8 @@ impl App {
             self.dock_pending_activate = false;
         }
         self.sync_native_dock_zorder();
-        // 先显新窗、后藏旧窗；hide-parked 客户端延后到新窗与企微标题栏出现后再隐藏旧窗，避免切窗闪白。
-        let defer_park_others = should_defer_park_others(kind, was_iconic, was_hidden);
-        if defer_park_others {
+        // 等新窗与企微标题栏回到屏上，再停靠旧窗，避免切换时露出桌面。
+        if should_defer_park_others(was_iconic, was_hidden, was_offscreen) {
             self.dock_pending_park_others = true;
         } else {
             self.dock_pending_park_others = false;
@@ -1648,7 +1695,11 @@ impl App {
     }
 
     pub(super) unsafe fn handle_dock_refit_timer(&mut self) {
-        if !self.docked_bar_mode || IsIconic(self.host) != 0 || IsWindowVisible(self.host) == 0 {
+        if !self.docked_bar_mode
+            || self.host_minimize_pending
+            || IsIconic(self.host) != 0
+            || IsWindowVisible(self.host) == 0
+        {
             KillTimer(self.host, DOCK_REFIT_TIMER);
             self.dock_refit_retries = 0;
             self.dock_restoring_from_iconic = false;
@@ -1667,6 +1718,10 @@ impl App {
         let kind = self.clients[idx].kind;
         if self.clients[idx].valid() && IsHungAppWindow(w) == 0 {
             if IsIconic(w) != 0 {
+                if !self.dock_restoring_from_iconic {
+                    self.request_host_minimize(true);
+                    return;
+                }
                 ShowWindowAsync(w, SW_RESTORE);
             } else if IsWindowVisible(w) != 0 {
                 self.dock_restoring_from_iconic = false;
@@ -1706,11 +1761,8 @@ impl App {
             self.fit_native_dock();
         }
         if self.dock_pending_park_others
-            && ((IsWindowVisible(w) != 0
-                && (kind != Kind::WeCom
-                    || wecom_titlebar_visible(w)
-                    || self.dock_refit_retries <= DOCK_REFIT_MAX_RETRIES.saturating_sub(4)))
-                || self.dock_refit_retries == 0)
+            && (is_dock_ready_on_screen(w, kind)
+                || self.dock_refit_retries < DOCK_REFIT_MAX_RETRIES - 6)
         {
             self.dock_pending_park_others = false;
             self.park_other_native_docks(idx);
@@ -1888,8 +1940,11 @@ impl App {
                 c.kind == Kind::Qq && IsWindowVisible(w) == 0 && !d.hidden_by_onechat;
             if disable_transitions {
                 set_transitions_disabled(w, false);
+                if c.kind == Kind::WeCom {
+                    set_wecom_owned_transitions_disabled(w, false);
+                }
             }
-            if !parks_by_hide(c.kind) {
+            if uses_toolwindow_when_parked(c.kind) {
                 set_exstyle(w, d.orig_exstyle);
             }
             let mut placement = client::restore_placement(d.placement, reveal);
@@ -2081,8 +2136,16 @@ impl App {
                     }
                 }
             }
-            EVENT_OBJECT_LOCATIONCHANGE if is_main && !parked && is_active && !self.resizing => {
-                if !host_live
+            EVENT_OBJECT_LOCATIONCHANGE if is_main && !parked && is_active && host_live => {
+                if self.dock_pending_park_others
+                    && is_dock_ready_on_screen(hwnd, self.clients[i].kind)
+                {
+                    self.dock_pending_park_others = false;
+                    self.park_other_native_docks(i);
+                    self.sync_native_dock_zorder();
+                    self.schedule_zorder_settle();
+                }
+                if self.resizing
                     || self.syncing_from_native_dock
                     || IsIconic(hwnd) != 0
                     || (self.dock_refit_retries > 0 && !primary_mouse_down())
@@ -2153,7 +2216,7 @@ impl App {
                     && is_active
                     && !parked
                     && self.clients[i].kind == Kind::WeCom
-                    && wecom_titlebar_visible(self.clients[i].hwnd)
+                    && is_dock_ready_on_screen(self.clients[i].hwnd, self.clients[i].kind)
                 {
                     self.dock_pending_park_others = false;
                     self.park_other_native_docks(i);
@@ -2180,7 +2243,7 @@ impl App {
                 } else if !parked && is_active && IsIconic(hwnd) == 0 {
                     self.fit_native_dock();
                     if self.dock_pending_park_others
-                        && (self.clients[i].kind != Kind::WeCom || wecom_titlebar_visible(hwnd))
+                        && is_dock_ready_on_screen(hwnd, self.clients[i].kind)
                     {
                         self.dock_pending_park_others = false;
                         self.park_other_native_docks(i);
@@ -2302,9 +2365,14 @@ fn native_dock_zorder_and_deferred_park_rules() {
         ZOrderAction::None
     );
 
-    assert!(should_defer_park_others(Kind::WeCom, false, true));
-    assert!(should_defer_park_others(Kind::Qq, false, true));
-    assert!(!should_defer_park_others(Kind::WeCom, true, true));
-    assert!(!should_defer_park_others(Kind::WeCom, false, false));
-    assert!(!should_defer_park_others(Kind::WeChat, false, true));
+    assert!(uses_toolwindow_when_parked(Kind::WeChat));
+    assert!(!uses_toolwindow_when_parked(Kind::WeCom));
+    assert!(!uses_toolwindow_when_parked(Kind::Qq));
+
+    assert!(should_defer_park_others(false, true, false));
+    assert!(should_defer_park_others(false, false, true));
+    assert!(should_defer_park_others(false, true, true));
+    assert!(!should_defer_park_others(false, false, false));
+    assert!(!should_defer_park_others(true, true, false));
+    assert!(!should_defer_park_others(true, false, true));
 }
