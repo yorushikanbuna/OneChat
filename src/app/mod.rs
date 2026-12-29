@@ -202,7 +202,7 @@ impl App {
             dock_pending_activate: false,
             host_minimize_pending: false,
             last_host_restore_at: None,
-            seam: native_dock::SeamBacking::new(header_bg, header_dark),
+            seam: native_dock::SeamBacking::new(header_bg),
             dock_preview_cache: None,
             active_id: None,
             focused_id: None,
@@ -668,7 +668,7 @@ impl App {
         self.dark = self.settings.dark();
         let (header_bg, header_dark) = ui::resolve_header_style(self.dark, self.settings.header_color);
         self.header_dark = header_dark;
-        self.seam.set_style(header_bg, header_dark);
+        self.seam.set_rgb(header_bg);
         self.sync_host_title_style();
         if self.tray_popup.is_visible() {
             let unread = self.unread_items();

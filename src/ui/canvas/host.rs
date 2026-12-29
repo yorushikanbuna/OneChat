@@ -355,7 +355,9 @@ impl Canvas {
         let ink = if p.high_contrast { p.ink } else if dark { 0xF2F2F2 } else { 0x1F1F1F };
         let wash = if dark { 0xFFFFFF } else { 0x000000 };
         self.fill([0.0, 0.0, l.w_dip, header], 0.0, background);
-        self.fill_a([0.0, header - 1.0, l.w_dip, 1.0], 0.0, wash, 0.12);
+        if l.show_vacant {
+            self.fill_a([0.0, header - 1.0, l.w_dip, 1.0], 0.0, wash, 0.12);
+        }
 
         // 左上角 Logo 作为「更多操作」菜单入口。
         if v.pressed == Hit::More {

@@ -30,16 +30,6 @@ fn rgb_to_colorref(rgb: u32) -> u32 {
     ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
 }
 
-// 与 `Canvas::draw_header` 底边 12% wash 分割线保持像素级一致。
-fn header_divider_rgb(bg_rgb: u32, dark: bool) -> u32 {
-    let wash = if dark { 255.0f32 } else { 0.0f32 };
-    let blend = |ch: u32| -> u32 { ((ch as f32) * 0.88 + wash * 0.12).round().clamp(0.0, 255.0) as u32 };
-    let r = blend((bg_rgb >> 16) & 0xff);
-    let g = blend((bg_rgb >> 8) & 0xff);
-    let b = blend(bg_rgb & 0xff);
-    (r << 16) | (g << 8) | b
-}
-
 pub(super) fn seam_rect_for_stage(
     stage: RECT,
     header_px: i32,
@@ -68,14 +58,6 @@ unsafe fn next_window_skipping(w: HWND, skip: HWND) -> HWND {
     next
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SeamPaintState {
-    bg: u32,
-    divider: u32,
-    split_y: i32,
-    divider_h: i32,
-}
-
 unsafe extern "system" fn seam_proc(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_NCHITTEST => HTTRANSPARENT as isize,
@@ -85,56 +67,31 @@ unsafe extern "system" fn seam_proc(w: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
             if !dc.is_null() {
-                let ptr = GetWindowLongPtrW(w, GWLP_USERDATA) as *const SeamPaintState;
-                if !ptr.is_null() {
-                    let st = *ptr;
-                    let bg_brush = CreateSolidBrush(st.bg);
-                    if !bg_brush.is_null() {
-                        FillRect(dc, &ps.rcPaint, bg_brush);
-                        DeleteObject(bg_brush as _);
-                    }
-                    if st.split_y > 0 && st.divider_h > 0 {
-                        let div_r = RECT {
-                            left: ps.rcPaint.left,
-                            top: (st.split_y - st.divider_h).max(0),
-                            right: ps.rcPaint.right,
-                            bottom: st.split_y,
-                        };
-                        if div_r.bottom > div_r.top {
-                            let div_brush = CreateSolidBrush(st.divider);
-                            if !div_brush.is_null() {
-                                FillRect(dc, &div_r, div_brush);
-                                DeleteObject(div_brush as _);
-                            }
-                        }
-                    }
+                let color = GetWindowLongPtrW(w, GWLP_USERDATA) as u32;
+                let brush = CreateSolidBrush(color);
+                if !brush.is_null() {
+                    FillRect(dc, &ps.rcPaint, brush);
+                    DeleteObject(brush as _);
                 }
             }
             EndPaint(w, &ps);
             0
         }
-        WM_NCDESTROY => {
-            let ptr = SetWindowLongPtrW(w, GWLP_USERDATA, 0) as *mut SeamPaintState;
-            if !ptr.is_null() {
-                drop(Box::from_raw(ptr));
-            }
-            DefWindowProcW(w, m, wp, lp)
-        }
         _ => DefWindowProcW(w, m, wp, lp),
     }
 }
 
-// 位于聊天窗正下方（且在顶栏圆角边翼之上）的 U 形穿透衬底：
+// 位于聊天窗正下方（且在顶栏圆角边翼之上）的 U 形同色穿透衬底：
 // 1) 左右 9 DIP 边翼压过顶栏底角圆角与投影，消除浅色主题下的顶栏底角缩进；
-// 2) 下半接缝带填平企业微信等自绘顶角圆角背后的缝隙，绝不拦截点击或遮挡聊天窗。
+// 2) 下半接缝带用与顶栏相同的纯色无缝包住三端聊天窗顶部圆角，绝不拦截点击或遮挡聊天窗。
 pub(super) struct SeamBacking {
     hwnd: HWND,
-    state: Cell<SeamPaintState>,
+    colorref: u32,
     last_shape: Cell<Option<(i32, i32, i32, i32, bool)>>,
 }
 
 impl SeamBacking {
-    pub(super) unsafe fn new(rgb: u32, dark: bool) -> Self {
+    pub(super) unsafe fn new(rgb: u32) -> Self {
         static REG: std::sync::Once = std::sync::Once::new();
         let class = w!("OneChat.Seam");
         let module = GetModuleHandleW(null());
@@ -147,12 +104,7 @@ impl SeamBacking {
             };
             RegisterClassW(&wc);
         });
-        let init_state = SeamPaintState {
-            bg: rgb_to_colorref(rgb),
-            divider: rgb_to_colorref(header_divider_rgb(rgb, dark)),
-            split_y: 0,
-            divider_h: 1,
-        };
+        let colorref = rgb_to_colorref(rgb);
         // 必须保持无 owner（hwndParent = null），否则 Windows 会强制把它压在宿主顶栏上方。
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
@@ -169,8 +121,7 @@ impl SeamBacking {
             null(),
         );
         if !hwnd.is_null() {
-            let boxed = Box::into_raw(Box::new(init_state));
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, boxed as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, colorref as isize);
             let corner = DWMWCP_DONOTROUND;
             let border = DWMWA_COLOR_NONE;
             let disabled = 1i32;
@@ -202,7 +153,7 @@ impl SeamBacking {
         }
         Self {
             hwnd,
-            state: Cell::new(init_state),
+            colorref,
             last_shape: Cell::new(None),
         }
     }
@@ -211,25 +162,16 @@ impl SeamBacking {
         self.hwnd
     }
 
-    unsafe fn push_paint_state(&self, next: SeamPaintState) {
-        if self.state.get() == next {
+    pub(super) unsafe fn set_rgb(&mut self, rgb: u32) {
+        let colorref = rgb_to_colorref(rgb);
+        if self.colorref == colorref {
             return;
         }
-        self.state.set(next);
+        self.colorref = colorref;
         if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
-            let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut SeamPaintState;
-            if !ptr.is_null() {
-                *ptr = next;
-            }
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, colorref as isize);
             InvalidateRect(self.hwnd, null(), 0);
         }
-    }
-
-    pub(super) unsafe fn set_style(&mut self, rgb: u32, dark: bool) {
-        let mut next = self.state.get();
-        next.bg = rgb_to_colorref(rgb);
-        next.divider = rgb_to_colorref(header_divider_rgb(rgb, dark));
-        self.push_paint_state(next);
     }
 
     pub(super) unsafe fn hide(&self) {
@@ -252,10 +194,6 @@ impl SeamBacking {
         let w_px = (r.right - r.left).max(1);
         let h_px = (r.bottom - r.top).max(1);
         let wing_w = ui::scale(SEAM_WING_DIP, dpi).min(w_px / 2);
-        let mut next_paint = self.state.get();
-        next_paint.split_y = overlap_top;
-        next_paint.divider_h = ui::scale(1, dpi).max(1);
-        self.push_paint_state(next_paint);
 
         let shape = (w_px, h_px, overlap_top, wing_w, host_rounded);
         if self.last_shape.get() != Some(shape) {
@@ -2573,8 +2511,6 @@ fn seam_rect_bridges_top_bar_and_client_corners() {
     let hidpi = seam_rect_for_stage(stage, 60, 144, true);
     assert_eq!((hidpi.left, hidpi.top, hidpi.right, hidpi.bottom), (200, 145, 1100, 178));
     assert_eq!(rgb_to_colorref(0x1B2028), 0x28201B);
-    assert_eq!(header_divider_rgb(0xEAEAEA, false), 0xCECECE);
-    assert_eq!(header_divider_rgb(0x1B1B1B, true), 0x363636);
 }
 
 #[test]
