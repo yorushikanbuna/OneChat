@@ -127,7 +127,8 @@ impl Canvas {
                 self.fill(rect, 0.0, p.close_hover);
                 fg = 0xFFFFFF;
             } else if hovered || pressed {
-                self.fill(rect, 0.0, p.muted);
+                let wash = if p.dark { 0xFFFFFF } else { 0x000000 };
+                self.fill_a(rect, 0.0, wash, 0.10);
             }
             let cx = rect[0] + rect[2] / 2.0;
             let cy = rect[1] + rect[3] / 2.0;
@@ -205,7 +206,8 @@ impl Canvas {
         let dpi = l.dpi as u32;
         if self.begin(dc, r, dpi) {
             let p = palette(v.dark);
-            self.dc.Clear(Some(&color(p.frame)));
+            let bg = if l.show_vacant { p.frame } else { resolve_header_style(v.header_dark, v.header_bg).0 };
+            self.dc.Clear(Some(&color(bg)));
             self.draw_host_body(v, l, p);
             self.finish(host);
         }
@@ -227,7 +229,7 @@ impl Canvas {
         let dpi_f = dpi_u as f32;
         self.current_dpi.set(dpi_u);
         let p = palette(v.dark);
-        let want_bg = p.frame;
+        let want_bg = if l.show_vacant { p.frame } else { resolve_header_style(v.header_dark, v.header_bg).0 };
         let (dxgi_surf, target_bmp) = {
             let Some(d) = &mut self.dcomp else {
                 return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
@@ -348,9 +350,9 @@ impl Canvas {
 
     unsafe fn draw_header(&mut self, v: &HostView, l: &Layout, p: Palette) {
         let header = HEADER_HEIGHT as f32;
-        let background = if p.high_contrast { p.paper } else { p.frame };
-        let dark = p.dark;
-        let ink = p.ink;
+        let (background, dark) = resolve_header_style(v.header_dark, v.header_bg);
+        let custom = v.header_bg.is_some() && !p.high_contrast;
+        let ink = if p.high_contrast { p.ink } else if dark { 0xF2F2F2 } else { 0x1F1F1F };
         let wash = if dark { 0xFFFFFF } else { 0x000000 };
         self.fill([0.0, 0.0, l.w_dip, header], 0.0, background);
         self.fill_a([0.0, header - 1.0, l.w_dip, 1.0], 0.0, wash, 0.12);
@@ -374,7 +376,7 @@ impl Canvas {
             self.stroke([2.0, 3.0, 36.0, header - 6.0], 3.0, 1.5, p.focus);
         }
         self.fill_a([39.5, 10.0, 1.0, 20.0], 0.0, wash, 0.10);
-        self.draw_win_buttons(l, v, p);
+        self.draw_win_buttons(l, v, Palette { ink, dark, ..p });
 
         if l.account_clip[2] > 0.0 {
             self.active_target().0.PushAxisAlignedClip(
@@ -393,9 +395,17 @@ impl Canvas {
                 }
                 let hit = Hit::Account(idx);
                 let selected = v.active_id == Some(item.id);
-                let accent = if p.high_contrast { p.accent } else { kind_accent(item.kind) };
+                let mut accent = if p.high_contrast { p.accent } else { kind_accent(item.kind) };
+                if custom {
+                    accent = header_indicator_color(accent, background, ink);
+                }
                 if selected {
-                    self.fill_a(row, 0.0, accent, if dark { 0.22 } else { 0.11 });
+                    let (tint, alpha) = if custom {
+                        (wash, if dark { 0.16 } else { 0.10 })
+                    } else {
+                        (accent, if dark { 0.22 } else { 0.11 })
+                    };
+                    self.fill_a(row, 0.0, tint, alpha);
                     self.fill([x, header - 2.0, w, 2.0], 0.0, accent);
                 } else if v.hover == hit || v.pressed == hit {
                     self.fill_a(row, 0.0, wash, 0.09);
@@ -459,6 +469,19 @@ impl Canvas {
         }
     }
 
+}
+
+fn header_indicator_color(accent: u32, background: u32, ink: u32) -> u32 {
+    let distance_squared: i32 = [16, 8, 0].into_iter().map(|shift| {
+        let a = ((accent >> shift) & 0xFF) as i32;
+        let b = ((background >> shift) & 0xFF) as i32;
+        (a - b).pow(2)
+    }).sum();
+    if distance_squared < 64 * 64 || (rgb_luma(accent) - rgb_luma(background)).abs() < 30.0 {
+        ink
+    } else {
+        accent
+    }
 }
 
 unsafe fn draw_unread_badge(

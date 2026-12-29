@@ -1,12 +1,14 @@
 use super::*;
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD,
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -20,6 +22,192 @@ pub const PULSE_STATE: u32 = WM_APP + 7;
 pub const TRAY_FLASH_READY: u32 = WM_APP + 17;
 const INTERVAL: u32 = 450;
 const FLASH_POLL_INTERVAL: Duration = Duration::from_millis(220);
+
+#[cfg(not(test))]
+const QQ_NOTIF_KEY: *const u16 =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\QQ");
+#[cfg(test)]
+const QQ_NOTIF_KEY: *const u16 = w!("Software\\OneChat.TestNotifications\\QQ");
+#[cfg(not(test))]
+const QQ_NOTIF_KEY_OPTIONS: u32 = windows_sys::Win32::System::Registry::REG_OPTION_NON_VOLATILE;
+#[cfg(test)]
+const QQ_NOTIF_KEY_OPTIONS: u32 = windows_sys::Win32::System::Registry::REG_OPTION_VOLATILE;
+const QQ_NOTIF_ENABLED: *const u16 = w!("Enabled");
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum QqNotifPrev {
+    Missing,
+    Value(u32),
+}
+
+unsafe fn read_qq_notification() -> io::Result<QqNotifPrev> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    match RegGetValueW(
+        HKEY_CURRENT_USER,
+        QQ_NOTIF_KEY,
+        QQ_NOTIF_ENABLED,
+        RRF_RT_REG_DWORD,
+        null_mut(),
+        (&mut value as *mut u32).cast(),
+        &mut size,
+    ) {
+        ERROR_SUCCESS => Ok(QqNotifPrev::Value(value)),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(QqNotifPrev::Missing),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+pub(crate) unsafe fn write_qq_notification(prev: QqNotifPrev) -> io::Result<()> {
+    let status = match prev {
+        QqNotifPrev::Missing => {
+            match RegDeleteKeyValueW(HKEY_CURRENT_USER, QQ_NOTIF_KEY, QQ_NOTIF_ENABLED) {
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => ERROR_SUCCESS,
+                status => status,
+            }
+        }
+        QqNotifPrev::Value(value) => {
+            let mut key = null_mut();
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                QQ_NOTIF_KEY,
+                0,
+                null(),
+                QQ_NOTIF_KEY_OPTIONS,
+                KEY_SET_VALUE,
+                null(),
+                &mut key,
+                null_mut(),
+            );
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            let status = RegSetValueExW(
+                key,
+                QQ_NOTIF_ENABLED,
+                0,
+                REG_DWORD,
+                (&value as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+            RegCloseKey(key);
+            status
+        }
+    };
+    match status {
+        ERROR_SUCCESS => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+pub(crate) struct QqNotificationSuppressor {
+    prev: Option<QqNotifPrev>,
+    #[cfg(all(debug_assertions, not(test)))]
+    skip_for_desktop_test: bool,
+}
+
+impl QqNotificationSuppressor {
+    pub(crate) fn new() -> Self {
+        Self {
+            prev: None,
+            // 集成测试会启动调试版 EXE，不能更改当前用户的真实 QQ 设置。
+            #[cfg(all(debug_assertions, not(test)))]
+            skip_for_desktop_test: std::env::args_os()
+                .any(|arg| arg == "--test-skip-qq-notifications"),
+        }
+    }
+
+    pub(crate) unsafe fn sync(&mut self, enabled: bool, has_docked_qq: bool) -> io::Result<()> {
+        #[cfg(all(debug_assertions, not(test)))]
+        if self.skip_for_desktop_test {
+            return Ok(());
+        }
+        if !enabled || !has_docked_qq {
+            return self.restore();
+        }
+        if self.prev.is_none() {
+            let prev = read_qq_notification()?;
+            emergency::record_qq_notif_restore(prev);
+            if prev != QqNotifPrev::Value(0) {
+                if let Err(e) = write_qq_notification(QqNotifPrev::Value(0)) {
+                    emergency::forget_qq_notif_restore();
+                    return Err(e);
+                }
+            }
+            self.prev = Some(prev);
+        }
+        Ok(())
+    }
+
+    pub(crate) unsafe fn restore(&mut self) -> io::Result<()> {
+        if let Some(prev) = self.prev {
+            write_qq_notification(prev)?;
+            emergency::forget_qq_notif_restore();
+            self.prev = None;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn qq_notification_suppression_round_trips() {
+    use windows_sys::Win32::System::Registry::{
+        RegDeleteKeyW, KEY_ALL_ACCESS, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE,
+    };
+
+    const TEST_PARENT: *const u16 = w!("Software\\OneChat.TestNotifications");
+    struct ScratchKey;
+    impl Drop for ScratchKey {
+        fn drop(&mut self) {
+            unsafe {
+                let key = RegDeleteKeyW(HKEY_CURRENT_USER, QQ_NOTIF_KEY);
+                let parent = RegDeleteKeyW(HKEY_CURRENT_USER, TEST_PARENT);
+                if !std::thread::panicking() {
+                    assert_eq!(key, ERROR_SUCCESS);
+                    assert_eq!(parent, ERROR_SUCCESS);
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let mut key = null_mut();
+        let mut disposition = 0;
+        assert_eq!(
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                TEST_PARENT,
+                0,
+                null(),
+                REG_OPTION_VOLATILE,
+                KEY_ALL_ACCESS,
+                null(),
+                &mut key,
+                &mut disposition,
+            ),
+            ERROR_SUCCESS,
+        );
+        RegCloseKey(key);
+        assert_eq!(disposition, REG_CREATED_NEW_KEY, "Refusing to touch an existing key");
+        let _scratch = ScratchKey;
+
+        for prev in [QqNotifPrev::Missing, QqNotifPrev::Value(1), QqNotifPrev::Value(0)] {
+            write_qq_notification(prev).unwrap();
+            let mut qq = QqNotificationSuppressor::new();
+            qq.sync(true, false).unwrap();
+            assert_eq!(read_qq_notification().unwrap(), prev);
+            qq.sync(true, true).unwrap();
+            qq.sync(true, true).unwrap();
+            assert_eq!(read_qq_notification().unwrap(), QqNotifPrev::Value(0));
+            assert_eq!(qq.prev, Some(prev));
+            qq.sync(false, true).unwrap();
+            assert_eq!(read_qq_notification().unwrap(), prev);
+            qq.sync(true, true).unwrap();
+            qq.sync(true, false).unwrap();
+            assert_eq!(read_qq_notification().unwrap(), prev);
+        }
+    }
+}
 
 // 创建 32bpp 带 1px alpha=1（0.39% 肉眼全透明）的现代透明图标，确保 Windows 11 托盘整体闪灭。
 unsafe fn blank_icon(base: HICON) -> HICON {
@@ -111,6 +299,9 @@ impl Pulse {
         } else {
             self.base
         }
+    }
+    pub fn base_icon(&self) -> HICON {
+        self.base
     }
     pub fn state_bits(&self) -> isize {
         (self.running as isize) | ((self.lit as isize) << 1)

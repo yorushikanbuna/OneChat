@@ -796,7 +796,7 @@ impl App {
             }
             self.docked_bar_mode = true;
             self.push_stage_state();
-            desktop::set_host_corner_preference(self.host, self.host_wants_rounded_corners());
+            self.sync_host_title_style();
             desktop::set_host_transitions_disabled(self.host, true);
             desktop::set_host_iconic_thumbnail(self.host, true);
 
@@ -830,7 +830,7 @@ impl App {
                 self.stage_rect.right = self.stage_rect.left + min_w;
             }
             self.push_stage_state();
-            desktop::set_host_corner_preference(self.host, true);
+            self.sync_host_title_style();
             desktop::set_host_transitions_disabled(self.host, false);
             desktop::set_host_iconic_thumbnail(self.host, false);
             self.dock_preview_cache = None;
@@ -1533,6 +1533,7 @@ impl App {
     }
 
     pub(super) unsafe fn handle_host_minimized(&mut self) {
+        self.host_minimize_pending = false;
         LAST_FG_WAS_DOCK_PAIR.store(false, Ordering::Relaxed);
         self.dock_pending_park_others = false;
         self.cancel_zorder_settle();
@@ -1559,15 +1560,37 @@ impl App {
             self.prepare_atomic_host_hide();
         }
         if IsIconic(self.host) == 0 && IsWindowVisible(self.host) != 0 {
-            if GetCapture() == self.host {
-                ReleaseCapture();
-            }
             self.host_minimize_pending = true;
-            // 重入的 WM_SIZE 由 winproc 转发为 HOST_MINIMIZED，宿主先离屏再收尾。
-            ShowWindow(self.host, SW_MINIMIZE);
+            self.minimize_host_window();
         } else {
             self.handle_host_minimized();
         }
+    }
+
+    pub(super) unsafe fn reclaim_foreground_from_dock(&self) {
+        let fg = GetForegroundWindow();
+        if !self.has_native_dock_window(fg) {
+            return;
+        }
+        SetForegroundWindow(self.host);
+        if GetForegroundWindow() == self.host {
+            return;
+        }
+        let fg_tid = GetWindowThreadProcessId(fg, null_mut());
+        let cur_tid = GetCurrentThreadId();
+        if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0 {
+            SetForegroundWindow(self.host);
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+
+    pub(super) unsafe fn minimize_host_window(&self) {
+        if GetCapture() == self.host {
+            ReleaseCapture();
+        }
+        self.reclaim_foreground_from_dock();
+        // 重入的 WM_SIZE 由 winproc 转发为 HOST_MINIMIZED，宿主先离屏再收尾。
+        ShowWindow(self.host, SW_MINIMIZE);
     }
 
     pub(super) unsafe fn prewarm_iconic_native_dock(&mut self) {
@@ -2079,6 +2102,7 @@ impl App {
         c.badge_count = 0;
         c.badge = false;
         c.acknowledge();
+        let _ = self.sync_qq_notif_suppression();
         true
     }
 

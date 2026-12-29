@@ -1,4 +1,4 @@
-use crate::notify::{set_tray_icon_hidden, TrayIconTarget};
+use crate::notify::{set_tray_icon_hidden, write_qq_notification, QqNotifPrev, TrayIconTarget};
 use std::mem;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,7 @@ struct NativeDockedWindow {
 struct EmergencyState {
     tray: Vec<TrayIconTarget>,
     native_docks: Vec<NativeDockedWindow>,
+    qq_notif_restore: Option<QqNotifPrev>,
 }
 
 struct EmergencyRecovery {
@@ -40,6 +41,7 @@ impl EmergencyRecovery {
             state: Mutex::new(EmergencyState {
                 tray: Vec::new(),
                 native_docks: Vec::new(),
+                qq_notif_restore: None,
             }),
             started: AtomicBool::new(false),
         }
@@ -119,10 +121,21 @@ pub(crate) fn forget_native_dock(hwnd: HWND) {
     EMERGENCY.update(|state| state.native_docks.retain(|entry| entry.hwnd != hwnd as usize));
 }
 
+pub(crate) fn record_qq_notif_restore(prev: QqNotifPrev) {
+    EMERGENCY.update(|state| state.qq_notif_restore = Some(prev));
+}
+
+pub(crate) fn forget_qq_notif_restore() {
+    EMERGENCY.update(|state| state.qq_notif_restore = None);
+}
+
 pub(crate) unsafe fn emergency_restore_once() {
     let Some(state) = EMERGENCY.take_once() else {
         return;
     };
+    if let Some(prev) = state.qq_notif_restore {
+        let _ = write_qq_notification(prev);
+    }
     for target in state.tray {
         set_tray_icon_hidden(target, false);
     }
@@ -206,6 +219,7 @@ fn emergency_registry_drains_once_and_does_not_wait_on_a_held_lock() {
     recovery.update(|state| {
         state.tray.push(tray);
         state.native_docks.push(dock);
+        state.qq_notif_restore = Some(QqNotifPrev::Missing);
         assert!(recovery.take_once().is_none());
     });
     let state = recovery.take_once().unwrap();
@@ -213,6 +227,10 @@ fn emergency_registry_drains_once_and_does_not_wait_on_a_held_lock() {
     assert_eq!(state.native_docks.len(), 1);
     assert_eq!(state.native_docks[0].hwnd, 9);
     assert!(state.native_docks[0].disable_transitions);
-    recovery.update(|state| assert!(state.tray.is_empty() && state.native_docks.is_empty()));
+    assert_eq!(state.qq_notif_restore, Some(QqNotifPrev::Missing));
+    recovery.update(|state| {
+        assert!(state.tray.is_empty() && state.native_docks.is_empty());
+        assert!(state.qq_notif_restore.is_none());
+    });
     assert!(recovery.take_once().is_none());
 }

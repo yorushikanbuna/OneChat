@@ -425,7 +425,7 @@ impl Canvas {
         self.fill_a(box_, radius, rgb, 1.0);
     }
 
-    pub(super) unsafe fn stroke_a(&self, box_: [f32; 4], radius: f32, width: f32, rgb: u32, alpha: f32) {
+    pub(crate) unsafe fn stroke_a(&self, box_: [f32; 4], radius: f32, width: f32, rgb: u32, alpha: f32) {
         let [x, y, w, h] = box_;
         let rad = radius.min(w / 2.0).min(h / 2.0).max(0.0);
         let (rt, cache) = self.active_target();
@@ -620,6 +620,14 @@ impl Canvas {
             PopoverIcon::Restore => {
                 self.stroke([cx - 6.5, cy - 5.5, 13.0, 11.0], 2.0, 1.5, rgb);
                 self.line(cx - 6.5, cy - 2.0, cx + 6.5, cy - 2.0, 1.3, rgb);
+            }
+            PopoverIcon::Settings => {
+                self.line(cx - 6.5, cy - 3.2, cx - 3.0, cy - 3.2, 1.5, rgb);
+                self.line(cx + 1.0, cy - 3.2, cx + 6.5, cy - 3.2, 1.5, rgb);
+                self.stroke([cx - 3.0, cy - 5.2, 4.0, 4.0], 2.0, 1.4, rgb);
+                self.line(cx - 6.5, cy + 3.2, cx - 1.0, cy + 3.2, 1.5, rgb);
+                self.line(cx + 3.0, cy + 3.2, cx + 6.5, cy + 3.2, 1.5, rgb);
+                self.stroke([cx - 1.0, cy + 1.2, 4.0, 4.0], 2.0, 1.4, rgb);
             }
             PopoverIcon::ThemeSystem => {
                 self.stroke([cx - 7.0, cy - 5.5, 14.0, 10.0], 1.8, 1.5, rgb);

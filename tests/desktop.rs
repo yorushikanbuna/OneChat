@@ -1366,6 +1366,8 @@ impl Drop for Process {
         }
     }
 }
+const TEST_APP_ARGS: &str = " --test-skip-qq-notifications";
+
 unsafe fn spawn(path: &Path, args: &str, desktop: &str) -> Process {
     let mut desktop = utf(desktop);
     let si = STARTUPINFOW {
@@ -1374,7 +1376,12 @@ unsafe fn spawn(path: &Path, args: &str, desktop: &str) -> Process {
         ..Default::default()
     };
     let mut pi = PROCESS_INFORMATION::default();
-    let mut cmd = utf(&format!("\"{}\" {args}", path.display()));
+    let registry_guard = if path.file_name().is_some_and(|name| name == "OneChat.exe") {
+        TEST_APP_ARGS
+    } else {
+        ""
+    };
+    let mut cmd = utf(&format!("\"{}\" {args}{registry_guard}", path.display()));
     assert_ne!(
         CreateProcessW(
             null(),
@@ -3688,7 +3695,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         frame(set_dlg, "stage4_settings_dark");
-        let exit_lp = (((px(497) as u16) as isize) << 16) | ((px(64) as u16) as isize);
+        let exit_lp = (((px(555) as u16) as isize) << 16) | ((px(64) as u16) as isize);
         PostMessageW(set_dlg, WM_LBUTTONUP, 0, exit_lp);
         let mut confirm_dlg = null_mut();
         wait_for("exit confirm dialog", || {
@@ -4682,9 +4689,9 @@ fn compact_settings_hide_client_tray_toggle() {
         let px = |n: i32| (n * dpi + 48) / 96;
         let bounds = rect(dlg);
         assert_eq!(bounds.right - bounds.left, px(432));
-        assert_eq!(bounds.bottom - bounds.top, px(536));
+        assert_eq!(bounds.bottom - bounds.top, px(594));
 
-        let toggle_lp = ((px(288) as isize) << 16) | px(380) as isize;
+        let toggle_lp = ((px(348) as isize) << 16) | px(380) as isize;
         for enabled in [false, true] {
             send(dlg, WM_LBUTTONUP, 0, toggle_lp);
             wait_for("hide_client_tray persisted", || {
@@ -4697,17 +4704,31 @@ fn compact_settings_hide_client_tray_toggle() {
                     })
             });
         }
-        let notifications_lp = ((px(384) as isize) << 16) | px(380) as isize;
-        for enabled in [true, false] {
+        let notifications_lp = ((px(444) as isize) << 16) | px(380) as isize;
+        for enabled in [false, true] {
             send(dlg, WM_LBUTTONUP, 0, notifications_lp);
-            wait_for("desktop_notifications persisted", || {
+            wait_for("unified_notifications persisted", || {
                 fs::read(&config)
                     .ok()
                     .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                    .is_some_and(|settings| settings["desktop_notifications"].as_bool() == Some(enabled))
+                    .is_some_and(|settings| settings["unified_notifications"].as_bool() == Some(enabled))
             });
         }
-        let done_lp = ((px(497) as isize) << 16) | px(380) as isize;
+        for (x, expected) in [(255, Some(0x1B2B44)), (60, None)] {
+            send(dlg, WM_LBUTTONUP, 0, ((px(206) as isize) << 16) | px(x) as isize);
+            wait_for("header_color persisted", || {
+                fs::read(&config)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|settings| settings.get("header_color").cloned())
+                    .is_some_and(|color| if let Some(rgb) = expected {
+                        color.as_u64() == Some(rgb)
+                    } else {
+                        color.is_null()
+                    })
+            });
+        }
+        let done_lp = ((px(555) as isize) << 16) | px(380) as isize;
         send(dlg, WM_LBUTTONUP, 0, done_lp);
         wait_for("settings dialog closed", || IsWindow(dlg) == 0);
 
@@ -4814,7 +4835,7 @@ fn startup_auto_attach_policy_and_boundaries() {
         });
         let dpi = GetDpiForWindow(host).max(96) as i32;
         let px = |n: i32| (n * dpi + 48) / 96;
-        let toggle_lp = (((px(240) as u16) as isize) << 16) | ((px(380) as u16) as isize);
+        let toggle_lp = (((px(300) as u16) as isize) << 16) | ((px(380) as u16) as isize);
         send(set_dlg, WM_LBUTTONUP, 0, toggle_lp);
         assert!(
             FindWindowW(w!("OneChat.Confirm"), null()).is_null(),
@@ -8071,7 +8092,7 @@ fn dcomp_disable_env_keeps_dcrendertarget_and_printclient_consistent() {
         env_block.extend(utf("ONECHAT_DISABLE_DCOMP=1"));
         env_block.push(0);
         let mut pi = PROCESS_INFORMATION::default();
-        let mut cmd = utf(&format!("\"{}\"", exe.display()));
+        let mut cmd = utf(&format!("\"{}\"{TEST_APP_ARGS}", exe.display()));
         assert_ne!(
             CreateProcessW(
                 null(),
@@ -9956,7 +9977,7 @@ fn native_dock_bar_keeps_minimize_and_drag_in_sync() {
             assert_parked();
 
             send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
-            send(host, WM_APP + 42, 0, 0); // HOST_MINIMIZED 迟到时不得停靠已恢复的窗口。
+            send(host, WM_APP + 44, 0, 0); // HOST_MINIMIZED 迟到时不得停靠已恢复的窗口。
             assert!(native_dock_aligned(host, wx, seam));
         },
     );

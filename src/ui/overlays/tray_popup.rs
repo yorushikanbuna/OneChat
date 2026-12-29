@@ -179,6 +179,12 @@ unsafe fn paint_tray_popup(w: HWND, dc: HDC, st: &mut TrayPopupData) {
         }
         let avatar_box = [14.0, y + (TRAY_POPUP_ROW_H - 30.0) / 2.0, 30.0, 30.0];
         st.canvas.draw_item_avatar(&item, avatar_box, 30.0, 1.0);
+        let badge_bg = if st.hover == Some(i) { p.hover } else { p.paper };
+        st.canvas.fill(
+            [avatar_box[0] + 17.0, avatar_box[1] + 17.0, 16.0, 16.0],
+            4.0,
+            badge_bg,
+        );
         st.canvas
             .draw_platform_badge(avatar_box[0] + 18.0, avatar_box[1] + 18.0, 14.0, item.kind);
 

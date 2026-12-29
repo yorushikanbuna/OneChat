@@ -18,6 +18,11 @@ impl App {
             .collect()
     }
 
+    pub(super) unsafe fn sync_qq_notif_suppression(&mut self) -> std::io::Result<()> {
+        let has_docked_qq = self.clients.iter().any(|c| c.kind == Kind::Qq && c.is_docked());
+        self.qq_notif.sync(self.settings.unified_notifications, has_docked_qq)
+    }
+
     pub(super) unsafe fn detach_classic_clients(&mut self) -> bool {
         let mut i = self.clients.len();
         let mut detached = 0usize;
@@ -43,6 +48,7 @@ impl App {
         if detached == 0 {
             return false;
         }
+        let _ = self.sync_qq_notif_suppression();
         self.qq_classic_count = client::discover_qq_classic_count(&self.docked_qq_pids());
         self.refresh_list();
         self.layout();
@@ -202,6 +208,7 @@ impl App {
                 PostMessageW(dlg, ui::DIALOG_REFRESH, 0, 0);
             }
         }
+        let _ = self.sync_qq_notif_suppression();
         self.probe_accounts();
         added
     }
@@ -234,6 +241,7 @@ impl App {
                 first_failed.get_or_insert(i);
             }
         }
+        let _ = self.sync_qq_notif_suppression();
         if let Some(first) = first_new {
             self.settings.remember(&self.clients);
             self.save();
@@ -290,6 +298,7 @@ impl App {
             self.show_toast(msg);
             return false;
         }
+        let _ = self.sync_qq_notif_suppression();
         schedule_avatar_recheck_on_dock(&mut self.clients[idx], Instant::now());
         self.settings.remember(&self.clients);
         self.save();

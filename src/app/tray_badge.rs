@@ -18,7 +18,7 @@ pub(super) fn badge_timer_interval_ms(
     hidden_elapsed_ms: u64,
 ) -> u32 {
     if (!host_visible || host_iconic) && hidden_elapsed_ms > 10_000 {
-        800
+        600
     } else {
         BADGE_ACTIVE_MS
     }
@@ -28,8 +28,8 @@ pub(super) fn should_emit_desktop_balloon(
     enabled: bool,
     host_away: bool,
     notify_armed: bool,
-    last_notified: Option<&(String, String)>,
-    next_key: &(String, String),
+    last_notified: Option<&(u32, String, String)>,
+    next_key: &(u32, String, String),
 ) -> bool {
     enabled && host_away && notify_armed && last_notified != Some(next_key)
 }
@@ -287,6 +287,7 @@ impl App {
         }
         self.taskbar_badge.sync(self.host, self.total_unread());
         self.update_tray();
+        self.emit_wecom_notifications();
         if redraw {
             self.invalidate_host();
             if self.docked_bar_mode {
@@ -327,16 +328,68 @@ impl App {
         }
     }
 
+    unsafe fn emit_wecom_notifications(&mut self) {
+        for i in 0..self.clients.len() {
+            let c = &self.clients[i];
+            if c.kind == Kind::WeCom && c.unread() && c.notify_armed {
+                self.emit_account_notification(i, None);
+            }
+        }
+    }
+
+    unsafe fn emit_account_notification(
+        &mut self,
+        idx: usize,
+        preview: Option<&client::UnreadPreview>,
+    ) {
+        let c = &self.clients[idx];
+        let fg = GetForegroundWindow();
+        let host_visible = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
+        let viewing_active = self.active_id == Some(c.id)
+            && (fg == self.host || self.is_active_native_dock_window(fg));
+        let count = c.unread_count();
+        let dedupe_key = preview.map_or_else(
+            || (count, String::new(), String::new()),
+            |p| (count, p.sender.clone(), p.snippet.clone()),
+        );
+        if !should_emit_desktop_balloon(
+            self.settings.unified_notifications && self.tray,
+            !host_visible || !viewing_active,
+            c.notify_armed,
+            c.last_notified_preview.as_ref(),
+            &dedupe_key,
+        ) {
+            return;
+        }
+        let (title, body) = if let Some(p) = preview {
+            let body = if p.snippet.trim().is_empty() {
+                "发来一条新消息".to_owned()
+            } else {
+                p.snippet.clone()
+            };
+            (format!("{} · {}", c.name(), p.sender), body)
+        } else {
+            let body = if count > 0 {
+                format!("{count} 条新消息")
+            } else {
+                "收到新消息".to_owned()
+            };
+            (c.name(), body)
+        };
+        if desktop::tray_notify_balloon(self.host, self.pulse.base_icon(), &title, &body) {
+            let c = &mut self.clients[idx];
+            c.notify_armed = false;
+            c.last_notified_preview = Some(dedupe_key);
+            self.last_balloon_client_id = Some(c.id);
+        }
+    }
+
     pub(super) unsafe fn apply_accounts(&mut self) {
         let before = self.current().map(|c| c.hwnd);
         let mut ui_changed = false;
         let mut sort_needed = false;
         let mut save_needed = false;
-        let balloons_enabled = self.settings.desktop_notifications && self.tray;
         let now = Instant::now();
-        let host_visible = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
-        let fg_hwnd = GetForegroundWindow();
-        let active_is_fg_dock = self.is_active_native_dock_window(fg_hwnd);
         while let Ok(res) = self.account_rx.try_recv() {
             // id 跨接入保持不变，销毁后即使 HWND 和 PID 被复用也不会串号。
             let Some(i) = self
@@ -360,31 +413,7 @@ impl App {
                         c.unread_preview = next_preview.clone();
                         ui_changed = true;
                     }
-                    if let Some(ref p) = next_preview {
-                        let viewing_active = self.active_id == Some(c.id)
-                            && (fg_hwnd == self.host || active_is_fg_dock);
-                        let host_away = !host_visible || !viewing_active;
-                        let dedupe_key = (p.sender.clone(), p.snippet.clone());
-                        if should_emit_desktop_balloon(
-                            balloons_enabled,
-                            host_away,
-                            c.notify_armed,
-                            c.last_notified_preview.as_ref(),
-                            &dedupe_key,
-                        ) {
-                            let title = format!("{} · {}", c.name(), p.sender);
-                            let body = if p.snippet.trim().is_empty() {
-                                "发来一条新消息".to_owned()
-                            } else {
-                                p.snippet.clone()
-                            };
-                            if desktop::tray_notify_balloon(self.host, &title, &body) {
-                                c.notify_armed = false;
-                                c.last_notified_preview = Some(dedupe_key);
-                                self.last_balloon_client_id = Some(c.id);
-                            }
-                        }
-                    }
+                    self.emit_account_notification(i, next_preview.as_ref());
                 }
                 continue;
             }
@@ -513,6 +542,7 @@ impl App {
         } else {
             self.schedule_preview_probes();
             self.taskbar_badge.sync(self.host, self.total_unread());
+            self.emit_wecom_notifications();
         }
     }
 

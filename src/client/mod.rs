@@ -146,7 +146,7 @@ pub struct Client {
     pub preview_probe_at: Option<Instant>,
     pub preview_sig: Option<(u32, u32, bool, bool)>,
     pub preview_empty_retries: u8,
-    pub last_notified_preview: Option<(String, String)>,
+    pub last_notified_preview: Option<(u32, String, String)>,
     pub notify_armed: bool,
 }
 

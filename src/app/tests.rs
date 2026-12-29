@@ -154,10 +154,10 @@ fn clear_transient_unread_preserves_real_badges_and_preview_until_zero() {
     c.set_badge(badge::Badge::Count(3));
     c.set_tray_flash(true);
     c.flash = true;
-    let key = ("甲".to_owned(), "未读消息".to_owned());
+    let key = (3, "甲".to_owned(), "未读消息".to_owned());
     c.unread_preview = Some(client::UnreadPreview {
-        sender: key.0.clone(),
-        snippet: key.1.clone(),
+        sender: key.1.clone(),
+        snippet: key.2.clone(),
     });
     c.last_notified_preview = Some(key.clone());
 
@@ -184,9 +184,9 @@ fn clear_transient_unread_preserves_real_badges_and_preview_until_zero() {
 }
 
 #[test]
-fn desktop_balloon_requires_opt_in_and_new_unread_while_away() {
-    let old = ("甲".to_owned(), "之前的未读".to_owned());
-    let next = ("乙".to_owned(), "新消息".to_owned());
+fn desktop_balloon_requires_enabled_notifications_and_new_unread_while_away() {
+    let old = (1, "甲".to_owned(), "[图片]".to_owned());
+    let next = (2, old.1.clone(), old.2.clone());
     assert!(!should_emit_desktop_balloon(false, true, true, None, &next));
     assert!(!should_emit_desktop_balloon(true, false, true, None, &next));
     assert!(!should_emit_desktop_balloon(true, true, false, Some(&old), &next));
@@ -195,12 +195,26 @@ fn desktop_balloon_requires_opt_in_and_new_unread_while_away() {
 }
 
 #[test]
-fn desktop_notifications_default_to_off_in_existing_settings() {
+fn desktop_balloon_without_a_preview_uses_the_unread_count() {
+    let dot = (0, String::new(), String::new());
+    let counted = (1, String::new(), String::new());
+    assert!(should_emit_desktop_balloon(true, true, true, None, &dot));
+    assert!(!should_emit_desktop_balloon(true, true, true, Some(&dot), &dot));
+    assert!(should_emit_desktop_balloon(true, true, true, Some(&dot), &counted));
+}
+
+#[test]
+fn settings_default_to_unified_notifications_and_theme_header_color() {
     let settings: Settings = serde_json::from_str(r#"{"hide_client_tray":false}"#).unwrap();
-    assert!(!settings.desktop_notifications);
+    assert!(settings.unified_notifications);
+    assert_eq!(settings.header_color, None);
     assert!(!settings.hide_client_tray);
-    let enabled: Settings = serde_json::from_str(r#"{"desktop_notifications":true}"#).unwrap();
-    assert!(enabled.desktop_notifications);
+    let custom: Settings = serde_json::from_str(
+        r#"{"unified_notifications":false,"header_color":1585158}"#,
+    ).unwrap();
+    let json = serde_json::to_value(&custom).unwrap();
+    assert_eq!(json["unified_notifications"].as_bool(), Some(false));
+    assert_eq!(json["header_color"].as_u64(), Some(1585158));
 }
 
 #[test]
@@ -481,7 +495,7 @@ fn badge_timer_backs_off_only_when_away_for_over_ten_seconds() {
     for (visible, iconic) in [(false, false), (true, true), (false, true)] {
         assert_eq!(badge_timer_interval_ms(visible, iconic, 0), 450);
         assert_eq!(badge_timer_interval_ms(visible, iconic, 10_000), 450);
-        assert_eq!(badge_timer_interval_ms(visible, iconic, 10_001), 800);
+        assert_eq!(badge_timer_interval_ms(visible, iconic, 10_001), 600);
     }
 }
 

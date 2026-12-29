@@ -15,12 +15,13 @@ impl App {
         dialogs::SettingsSnap {
             theme: self.settings.theme,
             dark: self.dark,
+            header_color: self.settings.header_color,
             autostart: desktop::autostart(),
             boss_key_enabled: self.settings.boss_key_enabled,
             boss_key_conflict: self.boss_key_conflict,
             auto_attach: self.settings.auto_attach_enabled(),
             hide_client_tray: self.settings.hide_client_tray,
-            desktop_notifications: self.settings.desktop_notifications,
+            unified_notifications: self.settings.unified_notifications,
             status,
         }
     }
@@ -126,7 +127,8 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
             desktop::menu(host, theme, dark, &unread_items, None);
         }
         PendingModal::SettingsDialog => {
-            let desktop_notifications = settings_snap.desktop_notifications;
+            let header_color = settings_snap.header_color;
+            let unified_notifications = settings_snap.unified_notifications;
             let next = dialogs::show_settings(
                 host,
                 settings_snap,
@@ -140,6 +142,17 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
                                     if let Some(app) = s.as_mut() {
                                         app.settings.theme = id;
+                                        app.theme();
+                                        app.save();
+                                    }
+                                }
+                            });
+                        }
+                        dialogs::SettingsAction::SetHeaderColor(color) => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.settings.header_color = color;
                                         app.theme();
                                         app.save();
                                     }
@@ -211,12 +224,15 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                 }
                             });
                         }
-                        dialogs::SettingsAction::ToggleDesktopNotifications => {
+                        dialogs::SettingsAction::ToggleUnifiedNotifications => {
                             APP.with(|cell| {
                                 if let Ok(mut s) = cell.try_borrow_mut() {
                                     if let Some(app) = s.as_mut() {
-                                        app.settings.desktop_notifications =
-                                            !app.settings.desktop_notifications;
+                                        app.settings.unified_notifications =
+                                            !app.settings.unified_notifications;
+                                        if let Err(e) = app.sync_qq_notif_suppression() {
+                                            status_msg = Some(format!("QQ 原生通知设置未更改：{e}"));
+                                        }
                                         for c in &mut app.clients {
                                             c.notify_armed = false;
                                         }
@@ -236,12 +252,13 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                         dialogs::SettingsSnap {
                             theme,
                             dark,
+                            header_color,
                             autostart: desktop::autostart(),
                             boss_key_enabled: true,
                             boss_key_conflict: false,
                             auto_attach: true,
                             hide_client_tray: true,
-                            desktop_notifications,
+                            unified_notifications,
                             status: status_msg,
                         }
                     })
@@ -609,7 +626,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                 ui::PopoverRow::Action {
                     id: ui::MENU,
                     label: "设置",
-                    icon: ui::PopoverIcon::Edit,
+                    icon: ui::PopoverIcon::Settings,
                     checked: false,
                     toggle: None,
                     danger: false,

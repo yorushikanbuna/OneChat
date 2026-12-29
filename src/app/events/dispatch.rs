@@ -13,6 +13,38 @@ fn host_minimized_notification_is_ignored_after_restore() {
 use crate::app::tray_badge::{should_ignore_tray_click, tray_dblclick_window_ms};
 
 impl App {
+    unsafe fn hide_to_tray(&mut self, from_boss_key: bool) {
+        let w = self.host;
+        KillTimer(w, FAST_BADGE_TIMER);
+        self.save_window_rect();
+        let unread = self.unread_items();
+        if self.tray
+            && desktop::tray(
+                w,
+                NIM_MODIFY,
+                &unread,
+                self.pulse.icon(),
+                self.use_custom_tray_popup(),
+            )
+        {
+            self.clear_toast();
+            self.hover_card.hide();
+            self.dock_pending_activate = false;
+            self.host_minimize_pending = true;
+            self.control_guard = Some(Instant::now());
+            self.prepare_atomic_host_hide();
+            self.reclaim_foreground_from_dock();
+            ShowWindow(w, SW_HIDE);
+            self.host_minimize_pending = false;
+            self.park_all_native_docks();
+            self.sync_badge_timer(false, IsIconic(w) != 0, false);
+        } else if from_boss_key {
+            self.request_host_minimize(false);
+        } else {
+            self.command(desktop::EXIT, 0);
+        }
+    }
+
     pub(super) unsafe fn event(&mut self, m: u32, wp: usize, lp: isize) -> Option<isize> {
         let w = self.host;
         if m != 0 && m == self.shell {
@@ -21,7 +53,7 @@ impl App {
         match m {
             WM_HOTKEY if wp == BOSS_KEY_HOTKEY_ID as usize && self.boss_key_registered => {
                 if IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
-                    PostMessageW(w, WM_CLOSE, BOSS_KEY_HOTKEY_ID as usize, 0);
+                    self.hide_to_tray(true);
                 } else {
                     self.show(None);
                 }
@@ -457,8 +489,16 @@ impl App {
                         LAST_FG_WAS_DOCK_PAIR.load(Ordering::Relaxed),
                         self.last_host_restore_at
                             .is_some_and(|t| t.elapsed() < HOST_RESTORE_GUARD),
-                    ) {
-                        self.request_host_minimize(false);
+                    ) || (iconic
+                        && self.dock_refit_retries == 0
+                        && !self.dock_restoring_from_iconic
+                        && !self.modal_open
+                        && !parked)
+                    {
+                        // 先收起聊天窗，等 DefWindowProc 完成激活再最小化宿主。
+                        self.prepare_atomic_host_hide();
+                        self.host_minimize_pending = true;
+                        PostMessageW(w, MINIMIZE_HOST, 0, 0);
                         return None;
                     }
                     let want_activate = kind == WA_ACTIVE && !self.modal_open && !self.keyboard_focus;
@@ -466,28 +506,53 @@ impl App {
                         LAST_FG_WAS_DOCK_PAIR.store(true, Ordering::Relaxed);
                     }
                     if dock_visible_unparked {
-                        if want_activate {
-                            self.activate_active_native_dock();
-                        } else {
-                            self.sync_native_dock_zorder();
-                        }
+                        self.sync_native_dock_zorder();
                         self.schedule_zorder_settle();
+                        if want_activate {
+                            self.dock_pending_activate = true;
+                            PostMessageW(w, ACTIVATE_DOCK, 0, 0);
+                        }
                     } else if parked && !self.host_minimize_pending {
-                        self.show_native_dock(idx, want_activate);
+                        self.show_native_dock(idx, false);
+                        if want_activate {
+                            self.dock_pending_activate = true;
+                            PostMessageW(w, ACTIVATE_DOCK, 0, 0);
+                        }
                     } else if self.dock_refit_retries > 0 {
                         if want_activate {
                             self.dock_pending_activate = true;
                         }
                         self.sync_native_dock_zorder();
-                    } else if iconic && !self.dock_restoring_from_iconic && !self.modal_open {
-                        // 活跃窗口最小化时 Windows 会先激活宿主再投递 WinEvent；绝不复活它，直接联动最小化宿主。
-                        self.request_host_minimize(true);
-                        return None;
                     }
                     self.redraw_host();
                     return None;
                 }
                 return None;
+            }
+            ACTIVATE_DOCK => {
+                if self.dock_pending_activate
+                    && !self.host_minimize_pending
+                    && !self.modal_open
+                    && !self.keyboard_focus
+                    && IsWindowVisible(w) != 0
+                    && IsIconic(w) == 0
+                    && GetForegroundWindow() == w
+                    && self.active_native_dock_index().is_some_and(|idx| {
+                        let c = &self.clients[idx];
+                        !c.parked() && IsWindowVisible(c.hwnd) != 0 && IsIconic(c.hwnd) == 0
+                    })
+                {
+                    self.dock_pending_activate = false;
+                    self.activate_active_native_dock();
+                    self.schedule_zorder_settle();
+                }
+            }
+            MINIMIZE_HOST if self.host_minimize_pending => {
+                if IsIconic(w) != 0 {
+                    self.handle_host_minimized();
+                } else if IsWindowVisible(w) != 0 {
+                    self.minimize_host_window();
+                }
             }
             badge::RESULT_READY => {
                 let mut changed = false;
@@ -588,7 +653,6 @@ impl App {
                 return None;
             }
             HOST_MINIMIZED | WM_SIZE if m == HOST_MINIMIZED || wp as u32 == SIZE_MINIMIZED => {
-                self.host_minimize_pending = false;
                 if should_handle_host_minimized(m, IsIconic(w) != 0) {
                     self.handle_host_minimized();
                 }
@@ -611,7 +675,11 @@ impl App {
                         self.sync_render();
                         self.invalidate_host();
                         UpdateWindow(w);
-                        self.show_native_dock(idx, GetForegroundWindow() == w);
+                        self.show_native_dock(idx, false);
+                        if GetForegroundWindow() == w && !self.modal_open && !self.keyboard_focus {
+                            self.dock_pending_activate = true;
+                            PostMessageW(w, ACTIVATE_DOCK, 0, 0);
+                        }
                     } else {
                         self.layout();
                     }
@@ -712,31 +780,7 @@ impl App {
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => self.theme(),
             WM_CLOSE => {
-                KillTimer(w, FAST_BADGE_TIMER);
-                self.save_window_rect();
-                let unread = self.unread_items();
-                if self.tray
-                    && desktop::tray(
-                        w,
-                        NIM_MODIFY,
-                        &unread,
-                        self.pulse.icon(),
-                        self.use_custom_tray_popup(),
-                    )
-                {
-                    self.clear_toast();
-                    self.hover_card.hide();
-                    self.host_minimize_pending = false;
-                    self.control_guard = Some(Instant::now());
-                    self.prepare_atomic_host_hide();
-                    ShowWindow(w, SW_HIDE);
-                    self.park_all_native_docks();
-                    self.sync_badge_timer(false, IsIconic(w) != 0, false);
-                } else if wp == BOSS_KEY_HOTKEY_ID as usize {
-                    self.request_host_minimize(false);
-                } else {
-                    self.command(desktop::EXIT, 0);
-                }
+                self.hide_to_tray(wp == BOSS_KEY_HOTKEY_ID as usize);
             }
             WM_ENDSESSION if wp != 0 => {
                 self.release();

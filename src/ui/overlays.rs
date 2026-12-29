@@ -199,6 +199,7 @@ pub enum PopoverIcon {
     Detach,
     Dock,
     Restore,
+    Settings,
     ThemeSystem,
     ThemeLight,
     ThemeDark,
@@ -616,6 +617,7 @@ pub unsafe fn show_popover(
 // 页签悬停或键盘聚焦时在下方显示完整名称与状态，不转移焦点。
 struct HoverCardData {
     dark: bool,
+    shown: bool,
     title: String,
     subtitle: String,
     canvas: Canvas,
@@ -644,6 +646,13 @@ unsafe extern "system" fn hover_card_proc(w: HWND, m: u32, wp: usize, lp: isize)
     match m {
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTTRANSPARENT as isize,
+        WM_WINDOWPOSCHANGING => {
+            if !st.shown {
+                let pos = &mut *(lp as *mut WINDOWPOS);
+                pos.flags = (pos.flags & !SWP_SHOWWINDOW) | SWP_HIDEWINDOW;
+            }
+            return 0;
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(w, &mut ps);
@@ -700,6 +709,7 @@ impl HoverCard {
             RegisterClassW(&wc);
             let data = Box::into_raw(Box::new(HoverCardData {
                 dark,
+                shown: true,
                 title: title.to_owned(),
                 subtitle: subtitle.to_owned(),
                 canvas,
@@ -736,12 +746,14 @@ impl HoverCard {
             apply_rounded_window(self.hwnd, dark, palette(dark));
         }
         let same = self.shown_key == Some((account_id, dark))
+            && st.shown
             && st.title == title
             && st.subtitle == subtitle
             && IsWindowVisible(self.hwnd) != 0;
         if same {
             return;
         }
+        st.shown = true;
         st.title = title.to_owned();
         st.subtitle = subtitle.to_owned();
         let dpi = GetDpiForWindow(host).max(96) as i32;
@@ -769,8 +781,23 @@ impl HoverCard {
 
     pub unsafe fn hide(&mut self) {
         self.shown_key = None;
-        if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 && IsWindowVisible(self.hwnd) != 0 {
+        if self.hwnd.is_null() {
+            return;
+        }
+        if IsWindow(self.hwnd) == 0 {
+            self.hwnd = null_mut();
+            return;
+        }
+        let ptr = GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) as *mut HoverCardData;
+        if !ptr.is_null() {
+            (*ptr).shown = false;
+        }
+        if IsWindowVisible(self.hwnd) != 0 {
             ShowWindow(self.hwnd, SW_HIDE);
+        } else {
+            // 与 ToastWindow 一致：宿主最小化置位 WFHIDDENPOPUP 时销毁句柄，防止还原后残留复活。
+            DestroyWindow(self.hwnd);
+            self.hwnd = null_mut();
         }
     }
 }

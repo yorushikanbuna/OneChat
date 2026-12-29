@@ -194,6 +194,8 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct Settings {
     pub theme: usize,
+    #[serde(default)]
+    pub header_color: Option<u32>,
     pub window: Option<[i32; 4]>,
     pub maximized: bool,
     pub order: Vec<(String, String)>,
@@ -204,14 +206,15 @@ pub struct Settings {
     pub hide_client_tray: bool,
     #[serde(default = "default_true")]
     pub boss_key_enabled: bool,
-    #[serde(default)]
-    pub desktop_notifications: bool,
+    #[serde(default = "default_true")]
+    pub unified_notifications: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: 0,
+            header_color: None,
             window: None,
             maximized: false,
             order: Vec::new(),
@@ -220,7 +223,7 @@ impl Default for Settings {
             auto_attach_authorized: None,
             hide_client_tray: true,
             boss_key_enabled: true,
-            desktop_notifications: false,
+            unified_notifications: true,
         }
     }
 }
@@ -690,13 +693,18 @@ pub unsafe fn tray(
     Shell_NotifyIconW(op, &data) != 0
 }
 
-pub unsafe fn tray_notify_balloon(host: HWND, title: &str, body: &str) -> bool {
+pub unsafe fn tray_notify_balloon(host: HWND, icon: HICON, title: &str, body: &str) -> bool {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as _,
         hWnd: host,
         uID: TRAY_UID,
         uFlags: NIF_INFO,
-        dwInfoFlags: NIIF_NONE | NIIF_NOSOUND,
+        dwInfoFlags: if icon.is_null() {
+            NIIF_NONE | NIIF_NOSOUND
+        } else {
+            NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND
+        },
+        hBalloonIcon: icon,
         ..Default::default()
     };
     let title_units = truncate_utf16(title, data.szInfoTitle.len().saturating_sub(1));
@@ -939,6 +947,22 @@ pub unsafe fn title_style(w: HWND, dark: bool, rounded: bool) {
         (&border as *const u32).cast(),
         4,
     );
+}
+
+pub unsafe fn pick_color(owner: HWND, initial_rgb: u32) -> Option<u32> {
+    static CUSTOM_COLORS: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
+    let mut colors = *CUSTOM_COLORS.lock().unwrap();
+    let mut choice = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: ui::colorref(initial_rgb),
+        lpCustColors: colors.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    let picked = ChooseColorW(&mut choice) != 0;
+    *CUSTOM_COLORS.lock().unwrap() = colors;
+    picked.then(|| ui::colorref(choice.rgbResult))
 }
 
 pub unsafe fn pick_avatar_file(owner: HWND) -> Option<String> {

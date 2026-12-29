@@ -608,6 +608,8 @@ pub(crate) unsafe extern "system" fn winproc(w: HWND, m: u32, wp: usize, lp: isi
                 | client::ACCOUNT_READY
                 | client::NEXT_UNREAD_MISS
                 | QUICK_SWITCH_ACCOUNT
+                | ACTIVATE_DOCK
+                | MINIMIZE_HOST
                 | WM_HOTKEY => {
                     PostMessageW(w, m, wp, lp);
                     Some(0)

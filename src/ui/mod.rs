@@ -589,6 +589,42 @@ pub fn palette(dark: bool) -> Palette {
     }
 }
 
+pub const HEADER_PRESETS: [u32; 6] = [0xF3F3F3, 0xE8F0FA, 0xF4F1EA, 0x24272E, 0x1B2B44, 0x173128];
+
+fn rgb_luma(rgb: u32) -> f32 {
+    let r = ((rgb >> 16) & 0xFF) as f32;
+    let g = ((rgb >> 8) & 0xFF) as f32;
+    let b = (rgb & 0xFF) as f32;
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn rgb_is_dark(rgb: u32) -> bool {
+    rgb_luma(rgb) < 140.0
+}
+
+pub fn resolve_header_style(dark: bool, custom_rgb: Option<u32>) -> (u32, bool) {
+    let p = palette(dark);
+    let bg = if p.high_contrast { p.frame } else { custom_rgb.unwrap_or(p.frame) & 0xFFFFFF };
+    (bg, rgb_is_dark(bg))
+}
+
+#[test]
+fn header_style_uses_theme_or_custom_background() {
+    assert!(rgb_is_dark(0x000000));
+    assert!(rgb_is_dark(0x8B8B8B));
+    assert!(!rgb_is_dark(0x8C8C8C));
+    assert!(rgb_is_dark(0xFF0000));
+    assert!(!rgb_is_dark(0x00FF00));
+    for theme in [false, true] {
+        let p = palette(theme);
+        assert_eq!(resolve_header_style(theme, None), (p.frame, rgb_is_dark(p.frame)));
+        for (i, rgb) in HEADER_PRESETS.into_iter().enumerate() {
+            let expected = if p.high_contrast { (p.frame, rgb_is_dark(p.frame)) } else { (rgb, i >= 3) };
+            assert_eq!(resolve_header_style(theme, Some(rgb)), expected);
+        }
+    }
+}
+
 pub unsafe fn apply_rounded_window(w: HWND, dark: bool, p: Palette) {
     // 外轮廓和描边均交给 DWM，避免客户区描边与系统圆角分离。
     let border = (!p.dark || p.high_contrast).then(|| colorref(p.divider));
@@ -614,6 +650,7 @@ unsafe fn apply_window_outline(w: HWND, dark: bool, border: Option<u32>) {
 #[derive(Clone, Default)]
 pub struct HostView {
     pub header_dark: bool,
+    pub header_bg: Option<u32>,
     pub only_unread: bool,
     pub dark: bool,
     pub maximized: bool,

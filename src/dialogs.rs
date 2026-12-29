@@ -19,23 +19,25 @@ pub struct ManageRow {
 pub struct SettingsSnap {
     pub theme: usize,
     pub dark: bool,
+    pub header_color: Option<u32>,
     pub autostart: bool,
     pub boss_key_enabled: bool,
     pub boss_key_conflict: bool,
     pub auto_attach: bool,
     pub hide_client_tray: bool,
-    pub desktop_notifications: bool,
+    pub unified_notifications: bool,
     pub status: Option<String>,
 }
 
 pub enum SettingsAction {
     Refresh,
     SetTheme(usize),
+    SetHeaderColor(Option<u32>),
     ToggleAutostart,
     ToggleBossKey,
     ToggleAutoAttach,
     ToggleHideClientTray,
-    ToggleDesktopNotifications,
+    ToggleUnifiedNotifications,
     OpenManage,
     OpenShortcuts,
     RequestExit,
@@ -71,6 +73,16 @@ struct ConfirmState {
     accepted: bool,
     done: bool,
     canvas: Canvas,
+}
+
+unsafe fn track_mouse_leave(w: HWND) {
+    let mut ev = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: w,
+        dwHoverTime: 0,
+    };
+    TrackMouseEvent(&mut ev);
 }
 
 fn confirm_hit(dx: f32, dy: f32) -> i32 {
@@ -144,7 +156,21 @@ unsafe extern "system" fn confirm_proc(w: HWND, m: u32, wp: usize, lp: isize) ->
             paint_confirm(w, wp as HDC, st);
             return 0;
         }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(w, &mut pt);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
+            if dy < 54.0 && confirm_hit(dx, dy) == 0 {
+                return HTCAPTION as isize;
+            }
+            return HTCLIENT as isize;
+        }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = confirm_hit(
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
@@ -152,6 +178,13 @@ unsafe extern "system" fn confirm_proc(w: HWND, m: u32, wp: usize, lp: isize) ->
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -321,14 +354,24 @@ unsafe fn draw_switch(c: &Canvas, x: f32, y: f32, on: bool, p: ui::Palette) {
 }
 
 const SETTINGS_WIDTH: i32 = 432;
-const SETTINGS_SWITCH_TOP: f32 = 168.0;
+const SETTINGS_HEIGHT: i32 = 594;
+const SETTINGS_FOLLOW_HEADER: [f32; 4] = [24.0, 192.0, 72.0, 28.0];
+const SETTINGS_CUSTOM_HEADER: [f32; 4] = [332.0, 192.0, 76.0, 28.0];
+const SETTINGS_SWITCH_TOP: f32 = 228.0;
 const SETTINGS_SWITCH_HEIGHT: f32 = 48.0;
 
-const SETTINGS_HEIGHT: i32 = 536;
 const SETTINGS_SWITCH_COUNT: usize = 5;
-const SETTINGS_LINKS_TOP: f32 = 418.0;
-const SETTINGS_STATUS_TOP: f32 = 454.0;
-const SETTINGS_FOOTER_TOP: f32 = 478.0;
+const SETTINGS_LINKS_TOP: f32 = 480.0;
+const SETTINGS_STATUS_TOP: f32 = 516.0;
+const SETTINGS_FOOTER_TOP: f32 = 536.0;
+const SETTINGS_MANAGE: [f32; 4] = [16.0, SETTINGS_LINKS_TOP, 104.0, 32.0];
+const SETTINGS_SHORTCUTS: [f32; 4] = [148.0, SETTINGS_LINKS_TOP, 96.0, 32.0];
+const SETTINGS_DONE: [f32; 4] = [324.0, SETTINGS_FOOTER_TOP, 84.0, 38.0];
+const SETTINGS_EXIT: [f32; 4] = [18.0, SETTINGS_FOOTER_TOP, 96.0, 38.0];
+
+fn settings_swatch(index: usize) -> [f32; 4] {
+    [124.0 + index as f32 * 30.0, 195.0, 22.0, 22.0]
+}
 
 fn settings_hit(dx: f32, dy: f32) -> i32 {
     if (380.0..=412.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
@@ -341,32 +384,72 @@ fn settings_hit(dx: f32, dy: f32) -> i32 {
         if (154.0..=276.0).contains(&dx) {
             return 11;
         }
-        if (284.0..=408.0).contains(&dx) {
+        if (284.0..=406.0).contains(&dx) {
             return 12;
         }
     }
+    let contains = |[x, y, w, h]: [f32; 4]| (x..x + w).contains(&dx) && (y..y + h).contains(&dy);
+    if contains(SETTINGS_FOLLOW_HEADER) {
+        return 40;
+    }
+    for i in 0..ui::HEADER_PRESETS.len() {
+        if contains(settings_swatch(i)) {
+            return 41 + i as i32;
+        }
+    }
+    if contains(SETTINGS_CUSTOM_HEADER) {
+        return 47;
+    }
     if (SETTINGS_SWITCH_TOP..SETTINGS_SWITCH_TOP + SETTINGS_SWITCH_HEIGHT * SETTINGS_SWITCH_COUNT as f32).contains(&dy)
-        && (24.0..=408.0).contains(&dx)
+        && (18.0..414.0).contains(&dx)
     {
         return 21 + ((dy - SETTINGS_SWITCH_TOP) / SETTINGS_SWITCH_HEIGHT) as i32;
     }
-    if (SETTINGS_LINKS_TOP..=SETTINGS_LINKS_TOP + 32.0).contains(&dy) {
-        if (24.0..=112.0).contains(&dx) {
-            return 30;
-        }
-        if (156.0..=236.0).contains(&dx) {
-            return 31;
-        }
-    }
-    if (SETTINGS_FOOTER_TOP..=SETTINGS_FOOTER_TOP + 38.0).contains(&dy) {
-        if (24.0..=110.0).contains(&dx) {
-            return 3;
-        }
-        if (324.0..=408.0).contains(&dx) {
-            return 2;
+    for (hit, bounds) in [(30, SETTINGS_MANAGE), (31, SETTINGS_SHORTCUTS), (3, SETTINGS_EXIT), (2, SETTINGS_DONE)] {
+        if contains(bounds) {
+            return hit;
         }
     }
     0
+}
+
+unsafe fn paint_header_color_settings(st: &SettingsState<'_>, p: ui::Palette, cw: f32) {
+    let c = &st.canvas;
+    let color = st.snap.header_color;
+    let state_text = color.map_or_else(|| "跟随主题".to_owned(), |rgb| format!("#{:06X}", rgb & 0xFFFFFF));
+    let label_width = c.measure_text(&state_text, F_SUB).ceil() + 1.0;
+    c.text("顶栏颜色", [24.0, 166.0, 120.0, 22.0], F_MENU, p.ink);
+    c.text(&state_text, [cw - 24.0 - label_width, 166.0, label_width, 22.0], F_SUB, p.minor);
+
+    let custom = color.filter(|rgb| !ui::HEADER_PRESETS.contains(rgb));
+    for (hit, bounds, label, active) in [
+        (40, SETTINGS_FOLLOW_HEADER, "跟随主题", color.is_none()),
+        (47, SETTINGS_CUSTOM_HEADER, "自定义…", custom.is_some()),
+    ] {
+        let [x, y, w, h] = bounds;
+        c.fill(bounds, 8.0, if st.hover == hit { p.hover } else { p.muted });
+        if active {
+            c.stroke([x + 0.75, y + 0.75, w - 1.5, h - 1.5], 7.25, 1.5, p.accent);
+        }
+        let text_bounds = if let Some(rgb) = custom.filter(|_| hit == 47) {
+            c.dot(x + 10.0, y + h / 2.0, 4.0, rgb);
+            [x + 15.0, y, w - 15.0, h]
+        } else {
+            bounds
+        };
+        c.text(label, text_bounds, F_SUB_C, p.ink);
+    }
+
+    for (i, rgb) in ui::HEADER_PRESETS.into_iter().enumerate() {
+        let bounds @ [x, y, w, h] = settings_swatch(i);
+        c.fill(bounds, 6.0, rgb);
+        let border = if ui::rgb_is_dark(rgb) { 0xFFFFFF } else { 0x000000 };
+        c.stroke_a([x + 0.5, y + 0.5, w - 1.0, h - 1.0], 5.5, 1.0, border, 0.22);
+        if color == Some(rgb) || st.hover == 41 + i as i32 {
+            let alpha = if color == Some(rgb) { 1.0 } else { 0.5 };
+            c.stroke_a([x - 2.0, y - 2.0, w + 4.0, h + 4.0], 8.0, 1.5, p.accent, alpha);
+        }
+    }
 }
 
 unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
@@ -418,6 +501,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         st.canvas.draw_menu_icon(icon, x + 61.0, 108.0, fg);
         st.canvas.text(label, [x + 4.0, 124.0, 114.0, 22.0], F_SUB_C, fg);
     }
+    paint_header_color_settings(st, p, cw);
 
     let switches: [(&str, &str, bool); SETTINGS_SWITCH_COUNT] = [
         (
@@ -445,9 +529,9 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
             st.snap.boss_key_enabled,
         ),
         (
-            "桌面弹窗通知",
-            "仅在关闭应用原生通知时开启，避免重复提醒",
-            st.snap.desktop_notifications,
+            "整合桌面通知",
+            "由 OneChat 统一推送新消息，并静音 QQ 原生弹窗",
+            st.snap.unified_notifications,
         ),
     ];
     for (i, (title, desc, on)) in switches.into_iter().enumerate() {
@@ -472,11 +556,12 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         );
     }
 
-    for (hit, x, w_, label) in [(30, 24.0, 88.0, "窗口管理"), (31, 156.0, 80.0, "快捷键")] {
+    for (hit, bounds, label) in [(30, SETTINGS_MANAGE, "窗口管理"), (31, SETTINGS_SHORTCUTS, "快捷键")] {
+        let [x, y, w, h] = bounds;
         if st.hover == hit {
-            st.canvas.fill([x - 8.0, SETTINGS_LINKS_TOP, w_ + 16.0, 32.0], 14.0, p.hover);
+            st.canvas.fill(bounds, 14.0, p.hover);
         }
-        st.canvas.text(label, [x, SETTINGS_LINKS_TOP, w_, 32.0], F_MENU, p.accent);
+        st.canvas.text(label, [x + 8.0, y, w - 16.0, h], F_MENU, p.accent);
     }
 
     if let Some(msg) = &st.snap.status {
@@ -491,18 +576,16 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
     }
 
     if st.hover == 3 {
-        st.canvas
-            .fill([18.0, SETTINGS_FOOTER_TOP, 96.0, 38.0], 19.0, p.hover);
+        st.canvas.fill(SETTINGS_EXIT, 19.0, p.hover);
     }
     st.canvas
         .text("退出应用", [24.0, SETTINGS_FOOTER_TOP, 84.0, 38.0], F_MENU, p.danger);
     st.canvas.fill(
-        [324.0, SETTINGS_FOOTER_TOP, 84.0, 38.0],
+        SETTINGS_DONE,
         19.0,
         if st.hover == 2 { p.indicator } else { p.accent },
     );
-    st.canvas
-        .text("完成", [324.0, SETTINGS_FOOTER_TOP, 84.0, 38.0], F_BTN, p.on_accent);
+    st.canvas.text("完成", SETTINGS_DONE, F_BTN, p.on_accent);
     st.canvas.finish(w);
 }
 
@@ -546,6 +629,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             return HTCLIENT as isize;
         }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = settings_hit(
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
@@ -553,6 +637,13 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -596,7 +687,7 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                         22 => SettingsAction::ToggleAutoAttach,
                         23 => SettingsAction::ToggleHideClientTray,
                         24 => SettingsAction::ToggleBossKey,
-                        _ => SettingsAction::ToggleDesktopNotifications,
+                        _ => SettingsAction::ToggleUnifiedNotifications,
                     };
                     st.snap = (st.on_action)(w, action);
                     InvalidateRect(w, null(), 0);
@@ -610,6 +701,19 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                     st.next = Some(SettingsAction::OpenShortcuts);
                     st.done = true;
                     PostMessageW(w, WM_NULL, 0, 0);
+                }
+                hit @ 40..=46 => {
+                    let color = if hit == 40 { None } else { Some(ui::HEADER_PRESETS[(hit - 41) as usize]) };
+                    st.snap = (st.on_action)(w, SettingsAction::SetHeaderColor(color));
+                    InvalidateRect(w, null(), 0);
+                }
+                47 => {
+                    let initial = st.snap.header_color.unwrap_or_else(|| palette(st.snap.dark).frame);
+                    if let Some(rgb) = desktop::pick_color(w, initial) {
+                        let st = &mut *ptr;
+                        st.snap = (st.on_action)(w, SettingsAction::SetHeaderColor(Some(rgb)));
+                        InvalidateRect(w, null(), 0);
+                    }
                 }
                 _ => {}
             }
@@ -965,7 +1069,21 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
             InvalidateRect(w, null(), 0);
             return 0;
         }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(w, &mut pt);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
+            if dy < 54.0 && manage_hit(st, dx, dy) == 0 {
+                return HTCAPTION as isize;
+            }
+            return HTCLIENT as isize;
+        }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = manage_hit(
                 st,
@@ -974,6 +1092,13 @@ unsafe extern "system" fn manage_proc(w: HWND, m: u32, wp: usize, lp: isize) -> 
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -1409,7 +1534,21 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
             InvalidateRect(w, null(), 0);
             return 0;
         }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(w, &mut pt);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
+            if dy < 54.0 && add_hit(st, dx, dy) == 0 {
+                return HTCAPTION as isize;
+            }
+            return HTCLIENT as isize;
+        }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = add_hit(
                 st,
@@ -1418,6 +1557,13 @@ unsafe extern "system" fn add_proc(w: HWND, m: u32, wp: usize, lp: isize) -> isi
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -1702,7 +1848,21 @@ unsafe extern "system" fn shortcuts_proc(w: HWND, m: u32, wp: usize, lp: isize) 
             paint_shortcuts(w, wp as HDC, st);
             return 0;
         }
+        WM_NCHITTEST => {
+            let mut pt = POINT {
+                x: (lp & 0xffff) as i16 as i32,
+                y: ((lp >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(w, &mut pt);
+            let dpi = GetDpiForWindow(w).max(96) as f32;
+            let (dx, dy) = (pt.x as f32 * 96.0 / dpi, pt.y as f32 * 96.0 / dpi);
+            if dy < 54.0 && shortcuts_hit(dx, dy) == 0 {
+                return HTCAPTION as isize;
+            }
+            return HTCLIENT as isize;
+        }
         WM_MOUSEMOVE => {
+            track_mouse_leave(w);
             let dpi = GetDpiForWindow(w).max(96) as f32;
             let hit = shortcuts_hit(
                 (lp & 0xffff) as i16 as f32 * 96.0 / dpi,
@@ -1710,6 +1870,13 @@ unsafe extern "system" fn shortcuts_proc(w: HWND, m: u32, wp: usize, lp: isize) 
             );
             if st.hover != hit {
                 st.hover = hit;
+                InvalidateRect(w, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            if st.hover != 0 {
+                st.hover = 0;
                 InvalidateRect(w, null(), 0);
             }
             return 0;
@@ -1904,14 +2071,23 @@ mod tests {
 
 #[test]
 fn settings_switches_and_footer_follow_compact_layout() {
-    for (y, hit) in [(192.0, 21), (240.0, 22), (288.0, 23), (336.0, 24), (384.0, 25)] {
+    assert_eq!(settings_hit(60.0, 206.0), 40);
+    for (i, x) in [135.0, 165.0, 195.0, 225.0, 255.0, 285.0].into_iter().enumerate() {
+        assert_eq!(settings_hit(x, 206.0), 41 + i as i32);
+        assert_eq!(settings_hit(x, 194.0), 0);
+        assert_eq!(settings_hit(x + 15.0, 206.0), 0);
+    }
+    assert_eq!(settings_hit(370.0, 206.0), 47);
+    assert_eq!(settings_hit(370.0, 224.0), 0);
+    for (y, hit) in [(252.0, 21), (300.0, 22), (348.0, 23), (396.0, 24), (444.0, 25)] {
         assert_eq!(settings_hit(380.0, y), hit);
     }
-    assert_eq!(settings_hit(380.0, 408.0), 0);
-    assert_eq!(settings_hit(50.0, 433.0), 30);
-    assert_eq!(settings_hit(180.0, 433.0), 31);
-    assert_eq!(settings_hit(380.0, 464.0), 0);
-    assert_eq!(settings_hit(380.0, 497.0), 2);
+    assert_eq!(settings_hit(380.0, 468.0), 0);
+    assert_eq!(settings_hit(50.0, 496.0), 30);
+    assert_eq!(settings_hit(180.0, 496.0), 31);
+    assert_eq!(settings_hit(380.0, 526.0), 0);
+    assert_eq!(settings_hit(64.0, 555.0), 3);
+    assert_eq!(settings_hit(380.0, 555.0), 2);
 }
 
 #[test]

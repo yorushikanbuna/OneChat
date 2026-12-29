@@ -14,6 +14,9 @@ use super::*;
 pub(super) use self::events::winproc;
 
 const MODAL_TRIGGER: u32 = WM_APP + 13;
+const ACTIVATE_DOCK: u32 = WM_APP + 42;
+const MINIMIZE_HOST: u32 = WM_APP + 43;
+const HOST_MINIMIZED: u32 = WM_APP + 44;
 const BOSS_KEY_HOTKEY_ID: i32 = 1;
 const DOCK_REFIT_TIMER: usize = 6;
 const TOAST_TIMER: usize = 8;
@@ -140,6 +143,7 @@ pub(super) struct App {
     native_click: notify::NativeClick,
     tray_flash: notify::TrayFlash,
     native_tray: notify::NativeTrayHider,
+    qq_notif: notify::QqNotificationSuppressor,
     startup_auto_attach: bool,
     shell: u32,
     taskbar: u32,
@@ -167,9 +171,7 @@ impl App {
         startup: bool,
     ) -> Self {
         let dark = settings.dark();
-        let header_dark = desktop::system_dark();
-        let hp = ui::palette(header_dark);
-        let seam_rgb = if hp.high_contrast { hp.paper } else { hp.frame };
+        let (header_bg, header_dark) = ui::resolve_header_style(dark, settings.header_color);
         desktop::title_style(host, dark, true);
         let mut stage_rect = RECT::default();
         GetWindowRect(host, &mut stage_rect);
@@ -200,7 +202,7 @@ impl App {
             dock_pending_activate: false,
             host_minimize_pending: false,
             last_host_restore_at: None,
-            seam: native_dock::SeamBacking::new(seam_rgb),
+            seam: native_dock::SeamBacking::new(header_bg),
             dock_preview_cache: None,
             active_id: None,
             focused_id: None,
@@ -238,6 +240,7 @@ impl App {
             native_click: notify::NativeClick::default(),
             tray_flash,
             native_tray: notify::NativeTrayHider::new(),
+            qq_notif: notify::QqNotificationSuppressor::new(),
             startup_auto_attach,
             shell: {
                 let s = RegisterWindowMessageW(w!("SHELLHOOK"));
@@ -473,6 +476,7 @@ impl App {
         let pending_free = self.clients.iter().filter(|c| !c.is_docked()).count();
         let view = ui::HostView {
             header_dark: self.header_dark,
+            header_bg: self.settings.header_color,
             only_unread: self.only_unread,
             dark: self.dark,
             maximized: self.pseudo_maximized || IsZoomed(self.host) != 0,
@@ -655,17 +659,17 @@ impl App {
                 let _ = self.detach_native_dock(i, false);
             }
         }
+        let _ = self.qq_notif.restore();
         self.seam.destroy();
         true
     }
 
     unsafe fn theme(&mut self) {
         self.dark = self.settings.dark();
-        self.header_dark = desktop::system_dark();
-        let hp = ui::palette(self.header_dark);
-        self.seam
-            .set_rgb(if hp.high_contrast { hp.paper } else { hp.frame });
-        desktop::title_style(self.host, self.dark, self.host_wants_rounded_corners());
+        let (header_bg, header_dark) = ui::resolve_header_style(self.dark, self.settings.header_color);
+        self.header_dark = header_dark;
+        self.seam.set_rgb(header_bg);
+        self.sync_host_title_style();
         if self.tray_popup.is_visible() {
             let unread = self.unread_items();
             self.tray_popup.update_items(self.host, self.dark, unread);
@@ -680,6 +684,11 @@ impl App {
         if self.docked_bar_mode {
             desktop::invalidate_host_iconic_thumbnail(self.host);
         }
+    }
+
+    unsafe fn sync_host_title_style(&self) {
+        let dark = if self.docked_bar_mode { self.header_dark } else { self.dark };
+        desktop::title_style(self.host, dark, self.host_wants_rounded_corners());
     }
 }
 

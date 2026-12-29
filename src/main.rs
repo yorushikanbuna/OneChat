@@ -40,7 +40,6 @@ const CLIENT_EVENT: u32 = WM_APP + 5;
 const RESIZE: u32 = WM_APP + 6;
 const ESC_BLOCKED: u32 = WM_APP + 38;
 const QUICK_SWITCH_ACCOUNT: u32 = WM_APP + 40;
-const HOST_MINIMIZED: u32 = WM_APP + 42;
 const SCAN_TIMER: usize = 1;
 
 pub(crate) static LAST_FG_WAS_DOCK_PAIR: AtomicBool = AtomicBool::new(false);
@@ -314,6 +313,32 @@ unsafe fn last_input_was_keyboard() -> bool {
         && input.dwTime == LAST_KEYBOARD_INPUT_TIME.load(Ordering::Relaxed)
 }
 
+fn is_transient_taskbar_popup_class(class: &str) -> bool {
+    is_taskbar_class(class)
+        || matches!(
+            class,
+            "TaskListThumbnailWnd"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "Xaml_WindowedPopupClass"
+        )
+}
+
+#[test]
+fn foreground_tracking_ignores_transient_taskbar_popups() {
+    for class in [
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "TaskListThumbnailWnd",
+        "NotifyIconOverflowWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "Xaml_WindowedPopupClass",
+    ] {
+        assert!(is_transient_taskbar_popup_class(class), "{class}");
+    }
+    assert!(!is_transient_taskbar_popup_class("OneChat.Host"));
+}
+
 unsafe extern "system" fn client_win_event(
     _: HWINEVENTHOOK,
     event: u32,
@@ -348,15 +373,13 @@ unsafe extern "system" fn client_win_event(
         };
         if event == EVENT_SYSTEM_FOREGROUND {
             let class = taskbar_window_class(GetAncestor(w, GA_ROOT));
-            if !is_taskbar_class(&class)
-                && !matches!(
-                    class.as_str(),
-                    "TaskListThumbnailWnd"
-                        | "NotifyIconOverflowWindow"
-                        | "TopLevelWindowForOverflowXamlIsland"
-                )
-            {
-                LAST_FG_WAS_DOCK_PAIR.store(app.is_active_native_dock_window(w), Ordering::Relaxed);
+            if !is_transient_taskbar_popup_class(&class) {
+                LAST_FG_WAS_DOCK_PAIR.store(
+                    IsWindowVisible(app.host) != 0
+                        && IsIconic(app.host) == 0
+                        && app.is_active_native_dock_window(w),
+                    Ordering::Relaxed,
+                );
             }
         }
         if !app.has_native_dock_window(w) {
