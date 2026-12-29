@@ -516,7 +516,7 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
         ),
         (
             "隐藏已接入应用托盘图标",
-            "接入时隐藏微信或 QQ 的原生托盘图标",
+            "接入时隐藏微信、QQ 和企业微信的原生托盘图标",
             st.snap.hide_client_tray,
         ),
         (

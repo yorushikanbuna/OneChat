@@ -704,8 +704,26 @@ unsafe fn reg_string(parent: HKEY, subkey: *const u16, value: *const u16) -> Opt
     Some(String::from_utf16_lossy(&buf[..len]))
 }
 
-// 分开读取微信的 IconGuid 和 QQ 的 UID，不能按托盘排列顺序混用。
-unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
+#[derive(Default)]
+struct TrayRegistryIds {
+    wechat_guids: Vec<GUID>,
+    qq_uids: Vec<u32>,
+    wecom_guids: Vec<GUID>,
+}
+
+fn push_unique_guid(list: &mut Vec<GUID>, guid: GUID) {
+    if !list.iter().any(|g: &GUID| {
+        g.data1 == guid.data1
+            && g.data2 == guid.data2
+            && g.data3 == guid.data3
+            && g.data4 == guid.data4
+    }) {
+        list.push(guid);
+    }
+}
+
+// 分开读取微信、企业微信的 IconGuid 和 QQ 的 UID，不能按托盘排列顺序混用。
+unsafe fn tray_ids() -> TrayRegistryIds {
     let mut root: HKEY = null_mut();
     if RegOpenKeyExW(
         HKEY_CURRENT_USER,
@@ -715,10 +733,9 @@ unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
         &mut root,
     ) != 0
     {
-        return (Vec::new(), Vec::new());
+        return TrayRegistryIds::default();
     }
-    let mut out = Vec::new();
-    let mut qq = Vec::new();
+    let mut ids = TrayRegistryIds::default();
     let mut index = 0u32;
     loop {
         let mut name = [0u16; 128];
@@ -740,7 +757,8 @@ unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
         let Some(exe) = reg_string(root, name.as_ptr(), w!("ExecutablePath")) else {
             continue;
         };
-        if Kind::Qq.matches_path(Path::new(&exe)) {
+        let path = Path::new(&exe);
+        if Kind::Qq.matches_path(path) {
             let mut uid = 0u32;
             if RegGetValueW(
                 root,
@@ -751,29 +769,28 @@ unsafe fn tray_ids() -> (Vec<GUID>, Vec<u32>) {
                 (&mut uid as *mut u32).cast(),
                 &mut 4,
             ) == 0
-                && !qq.contains(&uid)
+                && !ids.qq_uids.contains(&uid)
             {
-                qq.push(uid);
+                ids.qq_uids.push(uid);
             }
         }
-        if !Kind::WeChat.matches_path(Path::new(&exe)) {
-            continue;
+        if Kind::WeChat.matches_path(path) {
+            if let Some(guid) =
+                reg_string(root, name.as_ptr(), w!("IconGuid")).and_then(|s| parse_guid(&s))
+            {
+                push_unique_guid(&mut ids.wechat_guids, guid);
+            }
         }
-        if let Some(guid) =
-            reg_string(root, name.as_ptr(), w!("IconGuid")).and_then(|s| parse_guid(&s))
-        {
-            if !out.iter().any(|g: &GUID| {
-                g.data1 == guid.data1
-                    && g.data2 == guid.data2
-                    && g.data3 == guid.data3
-                    && g.data4 == guid.data4
-            }) {
-                out.push(guid);
+        if Kind::WeCom.matches_path(path) {
+            if let Some(guid) =
+                reg_string(root, name.as_ptr(), w!("IconGuid")).and_then(|s| parse_guid(&s))
+            {
+                push_unique_guid(&mut ids.wecom_guids, guid);
             }
         }
     }
     RegCloseKey(root);
-    (out, qq)
+    ids
 }
 
 #[derive(Clone, Copy)]
@@ -1246,7 +1263,7 @@ unsafe fn find_qq_uid_target(
 // 管理被隐藏的已接入客户端原生系统托盘图标；确保安全归属校验、跨闪烁持续隐藏与退出/弹出无损恢复。
 pub struct NativeTrayHider {
     hidden: Vec<(u64, TrayIconTarget)>,
-    cached_ids: (Vec<GUID>, Vec<u32>),
+    cached_ids: TrayRegistryIds,
     ids_at: Option<Instant>,
 }
 
@@ -1269,7 +1286,7 @@ impl NativeTrayHider {
     pub fn new() -> Self {
         Self {
             hidden: Vec::new(),
-            cached_ids: (Vec::new(), Vec::new()),
+            cached_ids: TrayRegistryIds::default(),
             ids_at: None,
         }
     }
@@ -1279,7 +1296,7 @@ impl NativeTrayHider {
     }
 
     pub fn cached_qq_uids(&self) -> &[u32] {
-        &self.cached_ids.1
+        &self.cached_ids.qq_uids
     }
 
     pub unsafe fn qq_tray_target(&self, client_id: u64, hwnd: HWND) -> Option<(usize, u32)> {
@@ -1389,8 +1406,7 @@ impl NativeTrayHider {
 
         // Pass 3：为新接入且符合安全条件的客户端隐藏原生托盘图标。
         let need_new = clients.iter().any(|c| {
-            c.kind != Kind::WeCom
-                && c.is_docked()
+            c.is_docked()
                 && c.valid()
                 && !self.hidden.iter().any(|&(id, _)| id == c.id)
         });
@@ -1408,6 +1424,10 @@ impl NativeTrayHider {
             .iter()
             .filter(|c| c.kind == Kind::WeChat && c.valid())
             .all(Client::is_docked);
+        let all_wecom_embedded = clients
+            .iter()
+            .filter(|c| c.kind == Kind::WeCom && c.valid())
+            .all(Client::is_docked);
 
         for c in clients {
             if !c.is_docked()
@@ -1418,12 +1438,25 @@ impl NativeTrayHider {
             }
             let taken: Vec<TrayIconTarget> = self.hidden.iter().map(|&(_, t)| t).collect();
             let target = match c.kind {
-                Kind::WeCom => None,
+                Kind::WeCom => {
+                    if !all_wecom_embedded {
+                        None
+                    } else {
+                        self.cached_ids.wecom_guids.iter().find_map(|&g| {
+                            let cand = TrayIconTarget::Guid(g);
+                            if taken.contains(&cand) {
+                                return None;
+                            }
+                            let r = tray_icon_rect(cand)?;
+                            ((r.right - r.left) <= 96 && (r.bottom - r.top) <= 96).then_some(cand)
+                        })
+                    }
+                }
                 Kind::WeChat => find_wechat_uid_target(c.hwnd, &taken).or_else(|| {
                     if !all_wechat_embedded {
                         return None;
                     }
-                    self.cached_ids.0.iter().find_map(|&g| {
+                    self.cached_ids.wechat_guids.iter().find_map(|&g| {
                         let cand = TrayIconTarget::Guid(g);
                         if taken.contains(&cand) {
                             return None;
@@ -1436,7 +1469,7 @@ impl NativeTrayHider {
                     if qq_classic_count > 0 {
                         None
                     } else {
-                        find_qq_uid_target(c, clients, &self.cached_ids.1, &self.hidden)
+                        find_qq_uid_target(c, clients, &self.cached_ids.qq_uids, &self.hidden)
                     }
                 }
             };
@@ -1716,7 +1749,9 @@ impl TrayFlash {
                     if need_refresh
                         || guids_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                     {
-                        (guids, qq_uids) = tray_ids();
+                        let ids = tray_ids();
+                        guids = ids.wechat_guids;
+                        qq_uids = ids.qq_uids;
                         guids_at = Some(Instant::now());
                     }
                     let mut rects = wechat_tray_rects_snap(&clients, &guids);
@@ -2349,4 +2384,21 @@ fn native_tray_hider_hides_persists_through_flash_and_restores() {
             );
         }
     }
+}
+
+#[test]
+fn wecom_tray_registry_path_and_guid_dedup() {
+    assert!(Kind::WeCom.matches_path(Path::new(r"D:\Program Files (x86)\WXWork\WXWork.exe")));
+    assert!(Kind::WeCom.matches_path(Path::new(
+        r"{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}\WXWork\WXWork.exe"
+    )));
+    assert!(!Kind::WeCom.matches_path(Path::new(r"D:\Tencent\Weixin\Weixin.exe")));
+
+    let g1 = parse_guid("{328A2691-0000-0000-0000-000000000000}").unwrap();
+    let g2 = parse_guid("{7CD35DE4-6956-BCE7-DF07-4DBC94642FFF}").unwrap();
+    let mut guids = Vec::new();
+    push_unique_guid(&mut guids, g1);
+    push_unique_guid(&mut guids, g1);
+    push_unique_guid(&mut guids, g2);
+    assert_eq!(guids.len(), 2);
 }
