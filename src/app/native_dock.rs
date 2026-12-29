@@ -596,35 +596,66 @@ unsafe fn monitor_work_area_for(w: HWND) -> Option<RECT> {
     (GetMonitorInfoW(mon, &mut mi) != 0).then_some(mi.rcWork)
 }
 
-unsafe fn activate_native_dock_window(w: HWND) {
+pub(super) unsafe fn bring_window_to_foreground(w: HWND) -> bool {
+    if w.is_null() || IsWindow(w) == 0 || IsWindowVisible(w) == 0 {
+        return false;
+    }
+    let mut target_pid = 0u32;
+    let target_tid = GetWindowThreadProcessId(w, &mut target_pid);
+    if target_pid != 0 {
+        let _ = AllowSetForegroundWindow(target_pid);
+    }
     SetForegroundWindow(w);
-    let target_tid = GetWindowThreadProcessId(w, null_mut());
-    if target_tid == 0 {
-        return;
+    if GetForegroundWindow() == w {
+        return true;
     }
-    let mut gui = GUITHREADINFO {
-        cbSize: size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    if GetGUIThreadInfo(target_tid, &mut gui) != 0 && gui.hwndActive == w {
-        return;
-    }
-    if IsWindowVisible(w) == 0 {
-        return;
-    }
+
     let cur_tid = GetCurrentThreadId();
-    let attached = target_tid != cur_tid && AttachThreadInput(cur_tid, target_tid, 1) != 0;
-    if attached || target_tid == cur_tid {
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.is_null() {
+        GetWindowThreadProcessId(fg, null_mut())
+    } else {
+        0
+    };
+    let attached_fg =
+        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+    let attached_target = target_tid != 0
+        && target_tid != cur_tid
+        && target_tid != fg_tid
+        && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+    BringWindowToTop(w);
+    SetForegroundWindow(w);
+    if GetForegroundWindow() != w {
+        // 响应系统通知点击等跨进程场景时若仍被前台锁拦截，短暂抬升 Z 序并保留原置顶状态。
+        let was_topmost = (GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST) != 0;
+        let z_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, z_flags);
+        if !was_topmost {
+            SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, z_flags);
+        }
+        BringWindowToTop(w);
         SetForegroundWindow(w);
+    }
+    if target_tid == cur_tid || attached_target {
         SetActiveWindow(w);
         let cur_focus = GetFocus();
         if cur_focus != w && (cur_focus.is_null() || IsChild(w, cur_focus) == 0) {
             SetFocus(w);
         }
-        if attached {
-            AttachThreadInput(cur_tid, target_tid, 0);
-        }
     }
+
+    if attached_target {
+        AttachThreadInput(cur_tid, target_tid, 0);
+    }
+    if attached_fg {
+        AttachThreadInput(cur_tid, fg_tid, 0);
+    }
+    GetForegroundWindow() == w
+}
+
+unsafe fn activate_native_dock_window(w: HWND) {
+    let _ = bring_window_to_foreground(w);
 }
 
 unsafe fn wecom_titlebar_visible(main_hwnd: HWND) -> bool {
@@ -1789,6 +1820,15 @@ impl App {
         }
         if activate && !self.modal_open && IsWindowVisible(w) != 0 && IsIconic(w) == 0 {
             activate_native_dock_window(w);
+            SetWindowPos(
+                self.host,
+                w,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
             self.dock_pending_activate = false;
         }
         self.sync_native_dock_zorder();

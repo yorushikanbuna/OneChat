@@ -599,7 +599,7 @@ impl App {
                 && IsIconic(self.host) == 0
                 && self.active_index() != Some(i)
             {
-                SetForegroundWindow(self.host);
+                native_dock::bring_window_to_foreground(self.host);
                 self.select(i, true);
                 return;
             }
@@ -635,7 +635,7 @@ impl App {
             },
         );
         UpdateWindow(self.host);
-        SetForegroundWindow(self.host);
+        native_dock::bring_window_to_foreground(self.host);
         if let Some(idx) = self.active_native_dock_index() {
             self.show_native_dock(idx, true);
         } else {
