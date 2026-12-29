@@ -1,4 +1,15 @@
 use super::*;
+
+fn should_handle_host_minimized(message: u32, host_iconic: bool) -> bool {
+    message == WM_SIZE || (message == HOST_MINIMIZED && host_iconic)
+}
+
+#[test]
+fn host_minimized_notification_is_ignored_after_restore() {
+    assert!(should_handle_host_minimized(WM_SIZE, true));
+    assert!(should_handle_host_minimized(HOST_MINIMIZED, true));
+    assert!(!should_handle_host_minimized(HOST_MINIMIZED, false));
+}
 use crate::app::tray_badge::{should_ignore_tray_click, tray_dblclick_window_ms};
 
 impl App {
@@ -449,6 +460,7 @@ impl App {
                     } else if iconic && !self.dock_restoring_from_iconic && !self.modal_open {
                         // 活跃窗口最小化时 Windows 会先激活宿主再投递 WinEvent；绝不复活它，直接联动最小化宿主。
                         self.request_host_minimize(true);
+                        return None;
                     }
                     self.redraw_host();
                     return None;
@@ -494,6 +506,19 @@ impl App {
                     self.show_toast("已拦截 Esc 防止窗口隐藏（关闭请点右上角 ×）");
                 }
             }
+            WM_SYSCOMMAND
+                if self.docked_bar_mode && (wp & 0xfff0) == SC_MINIMIZE as usize && IsIconic(w) == 0 =>
+            {
+                self.prepare_atomic_host_hide();
+                return None;
+            }
+            WM_SYSCOMMAND
+                if self.docked_bar_mode && (wp & 0xfff0) == SC_RESTORE as usize && IsIconic(w) != 0 =>
+            {
+                self.host_minimize_pending = false;
+                self.prewarm_iconic_native_dock();
+                return None;
+            }
             WM_SYSCOMMAND if self.docked_bar_mode && (wp & 0xfff0) == SC_MAXIMIZE as usize => {
                 self.set_stage_maximized(true);
                 return Some(0);
@@ -525,30 +550,32 @@ impl App {
                 self.handle_host_pos_changed(wp_info);
                 return None;
             }
-            HOST_MINIMIZED => {
+            HOST_MINIMIZED | WM_SIZE if m == HOST_MINIMIZED || wp as u32 == SIZE_MINIMIZED => {
                 self.host_minimize_pending = false;
-                self.handle_host_minimized();
-            }
-            WM_SIZE if wp as u32 == SIZE_MINIMIZED => {
-                self.host_minimize_pending = false;
-                self.handle_host_minimized();
+                if should_handle_host_minimized(m, IsIconic(w) != 0) {
+                    self.handle_host_minimized();
+                }
             }
             WM_SIZE if wp as u32 != SIZE_MINIMIZED => {
                 self.sync_badge_timer(IsWindowVisible(w) != 0, false, false);
                 self.expire_toast_if_due();
                 if !self.syncing_from_native_dock && !self.host_minimize_pending {
-                    self.layout();
-                    if IsWindowVisible(w) != 0 {
-                        if let Some(idx) = self.active_native_dock_index() {
-                            let c = &self.clients[idx];
-                            if (c.parked() || IsIconic(c.hwnd) != 0 || IsWindowVisible(c.hwnd) == 0)
-                                && self.dock_refit_retries == 0
-                            {
-                                // 宿主已主动从最小化/隐藏恢复，解除上一轮最小化的防回弹守卫。
-                                self.control_guard = None;
-                                self.show_native_dock(idx, GetForegroundWindow() == w);
-                            }
-                        }
+                    let restoring_dock = self.active_native_dock_index().filter(|&idx| {
+                        let c = &self.clients[idx];
+                        IsWindowVisible(w) != 0
+                            && self.dock_refit_retries == 0
+                            && (c.parked() || IsIconic(c.hwnd) != 0 || IsWindowVisible(c.hwnd) == 0)
+                    });
+                    if let Some(idx) = restoring_dock {
+                        // 宿主已主动恢复，解除上一轮最小化的防回弹守卫。
+                        self.control_guard = None;
+                        self.sync_host_geometry_mode();
+                        self.sync_render();
+                        self.invalidate_host();
+                        UpdateWindow(w);
+                        self.show_native_dock(idx, GetForegroundWindow() == w);
+                    } else {
+                        self.layout();
                     }
                     if !self.resizing && matches!(wp as u32, SIZE_MAXIMIZED | SIZE_RESTORED) {
                         self.save_window_rect();
@@ -662,10 +689,9 @@ impl App {
                     self.hover_card.hide();
                     self.host_minimize_pending = false;
                     self.control_guard = Some(Instant::now());
-                    self.cancel_zorder_settle();
-                    self.seam.hide();
-                    self.park_all_native_docks();
+                    self.prepare_atomic_host_hide();
                     ShowWindow(w, SW_HIDE);
+                    self.park_all_native_docks();
                     self.sync_badge_timer(false, IsIconic(w) != 0, false);
                 } else if wp == BOSS_KEY_HOTKEY_ID as usize {
                     self.request_host_minimize(false);

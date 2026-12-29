@@ -877,6 +877,17 @@ pub unsafe fn set_host_corner_preference(w: HWND, rounded: bool) {
     );
 }
 
+pub unsafe fn set_host_transitions_disabled(w: HWND, disabled: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+    let val = i32::from(disabled);
+    DwmSetWindowAttribute(
+        w,
+        DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+        (&val as *const i32).cast(),
+        4,
+    );
+}
+
 pub unsafe fn set_host_iconic_thumbnail(w: HWND, enable: bool) {
     use windows_sys::Win32::Graphics::Dwm::{
         DwmInvalidateIconicBitmaps, DwmSetWindowAttribute, DWMWA_FORCE_ICONIC_REPRESENTATION,

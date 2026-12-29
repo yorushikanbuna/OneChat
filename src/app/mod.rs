@@ -573,19 +573,22 @@ impl App {
             }
             self.active_id = Some(self.clients[i].id);
             self.focused_id = Some(self.clients[i].id);
-            self.sync_render();
         }
         if let Some(idx) = self.active_index() {
             if self.clients[idx].is_docked() {
                 self.clients[idx].acknowledge();
                 let num = self.clients[idx].number;
                 self.tray_flash.acknowledge(num);
-                self.update_badges();
             }
         }
         let was_hidden_or_iconic = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
+        if was_hidden_or_iconic {
+            self.control_guard = None;
+        }
         self.host_minimize_pending = false;
         self.sync_host_geometry_mode();
+        self.sync_render();
+        self.invalidate_host();
         ShowWindow(
             self.host,
             if IsIconic(self.host) != 0 {
@@ -594,17 +597,16 @@ impl App {
                 SW_SHOW
             },
         );
+        UpdateWindow(self.host);
         SetForegroundWindow(self.host);
-        if was_hidden_or_iconic {
-            self.control_guard = None;
-            self.wake_badge_timer();
-        }
-        self.layout();
         if let Some(idx) = self.active_native_dock_index() {
             self.show_native_dock(idx, true);
         } else {
             self.park_all_native_docks();
             SetFocus(self.host);
+        }
+        if was_hidden_or_iconic {
+            self.wake_badge_timer();
         }
         self.update_badges();
     }

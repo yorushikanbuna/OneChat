@@ -954,10 +954,6 @@ unsafe fn is_valid_qq_tray_owner(owner: usize) -> bool {
         && class(owner as HWND) == "Electron_NotifyIconHostWindow"
 }
 
-pub unsafe fn has_qq_electron_tray(hwnd: HWND) -> bool {
-    find_unique_qq_tray_owner(hwnd).is_some()
-}
-
 pub unsafe fn discover_qq_tray_target(hwnd: HWND, cached_uids: &[u32]) -> Option<(usize, u32)> {
     let owner = find_unique_qq_tray_owner(hwnd)?;
     let owner_key = owner as usize;

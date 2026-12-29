@@ -9844,3 +9844,251 @@ fn qq_self_hide_wakes_via_electron_tray_never_raw_show() {
         println!("PASS: QQ self-hide wakes via Electron WM_APP+1 tray message and never gets raw SW_SHOW/SW_SHOWNA");
     });
 }
+
+unsafe fn native_dock_aligned(host: HWND, client: HWND, seam: HWND) -> bool {
+    let bar = rect(host);
+    let mut dock = RECT::default();
+    if windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(
+        client,
+        windows_sys::Win32::Graphics::Dwm::DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        (&mut dock as *mut RECT).cast(),
+        size_of::<RECT>() as u32,
+    ) != 0
+        || dock.right <= dock.left
+    {
+        dock = rect(client);
+    }
+    IsWindowVisible(host) != 0
+        && IsIconic(host) == 0
+        && IsWindowVisible(client) != 0
+        && IsIconic(client) == 0
+        && IsWindowVisible(seam) != 0
+        && GetParent(client).is_null()
+        && (bar.left, bar.right, bar.bottom) == (dock.left, dock.right, dock.top)
+        && bar.bottom - bar.top == (40 * GetDpiForWindow(host) as i32 + 48) / 96
+}
+
+fn test_native_dock(
+    tag: &str,
+    mock_name: &str,
+    mock_test: &str,
+    test: impl FnOnce(HWND, HWND, HWND),
+) {
+    test_desktop(tag, |exe, mock, label| unsafe {
+        let (tray, tray_thread) = spawn_mock_tray(GetThreadDesktop(GetCurrentThreadId()));
+        let mock_exe = exe.with_file_name(mock_name);
+        if mock_exe != mock {
+            fs::copy(mock, &mock_exe).unwrap();
+        }
+        let client_proc = spawn(&mock_exe, &format!("--exact {mock_test}"), label);
+        write_auto_attach_disabled(exe);
+        let app = spawn(exe, "", label);
+        let host = find(&app, w!("OneChat.Host"));
+        wait_for("OneChat discovers the client", || list_count(host) == 1);
+        let client = send(host, QUERY_STATE, 7, 0) as HWND;
+        let mut client_pid = 0;
+        GetWindowThreadProcessId(client, &mut client_pid);
+        assert_eq!(client_pid, client_proc.0.dwProcessId);
+        send(host, WM_COMMAND, 109, 0);
+        let seam = FindWindowW(w!("OneChat.Seam"), null());
+        assert!(!seam.is_null());
+        wait_for("the client docks under OneChat", || {
+            native_dock_aligned(host, client, seam)
+        });
+
+        test(host, client, seam);
+
+        send(host, WM_COMMAND, 202, 0);
+        assert_eq!(WaitForSingleObject(app.0.hProcess, 4000), WAIT_OBJECT_0);
+        drop(client_proc);
+        PostMessageW(tray, WM_CLOSE, 0, 0);
+        tray_thread.join().unwrap();
+        fs::remove_file(exe.with_extension("json")).unwrap();
+        if mock_exe != mock {
+            fs::remove_file(mock_exe).unwrap();
+        }
+    });
+}
+
+#[test]
+fn native_dock_bar_keeps_minimize_and_drag_in_sync() {
+    test_native_dock(
+        "bar-min",
+        "Weixin.exe",
+        "mock_window",
+        |host, wx, seam| unsafe {
+            let bar = rect(host);
+            SetWindowPos(
+                host,
+                null_mut(),
+                bar.left + 40,
+                bar.top + 30,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            wait_for("docked WeChat follows the host", || {
+                native_dock_aligned(host, wx, seam)
+            });
+            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let assert_parked = || {
+                assert_ne!(IsIconic(host), 0);
+                assert_ne!(IsWindowVisible(wx), 0);
+                assert!(rect(wx).right <= vx);
+                assert_eq!(IsWindowVisible(seam), 0);
+            };
+            send(host, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            assert_parked();
+            send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            assert!(native_dock_aligned(host, wx, seam));
+
+            send(host, WM_COMMAND, 116, 0); // ui::WIN_MIN
+            assert_parked();
+
+            send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            send(host, WM_APP + 42, 0, 0); // HOST_MINIMIZED 迟到时不得停靠已恢复的窗口。
+            assert!(native_dock_aligned(host, wx, seam));
+        },
+    );
+}
+
+#[test]
+fn native_dock_wechat_hides_and_restores_cleanly() {
+    test_native_dock(
+        "wx-restore",
+        "Weixin.exe",
+        "mock_window",
+        |host, wx, seam| unsafe {
+            send(host, WM_CLOSE, 0, 0);
+            assert_eq!(IsWindowVisible(host), 0);
+            assert_eq!(IsWindowVisible(seam), 0);
+            assert_ne!(IsWindowVisible(wx), 0);
+            assert!(rect(wx).right <= GetSystemMetrics(SM_XVIRTUALSCREEN));
+            send(host, WM_COMMAND, 201, 0);
+            assert!(native_dock_aligned(host, wx, seam));
+
+            send(wx, MOCK_MINIMIZE, 0, 0);
+            send(host, WM_ACTIVATE, WA_ACTIVE as usize, 0);
+            wait_for("client minimize also minimizes the host", || {
+                IsIconic(host) != 0 && IsWindowVisible(seam) == 0
+            });
+            send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            wait_for("taskbar restore revives the iconic client", || {
+                native_dock_aligned(host, wx, seam)
+            });
+        },
+    );
+}
+
+#[test]
+fn native_dock_qq_close_wakes_and_switches_cleanly() {
+    test_native_dock(
+        "qq-restore",
+        "QQ.exe",
+        "mock_qq_electron_tray",
+        |host, qq, seam| unsafe {
+            let exstyle = GetWindowLongW(qq, GWL_EXSTYLE);
+            for wake_count in 1..=2 {
+                send(qq, MOCK_ELECTRON_SELF_HIDE, 0, 0);
+                wait_for("QQ closes to its tray and hides OneChat", || {
+                    IsWindowVisible(qq) == 0 && IsWindowVisible(host) == 0
+                });
+                send(host, WM_COMMAND, 201, 0);
+                wait_for("QQ tray wakes and aligns under OneChat", || {
+                    native_dock_aligned(host, qq, seam)
+                });
+                assert_eq!(send(qq, MOCK_ELECTRON_STATE, 1, 0), wake_count);
+                assert_eq!(send(qq, MOCK_ELECTRON_STATE, 0, 0), 0);
+
+                send(host, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+                assert!(rect(qq).right <= GetSystemMetrics(SM_XVIRTUALSCREEN));
+                send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+                assert!(native_dock_aligned(host, qq, seam));
+                assert_eq!(send(qq, MOCK_ELECTRON_STATE, 1, 0), wake_count);
+                assert_eq!(GetWindowLongW(qq, GWL_EXSTYLE), exstyle);
+            }
+        },
+    );
+}
+
+#[test]
+fn native_dock_wecom_bar_layout_tracks_drag_and_restores_cleanly() {
+    test_native_dock(
+        "wecom-restore",
+        "WXWork.exe",
+        "mock_wecom",
+        |host, wecom, seam| unsafe {
+            let exstyle = GetWindowLongW(wecom, GWL_EXSTYLE);
+            let bar = rect(host);
+            SetWindowPos(
+                host,
+                null_mut(),
+                bar.left + 40,
+                bar.top + 30,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            wait_for("WeCom follows the moved bar", || {
+                native_dock_aligned(host, wecom, seam)
+            });
+            send(host, WM_CLOSE, 0, 0);
+            assert_eq!(IsWindowVisible(host), 0);
+            assert_eq!(IsWindowVisible(seam), 0);
+            assert!(rect(wecom).right <= GetSystemMetrics(SM_XVIRTUALSCREEN));
+            send(host, WM_COMMAND, 201, 0);
+            assert!(native_dock_aligned(host, wecom, seam));
+            assert_eq!(GetWindowLongW(wecom, GWL_EXSTYLE), exstyle);
+            assert!(GetWindow(seam, GW_OWNER).is_null());
+            assert_ne!(
+                GetWindowLongW(seam, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT,
+                0
+            );
+        },
+    );
+}
+
+#[test]
+fn native_dock_host_keeps_taskbar_preview_and_maximize_in_sync() {
+    test_native_dock(
+        "bar-preview",
+        "Weixin.exe",
+        "mock_window",
+        |host, wx, seam| unsafe {
+            let normal = rect(host);
+            send(host, WM_SYSCOMMAND, SC_MAXIMIZE as usize, 0);
+            wait_for("pseudo-maximize expands the docked stage", || {
+                rect(host).right - rect(host).left > normal.right - normal.left
+                    && native_dock_aligned(host, wx, seam)
+            });
+            let maximized = rect(host);
+            send(host, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
+            assert_ne!(IsIconic(host), 0);
+            assert!(rect(wx).right <= GetSystemMetrics(SM_XVIRTUALSCREEN));
+            let event_name = utf(&format!("Local\\OneChatPrintEntered_{:x}", wx as usize));
+            let capture = CreateEventW(null(), 1, 0, event_name.as_ptr());
+            assert!(!capture.is_null());
+            send(wx, MOCK_BLOCK_PRINT, 2, 0);
+            send(
+                host,
+                WM_DWMSENDICONICTHUMBNAIL,
+                0,
+                ((240usize << 16) | 160) as isize,
+            );
+            let captured = WaitForSingleObject(capture, 0);
+            CloseHandle(capture);
+            assert_eq!(
+                captured, WAIT_OBJECT_0,
+                "parked client is captured on demand"
+            );
+            send(host, WM_DWMSENDICONICLIVEPREVIEWBITMAP, 0, 0);
+
+            send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            assert!(same_rect(rect(host), maximized) && native_dock_aligned(host, wx, seam));
+            send(host, WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+            wait_for("pseudo-maximize restores the original stage", || {
+                same_rect(rect(host), normal) && native_dock_aligned(host, wx, seam)
+            });
+        },
+    );
+}
