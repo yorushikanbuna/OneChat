@@ -345,6 +345,7 @@ pub unsafe fn discover() -> Vec<Client> {
                     preview_sig: None,
                     preview_empty_retries: 0,
                     last_notified_preview: None,
+                    notify_armed: false,
                 });
             }
         }

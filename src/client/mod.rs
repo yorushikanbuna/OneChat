@@ -147,6 +147,7 @@ pub struct Client {
     pub preview_sig: Option<(u32, u32, bool, bool)>,
     pub preview_empty_retries: u8,
     pub last_notified_preview: Option<(String, String)>,
+    pub notify_armed: bool,
 }
 
 impl Client {
@@ -188,16 +189,24 @@ impl Client {
     pub fn notify(&mut self) {
         if self.is_docked() {
             self.pending = Some(Instant::now());
-            if self.kind == Kind::Qq {
-                self.preview_probe_at = None;
-            }
+            self.notify_armed = true;
+            self.preview_probe_at = None;
         }
     }
     pub fn acknowledge(&mut self) {
-        self.pending = None;
+        self.clear_transient_unread();
+    }
+
+    /// 清除已查看的瞬态提醒，保留客户端仍报告的未读和通知去重记录。
+    pub fn clear_transient_unread(&mut self) -> bool {
+        let changed = self.pending.take().is_some() || self.flash || self.tray_flash;
         self.flash = false;
         self.tray_flash = false;
-        self.clear_preview();
+        self.notify_armed = false;
+        if !self.unread() {
+            self.clear_preview();
+        }
+        changed
     }
     pub fn clear_preview(&mut self) {
         self.unread_preview = None;
@@ -210,12 +219,13 @@ impl Client {
         if self.count == count {
             return false;
         }
-        if count > self.count {
+        let increased = count > self.count;
+        self.count = count;
+        if increased {
             self.notify();
         } else if count == 0 && !self.badge && self.badge_count == 0 && !self.tray_flash {
             self.acknowledge();
         }
-        self.count = count;
         true
     }
     pub fn set_badge(&mut self, value: badge::Badge) -> (bool, bool) {
@@ -225,30 +235,27 @@ impl Client {
             badge::Badge::Dot => (true, self.badge_count),
             badge::Badge::Count(k) => (true, k),
         };
-        if self.badge == red && self.badge_count == n {
-            return (false, false);
-        }
-        let mut notify = false;
-        if n > self.badge_count || (red && !self.unread()) {
-            self.notify();
-            notify = true;
-        } else if !red && self.count == 0 && !self.tray_flash {
-            self.acknowledge();
-        }
+        let changed = self.badge != red || self.badge_count != n;
+        let notify = changed && (n > self.badge_count || (red && !self.unread()));
         self.badge = red;
         self.badge_count = n;
-        (true, notify)
+        if notify {
+            self.notify();
+        } else if !red && self.count == 0 && !self.tray_flash {
+            return (self.clear_transient_unread() || changed, false);
+        }
+        (changed, notify)
     }
     pub fn set_tray_flash(&mut self, active: bool) -> bool {
         if self.tray_flash == active {
             return false;
         }
+        self.tray_flash = active;
         if active {
             self.notify();
-        } else if self.unread_count() == 0 && !self.badge && !self.flash {
+        } else if !self.unread() {
             self.acknowledge();
         }
-        self.tray_flash = active;
         true
     }
 }

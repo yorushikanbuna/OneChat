@@ -2,7 +2,8 @@ use super::*;
 use super::tray_badge::{
     badge_timer_interval_ms, fast_badge_ms, next_preview_probe_delay_secs,
     pick_unread_target, resolve_open_account_target, should_ignore_tray_click,
-    should_skip_badge_sample, switch_quiet_ms, tray_dblclick_window_ms, QQ_FAST_BADGE_MS,
+    should_emit_desktop_balloon, should_skip_badge_sample, switch_quiet_ms,
+    tray_dblclick_window_ms, QQ_FAST_BADGE_MS,
     QQ_PARKED_SAMPLE_MS, SWITCH_QUIET_MS, WECHAT_SWITCH_QUIET_MS,
 };
 
@@ -71,7 +72,135 @@ fn test_client(number: usize) -> Client {
         preview_sig: None,
         preview_empty_retries: 0,
         last_notified_preview: None,
+        notify_armed: false,
     }
+}
+
+fn test_docked_client() -> Client {
+    let mut c = test_client(1);
+    c.native_dock = Some(client::NativeDock {
+        placement: WINDOWPLACEMENT::default(),
+        orig_exstyle: 0,
+        was_visible: true,
+        parked: false,
+        hidden_by_onechat: false,
+        qq_tray_target: None,
+        last_qq_wake: None,
+        cached_insets: client::FrameInsets::default(),
+        last_target_rect: None,
+        last_badge_sample: None,
+        self_move_until: None,
+        self_hide_until: None,
+    });
+    c
+}
+
+#[test]
+fn empty_badge_clears_shell_flash_and_pending() {
+    let mut c = test_docked_client();
+    c.flash = true;
+    c.notify();
+    assert!(c.notify_armed);
+
+    assert_eq!(c.set_badge(badge::Badge::None), (true, false));
+    assert!(!c.flash);
+    assert!(c.pending.is_none());
+    assert!(!c.notify_armed);
+    assert_eq!(c.set_badge(badge::Badge::None), (false, false));
+
+    c.set_tray_flash(true);
+    assert_eq!(c.set_badge(badge::Badge::None), (false, false));
+    assert!(c.tray_flash);
+    c.set_tray_flash(false);
+    c.set_count(1);
+    c.flash = true;
+    assert_eq!(c.set_badge(badge::Badge::None), (false, false));
+    assert!(c.flash);
+}
+
+#[test]
+fn taskbar_activation_only_toggles_a_visible_foreground_pair() {
+    let eligible = |kind, cursor_on_buttons, last_was_pair, restored| {
+        should_toggle_minimize_on_taskbar_activate(
+            true, false, kind, true, false, true, cursor_on_buttons, last_was_pair, restored,
+        )
+    };
+    assert!(eligible(WA_ACTIVE, true, true, false), "聊天时点击任务栏");
+    assert!(!eligible(WA_ACTIVE, true, false, false), "从其他应用唤起");
+    assert!(!eligible(WA_ACTIVE, true, true, true), "刚恢复尚在保护期");
+    assert!(!eligible(WA_CLICKACTIVE, true, true, false), "直接点击顶栏");
+    assert!(!eligible(WA_ACTIVE, false, true, false), "Alt+Tab 或托盘/缩略图激活");
+    assert!(!should_toggle_minimize_on_taskbar_activate(
+        false, false, WA_ACTIVE, true, false, true, true, true, false,
+    ));
+    assert!(!should_toggle_minimize_on_taskbar_activate(
+        true, true, WA_ACTIVE, true, false, true, true, true, false,
+    ));
+    assert!(!should_toggle_minimize_on_taskbar_activate(
+        true, false, WA_ACTIVE, false, false, true, true, true, false,
+    ));
+    assert!(!should_toggle_minimize_on_taskbar_activate(
+        true, false, WA_ACTIVE, true, true, true, true, true, false,
+    ));
+    assert!(!should_toggle_minimize_on_taskbar_activate(
+        true, false, WA_ACTIVE, true, false, false, true, true, false,
+    ));
+}
+
+#[test]
+fn clear_transient_unread_preserves_real_badges_and_preview_until_zero() {
+    let mut c = test_docked_client();
+    c.set_count(2);
+    c.set_badge(badge::Badge::Count(3));
+    c.set_tray_flash(true);
+    c.flash = true;
+    let key = ("甲".to_owned(), "未读消息".to_owned());
+    c.unread_preview = Some(client::UnreadPreview {
+        sender: key.0.clone(),
+        snippet: key.1.clone(),
+    });
+    c.last_notified_preview = Some(key.clone());
+
+    assert!(c.clear_transient_unread());
+    assert!(!c.clear_transient_unread());
+    assert!(!c.flash && !c.tray_flash && c.pending.is_none() && !c.notify_armed);
+    assert!(c.badge && c.unread());
+    assert_eq!((c.count, c.badge_count), (2, 3));
+    assert_eq!(c.last_notified_preview.as_ref(), Some(&key));
+    assert!(c.unread_preview.is_some());
+
+    c.flash = true;
+    c.notify();
+    c.acknowledge();
+    assert!(!c.notify_armed);
+    assert_eq!(c.last_notified_preview.as_ref(), Some(&key));
+    assert!(c.unread_preview.is_some());
+    c.set_badge(badge::Badge::None);
+    assert_eq!(c.last_notified_preview.as_ref(), Some(&key));
+    c.set_count(0);
+    assert!(!c.unread());
+    assert!(c.last_notified_preview.is_none());
+    assert!(c.unread_preview.is_none());
+}
+
+#[test]
+fn desktop_balloon_requires_opt_in_and_new_unread_while_away() {
+    let old = ("甲".to_owned(), "之前的未读".to_owned());
+    let next = ("乙".to_owned(), "新消息".to_owned());
+    assert!(!should_emit_desktop_balloon(false, true, true, None, &next));
+    assert!(!should_emit_desktop_balloon(true, false, true, None, &next));
+    assert!(!should_emit_desktop_balloon(true, true, false, Some(&old), &next));
+    assert!(!should_emit_desktop_balloon(true, true, true, Some(&old), &old));
+    assert!(should_emit_desktop_balloon(true, true, true, Some(&old), &next));
+}
+
+#[test]
+fn desktop_notifications_default_to_off_in_existing_settings() {
+    let settings: Settings = serde_json::from_str(r#"{"hide_client_tray":false}"#).unwrap();
+    assert!(!settings.desktop_notifications);
+    assert!(!settings.hide_client_tray);
+    let enabled: Settings = serde_json::from_str(r#"{"desktop_notifications":true}"#).unwrap();
+    assert!(enabled.desktop_notifications);
 }
 
 #[test]
@@ -109,9 +238,9 @@ fn free_number_reuses_smallest_gap() {
 fn badge_sample_quiet_period_and_qq_parked_throttle() {
     assert_eq!(switch_quiet_ms(false), 250);
     assert_eq!(switch_quiet_ms(true), 750);
-    assert_eq!(QQ_PARKED_SAMPLE_MS, 1350);
-    assert_eq!(fast_badge_ms(false), 280);
-    assert_eq!(fast_badge_ms(true), 380);
+    assert_eq!(QQ_PARKED_SAMPLE_MS, 800);
+    assert_eq!(fast_badge_ms(false), 200);
+    assert_eq!(fast_badge_ms(true), 240);
 
     let t0 = Instant::now();
     let switch_at = Some(t0);
@@ -156,7 +285,7 @@ fn badge_sample_quiet_period_and_qq_parked_throttle() {
     let after_quiet = t0 + Duration::from_millis(SWITCH_QUIET_MS);
     assert!(!should_skip_badge_sample(false, false, after_quiet, switch_at, None));
     assert!(!should_skip_badge_sample(true, true, after_quiet, switch_at, None));
-    // 后台 parked QQ 在 1350ms 周期内降频跳过，非 parked QQ 或 parked 微信不受此限制。
+    // 后台 parked QQ 在 800ms 周期内降频跳过，非 parked QQ 或 parked 微信不受此限制。
     assert!(should_skip_badge_sample(
         true,
         true,
@@ -352,7 +481,7 @@ fn badge_timer_backs_off_only_when_away_for_over_ten_seconds() {
     for (visible, iconic) in [(false, false), (true, true), (false, true)] {
         assert_eq!(badge_timer_interval_ms(visible, iconic, 0), 450);
         assert_eq!(badge_timer_interval_ms(visible, iconic, 10_000), 450);
-        assert_eq!(badge_timer_interval_ms(visible, iconic, 10_001), 1500);
+        assert_eq!(badge_timer_interval_ms(visible, iconic, 10_001), 800);
     }
 }
 

@@ -20,6 +20,7 @@ impl App {
             boss_key_conflict: self.boss_key_conflict,
             auto_attach: self.settings.auto_attach_enabled(),
             hide_client_tray: self.settings.hide_client_tray,
+            desktop_notifications: self.settings.desktop_notifications,
             status,
         }
     }
@@ -125,6 +126,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
             desktop::menu(host, theme, dark, &unread_items, None);
         }
         PendingModal::SettingsDialog => {
+            let desktop_notifications = settings_snap.desktop_notifications;
             let next = dialogs::show_settings(
                 host,
                 settings_snap,
@@ -209,6 +211,20 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                                 }
                             });
                         }
+                        dialogs::SettingsAction::ToggleDesktopNotifications => {
+                            APP.with(|cell| {
+                                if let Ok(mut s) = cell.try_borrow_mut() {
+                                    if let Some(app) = s.as_mut() {
+                                        app.settings.desktop_notifications =
+                                            !app.settings.desktop_notifications;
+                                        for c in &mut app.clients {
+                                            c.notify_armed = false;
+                                        }
+                                        app.save();
+                                    }
+                                }
+                            });
+                        }
                         _ => {}
                     }
                     APP.with(|cell| {
@@ -225,6 +241,7 @@ pub(super) unsafe fn run_pending_modal(host: HWND) {
                             boss_key_conflict: false,
                             auto_attach: true,
                             hide_client_tray: true,
+                            desktop_notifications,
                             status: status_msg,
                         }
                     })

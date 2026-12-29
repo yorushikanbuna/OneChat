@@ -5,12 +5,12 @@ const BADGE_ACTIVE_MS: u32 = 450;
 
 pub(super) const FAST_BADGE_TIMER: usize = 15;
 
-const WECHAT_FAST_BADGE_MS: u32 = 280;
-pub(super) const QQ_FAST_BADGE_MS: u32 = 380;
+const WECHAT_FAST_BADGE_MS: u32 = 200;
+pub(super) const QQ_FAST_BADGE_MS: u32 = 240;
 
 pub(super) const SWITCH_QUIET_MS: u64 = 750;
 pub(super) const WECHAT_SWITCH_QUIET_MS: u64 = 250;
-pub(super) const QQ_PARKED_SAMPLE_MS: u64 = 1350;
+pub(super) const QQ_PARKED_SAMPLE_MS: u64 = 800;
 
 pub(super) fn badge_timer_interval_ms(
     host_visible: bool,
@@ -18,10 +18,20 @@ pub(super) fn badge_timer_interval_ms(
     hidden_elapsed_ms: u64,
 ) -> u32 {
     if (!host_visible || host_iconic) && hidden_elapsed_ms > 10_000 {
-        1500
+        800
     } else {
         BADGE_ACTIVE_MS
     }
+}
+
+pub(super) fn should_emit_desktop_balloon(
+    enabled: bool,
+    host_away: bool,
+    notify_armed: bool,
+    last_notified: Option<&(String, String)>,
+    next_key: &(String, String),
+) -> bool {
+    enabled && host_away && notify_armed && last_notified != Some(next_key)
 }
 
 pub(super) fn next_preview_probe_delay_secs(
@@ -322,7 +332,7 @@ impl App {
         let mut ui_changed = false;
         let mut sort_needed = false;
         let mut save_needed = false;
-        let mut balloons: Vec<(u64, String, String)> = Vec::new();
+        let balloons_enabled = self.settings.desktop_notifications && self.tray;
         let now = Instant::now();
         let host_visible = IsWindowVisible(self.host) != 0 && IsIconic(self.host) == 0;
         let fg_hwnd = GetForegroundWindow();
@@ -355,15 +365,24 @@ impl App {
                             && (fg_hwnd == self.host || active_is_fg_dock);
                         let host_away = !host_visible || !viewing_active;
                         let dedupe_key = (p.sender.clone(), p.snippet.clone());
-                        if host_away && c.last_notified_preview.as_ref() != Some(&dedupe_key) {
-                            c.last_notified_preview = Some(dedupe_key);
+                        if should_emit_desktop_balloon(
+                            balloons_enabled,
+                            host_away,
+                            c.notify_armed,
+                            c.last_notified_preview.as_ref(),
+                            &dedupe_key,
+                        ) {
                             let title = format!("{} · {}", c.name(), p.sender);
                             let body = if p.snippet.trim().is_empty() {
                                 "发来一条新消息".to_owned()
                             } else {
                                 p.snippet.clone()
                             };
-                            balloons.push((c.id, title, body));
+                            if desktop::tray_notify_balloon(self.host, &title, &body) {
+                                c.notify_armed = false;
+                                c.last_notified_preview = Some(dedupe_key);
+                                self.last_balloon_client_id = Some(c.id);
+                            }
                         }
                     }
                 }
@@ -425,12 +444,23 @@ impl App {
             self.settings.remember(&self.clients);
             self.save();
         }
-        if self.tray {
-            for (cid, title, body) in balloons {
-                self.last_balloon_client_id = Some(cid);
-                let _ = desktop::tray_notify_balloon(self.host, &title, &body);
-            }
+    }
+
+    pub(super) unsafe fn sample_client_now(&mut self, i: usize) {
+        let c = &mut self.clients[i];
+        if c.kind == Kind::WeCom || !c.valid() {
+            return;
         }
+        let Some(d) = &mut c.native_dock else {
+            return;
+        };
+        self.sampler.send(badge::Request {
+            kind: c.kind,
+            hwnd: c.hwnd as usize,
+            pid: c.pid,
+            generation: c.generation,
+        });
+        d.last_badge_sample = Some(Instant::now());
     }
 
     pub(super) unsafe fn sample(&mut self) {
@@ -442,7 +472,12 @@ impl App {
         }
         let mut changed = false;
         self.hide_native_dock_tabs();
-        for c in &mut self.clients {
+        let fg = GetForegroundWindow();
+        let viewing_active = IsWindowVisible(self.host) != 0
+            && IsIconic(self.host) == 0
+            && (fg == self.host || self.is_active_native_dock_window(fg));
+        for i in 0..self.clients.len() {
+            let c = &mut self.clients[i];
             if !c.is_docked() || !c.valid() {
                 continue;
             }
@@ -452,28 +487,25 @@ impl App {
                 }
             }
             if c.kind == Kind::WeCom {
+                if viewing_active
+                    && self.active_id == Some(c.id)
+                    && !c.parked()
+                    && (c.flash || c.pending.is_some())
+                {
+                    changed |= c.clear_transient_unread();
+                    self.tray_flash.acknowledge(c.number);
+                }
                 continue;
             }
-            let now = Instant::now();
-            let is_qq = c.kind == Kind::Qq;
-            let is_parked = c.parked();
-            if let Some(d) = &mut c.native_dock {
-                if should_skip_badge_sample(
-                    is_qq,
-                    is_parked,
-                    now,
-                    self.switch_quiet_at,
-                    d.last_badge_sample,
-                ) {
-                    continue;
-                }
-                self.sampler.send(badge::Request {
-                    kind: c.kind,
-                    hwnd: c.hwnd as usize,
-                    pid: c.pid,
-                    generation: c.generation,
-                });
-                d.last_badge_sample = Some(now);
+            let last_sample = c.native_dock.as_ref().and_then(|d| d.last_badge_sample);
+            if !should_skip_badge_sample(
+                c.kind == Kind::Qq,
+                c.parked(),
+                Instant::now(),
+                self.switch_quiet_at,
+                last_sample,
+            ) {
+                self.sample_client_now(i);
             }
         }
         if changed {
@@ -491,7 +523,7 @@ impl App {
         let Some(c) = self.current() else {
             return;
         };
-        if c.kind == Kind::WeCom || !c.valid() || c.parked() || !c.unread() {
+        if c.kind == Kind::WeCom || !c.valid() || c.parked() {
             return;
         }
         let is_qq = c.kind == Kind::Qq;
@@ -510,24 +542,17 @@ impl App {
         let Some(i) = self.active_index() else {
             return;
         };
-        let now = Instant::now();
-        let c = &mut self.clients[i];
-        let is_qq = c.kind == Kind::Qq;
-        if c.kind == Kind::WeCom || !c.valid() || c.parked() || !c.unread() {
-            return;
-        }
-        if let Some(d) = &mut c.native_dock {
-            if should_skip_badge_sample(is_qq, false, now, self.switch_quiet_at, d.last_badge_sample)
-            {
-                return;
-            }
-            self.sampler.send(badge::Request {
-                kind: c.kind,
-                hwnd: c.hwnd as usize,
-                pid: c.pid,
-                generation: c.generation,
-            });
-            d.last_badge_sample = Some(now);
+        let c = &self.clients[i];
+        if !c.parked()
+            && !should_skip_badge_sample(
+                c.kind == Kind::Qq,
+                false,
+                Instant::now(),
+                self.switch_quiet_at,
+                None,
+            )
+        {
+            self.sample_client_now(i);
         }
     }
 

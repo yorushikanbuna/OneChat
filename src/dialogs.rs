@@ -24,6 +24,7 @@ pub struct SettingsSnap {
     pub boss_key_conflict: bool,
     pub auto_attach: bool,
     pub hide_client_tray: bool,
+    pub desktop_notifications: bool,
     pub status: Option<String>,
 }
 
@@ -34,6 +35,7 @@ pub enum SettingsAction {
     ToggleBossKey,
     ToggleAutoAttach,
     ToggleHideClientTray,
+    ToggleDesktopNotifications,
     OpenManage,
     OpenShortcuts,
     RequestExit,
@@ -322,11 +324,11 @@ const SETTINGS_WIDTH: i32 = 432;
 const SETTINGS_SWITCH_TOP: f32 = 168.0;
 const SETTINGS_SWITCH_HEIGHT: f32 = 48.0;
 
-const SETTINGS_HEIGHT: i32 = 488;
-const SETTINGS_SWITCH_COUNT: usize = 4;
-const SETTINGS_LINKS_TOP: f32 = 370.0;
-const SETTINGS_STATUS_TOP: f32 = 406.0;
-const SETTINGS_FOOTER_TOP: f32 = 430.0;
+const SETTINGS_HEIGHT: i32 = 536;
+const SETTINGS_SWITCH_COUNT: usize = 5;
+const SETTINGS_LINKS_TOP: f32 = 418.0;
+const SETTINGS_STATUS_TOP: f32 = 454.0;
+const SETTINGS_FOOTER_TOP: f32 = 478.0;
 
 fn settings_hit(dx: f32, dy: f32) -> i32 {
     if (380.0..=412.0).contains(&dx) && (18.0..=50.0).contains(&dy) {
@@ -441,6 +443,11 @@ unsafe fn paint_settings(w: HWND, dc: HDC, st: &mut SettingsState<'_>) {
                 ""
             },
             st.snap.boss_key_enabled,
+        ),
+        (
+            "桌面弹窗通知",
+            "仅在关闭应用原生通知时开启，避免重复提醒",
+            st.snap.desktop_notifications,
         ),
     ];
     for (i, (title, desc, on)) in switches.into_iter().enumerate() {
@@ -583,12 +590,13 @@ unsafe extern "system" fn settings_proc(w: HWND, m: u32, wp: usize, lp: isize) -
                     st.scrim.set_dark(st.snap.dark);
                     InvalidateRect(w, null(), 0);
                 }
-                hit @ 21..=24 => {
+                hit @ 21..=25 => {
                     let action = match hit {
                         21 => SettingsAction::ToggleAutostart,
                         22 => SettingsAction::ToggleAutoAttach,
                         23 => SettingsAction::ToggleHideClientTray,
-                        _ => SettingsAction::ToggleBossKey,
+                        24 => SettingsAction::ToggleBossKey,
+                        _ => SettingsAction::ToggleDesktopNotifications,
                     };
                     st.snap = (st.on_action)(w, action);
                     InvalidateRect(w, null(), 0);
@@ -1896,14 +1904,14 @@ mod tests {
 
 #[test]
 fn settings_switches_and_footer_follow_compact_layout() {
-    for (y, hit) in [(192.0, 21), (240.0, 22), (288.0, 23), (336.0, 24)] {
+    for (y, hit) in [(192.0, 21), (240.0, 22), (288.0, 23), (336.0, 24), (384.0, 25)] {
         assert_eq!(settings_hit(380.0, y), hit);
     }
-    assert_eq!(settings_hit(380.0, 360.0), 0);
-    assert_eq!(settings_hit(50.0, 385.0), 30);
-    assert_eq!(settings_hit(180.0, 385.0), 31);
-    assert_eq!(settings_hit(380.0, 416.0), 0);
-    assert_eq!(settings_hit(380.0, 449.0), 2);
+    assert_eq!(settings_hit(380.0, 408.0), 0);
+    assert_eq!(settings_hit(50.0, 433.0), 30);
+    assert_eq!(settings_hit(180.0, 433.0), 31);
+    assert_eq!(settings_hit(380.0, 464.0), 0);
+    assert_eq!(settings_hit(380.0, 497.0), 2);
 }
 
 #[test]

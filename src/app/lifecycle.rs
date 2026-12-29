@@ -73,6 +73,7 @@ impl App {
         self.focused_id = Some(target_id);
         self.host_minimize_pending = false;
         if activate && target_docked {
+            LAST_FG_WAS_DOCK_PAIR.store(true, Ordering::Relaxed);
             self.clients[i].acknowledge();
             self.tray_flash.acknowledge(self.clients[i].number);
         }

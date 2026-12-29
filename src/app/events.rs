@@ -9,12 +9,7 @@ impl App {
         }
         if event == self.shell {
             if let Some(i) = notify::tray_owner(&self.clients, hwnd) {
-                let c = &mut self.clients[i];
-                if !c.flash {
-                    c.flash = true;
-                    c.notify();
-                    self.update_badges();
-                }
+                self.handle_client_flash(i);
             }
         }
     }

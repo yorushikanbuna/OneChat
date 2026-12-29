@@ -204,6 +204,8 @@ pub struct Settings {
     pub hide_client_tray: bool,
     #[serde(default = "default_true")]
     pub boss_key_enabled: bool,
+    #[serde(default)]
+    pub desktop_notifications: bool,
 }
 
 impl Default for Settings {
@@ -218,6 +220,7 @@ impl Default for Settings {
             auto_attach_authorized: None,
             hide_client_tray: true,
             boss_key_enabled: true,
+            desktop_notifications: false,
         }
     }
 }
@@ -1005,6 +1008,7 @@ fn account_notes_persist_across_offline_and_restart() {
         preview_sig: None,
         preview_empty_retries: 0,
         last_notified_preview: None,
+        notify_armed: false,
     };
     let mut s = Settings::default();
     let wx = make(

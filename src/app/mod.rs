@@ -18,8 +18,32 @@ const BOSS_KEY_HOTKEY_ID: i32 = 1;
 const DOCK_REFIT_TIMER: usize = 6;
 const TOAST_TIMER: usize = 8;
 const DOCK_ZORDER_TIMER: usize = 9;
+const HOST_RESTORE_GUARD: Duration = Duration::from_millis(300);
 
 static SHELL_MSG: AtomicU32 = AtomicU32::new(0);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_toggle_minimize_on_taskbar_activate(
+    docked_bar_mode: bool,
+    modal_open: bool,
+    activate_kind: u32,
+    host_visible: bool,
+    host_iconic: bool,
+    dock_visible_unparked: bool,
+    cursor_on_taskbar_buttons: bool,
+    last_fg_was_dock_pair: bool,
+    recently_restored: bool,
+) -> bool {
+    docked_bar_mode
+        && !modal_open
+        && activate_kind == WA_ACTIVE
+        && host_visible
+        && !host_iconic
+        && dock_visible_unparked
+        && cursor_on_taskbar_buttons
+        && last_fg_was_dock_pair
+        && !recently_restored
+}
 
 enum PendingModal {
     TrayMenu,
@@ -77,6 +101,7 @@ pub(super) struct App {
     dock_restoring_from_iconic: bool,
     dock_pending_activate: bool,
     host_minimize_pending: bool,
+    last_host_restore_at: Option<Instant>,
     pub(in crate::app) seam: native_dock::SeamBacking,
     dock_preview_cache: Option<native_dock::DockPreviewSnapshot>,
     active_id: Option<u64>,
@@ -174,6 +199,7 @@ impl App {
             dock_restoring_from_iconic: false,
             dock_pending_activate: false,
             host_minimize_pending: false,
+            last_host_restore_at: None,
             seam: native_dock::SeamBacking::new(seam_rgb),
             dock_preview_cache: None,
             active_id: None,
@@ -556,7 +582,13 @@ impl App {
         self.update_badges();
     }
 
+    fn mark_host_restored(&mut self) {
+        self.last_host_restore_at = Some(Instant::now());
+        LAST_FG_WAS_DOCK_PAIR.store(true, Ordering::Relaxed);
+    }
+
     unsafe fn show(&mut self, target: Option<usize>) {
+        LAST_FG_WAS_DOCK_PAIR.store(true, Ordering::Relaxed);
         client::cancel_focus_unread();
         if let Some(i) = target.filter(|&i| i < self.clients.len()) {
             if IsWindowVisible(self.host) != 0
@@ -583,6 +615,7 @@ impl App {
         }
         let was_hidden_or_iconic = IsWindowVisible(self.host) == 0 || IsIconic(self.host) != 0;
         if was_hidden_or_iconic {
+            self.mark_host_restored();
             self.control_guard = None;
         }
         self.host_minimize_pending = false;

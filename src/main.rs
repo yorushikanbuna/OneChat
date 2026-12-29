@@ -43,6 +43,8 @@ const QUICK_SWITCH_ACCOUNT: u32 = WM_APP + 40;
 const HOST_MINIMIZED: u32 = WM_APP + 42;
 const SCAN_TIMER: usize = 1;
 
+pub(crate) static LAST_FG_WAS_DOCK_PAIR: AtomicBool = AtomicBool::new(false);
+static LAST_KEYBOARD_INPUT_TIME: AtomicU32 = AtomicU32::new(0);
 static ESC_SWALLOWED: AtomicBool = AtomicBool::new(false);
 static QUICK_SWITCH_PRESSED: AtomicU32 = AtomicU32::new(0);
 static QUICK_SWITCH_SWALLOWED: AtomicU32 = AtomicU32::new(0);
@@ -159,6 +161,7 @@ unsafe extern "system" fn keyboard_guard_hook(code: i32, wp: usize, lp: isize) -
         return CallNextHookEx(null_mut(), code, wp, lp);
     }
     let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+    LAST_KEYBOARD_INPUT_TIME.store(kb.time, Ordering::Relaxed);
     let esc = kb.vkCode == u32::from(VK_ESCAPE);
     let digit = (u32::from(b'1')..=u32::from(b'9')).contains(&kb.vkCode);
     let injected = kb.flags & LLKHF_INJECTED != 0;
@@ -277,6 +280,40 @@ unsafe fn alert(w: HWND, s: &str) {
     MessageBoxW(w, wide(s).as_ptr(), w!("OneChat"), MB_ICONWARNING);
 }
 
+fn is_taskbar_class(class: &str) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+unsafe fn taskbar_window_class(w: HWND) -> String {
+    let mut name = [0u16; 64];
+    let len = GetClassNameW(w, name.as_mut_ptr(), name.len() as i32);
+    String::from_utf16_lossy(&name[..len as usize])
+}
+
+unsafe fn is_cursor_on_taskbar_buttons() -> bool {
+    let mut pt = POINT::default();
+    if GetCursorPos(&mut pt) == 0 {
+        return false;
+    }
+    let root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+    if !is_taskbar_class(&taskbar_window_class(root)) {
+        return false;
+    }
+    let tray = FindWindowExW(root, null_mut(), w!("TrayNotifyWnd"), null());
+    let mut tray_rect = RECT::default();
+    tray.is_null() || (GetWindowRect(tray, &mut tray_rect) != 0 && PtInRect(&tray_rect, pt) == 0)
+}
+
+unsafe fn last_input_was_keyboard() -> bool {
+    // Alt+Tab 也会产生 WA_ACTIVE，此时鼠标可能还停在任务栏上。
+    let mut input = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    GetLastInputInfo(&mut input) != 0
+        && input.dwTime == LAST_KEYBOARD_INPUT_TIME.load(Ordering::Relaxed)
+}
+
 unsafe extern "system" fn client_win_event(
     _: HWINEVENTHOOK,
     event: u32,
@@ -304,6 +341,24 @@ unsafe extern "system" fn client_win_event(
     APP.with(|cell| {
         let Ok(state) = cell.try_borrow() else { return };
         let Some(app) = state.as_ref() else { return };
+        let w = if event == EVENT_OBJECT_FOCUS {
+            GetAncestor(w, GA_ROOT)
+        } else {
+            w
+        };
+        if event == EVENT_SYSTEM_FOREGROUND {
+            let class = taskbar_window_class(GetAncestor(w, GA_ROOT));
+            if !is_taskbar_class(&class)
+                && !matches!(
+                    class.as_str(),
+                    "TaskListThumbnailWnd"
+                        | "NotifyIconOverflowWindow"
+                        | "TopLevelWindowForOverflowXamlIsland"
+                )
+            {
+                LAST_FG_WAS_DOCK_PAIR.store(app.is_active_native_dock_window(w), Ordering::Relaxed);
+            }
+        }
         if !app.has_native_dock_window(w) {
             return;
         }

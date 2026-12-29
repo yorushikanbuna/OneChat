@@ -3688,7 +3688,7 @@ fn stage4_settings_manage_add_shortcuts_and_popup_safety() {
             !set_dlg.is_null() && IsWindowVisible(set_dlg) != 0
         });
         frame(set_dlg, "stage4_settings_dark");
-        let exit_lp = (((px(583) as u16) as isize) << 16) | ((px(64) as u16) as isize);
+        let exit_lp = (((px(497) as u16) as isize) << 16) | ((px(64) as u16) as isize);
         PostMessageW(set_dlg, WM_LBUTTONUP, 0, exit_lp);
         let mut confirm_dlg = null_mut();
         wait_for("exit confirm dialog", || {
@@ -4682,7 +4682,7 @@ fn compact_settings_hide_client_tray_toggle() {
         let px = |n: i32| (n * dpi + 48) / 96;
         let bounds = rect(dlg);
         assert_eq!(bounds.right - bounds.left, px(432));
-        assert_eq!(bounds.bottom - bounds.top, px(488));
+        assert_eq!(bounds.bottom - bounds.top, px(536));
 
         let toggle_lp = ((px(288) as isize) << 16) | px(380) as isize;
         for enabled in [false, true] {
@@ -4697,7 +4697,17 @@ fn compact_settings_hide_client_tray_toggle() {
                     })
             });
         }
-        let done_lp = ((px(449) as isize) << 16) | px(380) as isize;
+        let notifications_lp = ((px(384) as isize) << 16) | px(380) as isize;
+        for enabled in [true, false] {
+            send(dlg, WM_LBUTTONUP, 0, notifications_lp);
+            wait_for("desktop_notifications persisted", || {
+                fs::read(&config)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|settings| settings["desktop_notifications"].as_bool() == Some(enabled))
+            });
+        }
+        let done_lp = ((px(497) as isize) << 16) | px(380) as isize;
         send(dlg, WM_LBUTTONUP, 0, done_lp);
         wait_for("settings dialog closed", || IsWindow(dlg) == 0);
 

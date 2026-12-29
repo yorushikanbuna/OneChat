@@ -1520,6 +1520,7 @@ impl App {
     }
 
     pub(super) unsafe fn prepare_atomic_host_hide(&mut self) {
+        LAST_FG_WAS_DOCK_PAIR.store(false, Ordering::Relaxed);
         self.dock_pending_park_others = false;
         self.cancel_dock_refit();
         self.cancel_zorder_settle();
@@ -1532,6 +1533,7 @@ impl App {
     }
 
     pub(super) unsafe fn handle_host_minimized(&mut self) {
+        LAST_FG_WAS_DOCK_PAIR.store(false, Ordering::Relaxed);
         self.dock_pending_park_others = false;
         self.cancel_zorder_settle();
         self.seam.hide();
@@ -1549,6 +1551,7 @@ impl App {
 
     pub(super) unsafe fn request_host_minimize(&mut self, from_client_minimize: bool) {
         if from_client_minimize {
+            LAST_FG_WAS_DOCK_PAIR.store(false, Ordering::Relaxed);
             self.cancel_dock_refit();
             self.cancel_zorder_settle();
             self.seam.hide();
@@ -1938,7 +1941,9 @@ impl App {
         if !c.valid() || c.native_dock.as_ref().is_none_or(|d| d.parked) {
             return;
         }
+        AllowSetForegroundWindow(c.pid);
         activate_native_dock_window(c.hwnd);
+        LAST_FG_WAS_DOCK_PAIR.store(true, Ordering::Relaxed);
         self.sync_native_dock_zorder();
     }
 
@@ -2144,6 +2149,28 @@ impl App {
         }
     }
 
+    pub(super) unsafe fn handle_client_flash(&mut self, i: usize) {
+        let c = &self.clients[i];
+        let fg = GetForegroundWindow();
+        let viewing_this = self.active_id == Some(c.id)
+            && !c.parked()
+            && IsWindowVisible(self.host) != 0
+            && IsIconic(self.host) == 0
+            && (fg == self.host || self.is_active_native_dock_window(fg));
+        if viewing_this {
+            self.wake_badge_timer();
+            self.schedule_fast_badge();
+        } else {
+            let c = &mut self.clients[i];
+            if !c.flash {
+                c.flash = true;
+                c.notify();
+                self.update_badges();
+            }
+            self.sample_client_now(i);
+        }
+    }
+
     pub(super) unsafe fn native_dock_event(&mut self, event: u32, hwnd: HWND) -> bool {
         let Some(i) = self.clients.iter().position(|c| {
             c.native_dock.is_some() && (hwnd == c.hwnd || GetWindow(hwnd, GW_OWNER) == c.hwnd)
@@ -2170,13 +2197,27 @@ impl App {
             .is_some_and(|t| t.elapsed() < Duration::from_millis(400));
 
         if event == self.shell {
-            let c = &mut self.clients[i];
-            if !c.flash {
-                c.flash = true;
-                c.notify();
-                self.update_badges();
-            }
+            self.handle_client_flash(i);
             return true;
+        }
+        if matches!(event, EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS)
+            && is_active
+            && !parked
+            && host_live
+        {
+            let fg = GetForegroundWindow();
+            if fg == self.host || self.is_active_native_dock_window(fg) {
+                let c = &mut self.clients[i];
+                let changed = c.clear_transient_unread();
+                let unread = c.unread();
+                self.tray_flash.acknowledge(c.number);
+                if changed {
+                    self.update_badges();
+                }
+                if unread {
+                    self.schedule_fast_badge();
+                }
+            }
         }
         match event {
             EVENT_SYSTEM_FOREGROUND => {
@@ -2192,7 +2233,6 @@ impl App {
                     self.sync_native_dock_zorder();
                     self.schedule_zorder_settle();
                     self.wake_badge_timer();
-                    self.schedule_fast_badge();
                 }
             }
             EVENT_OBJECT_FOCUS if is_active && !parked && host_live => {
@@ -2212,6 +2252,7 @@ impl App {
                         self.update_badges();
                     }
                 }
+                self.sample_client_now(i);
             }
             EVENT_OBJECT_LOCATIONCHANGE if is_main && !parked && is_active && host_live => {
                 if self.dock_pending_park_others

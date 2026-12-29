@@ -409,9 +409,10 @@ impl App {
                 let updates = self.tray_flash.take_updates();
                 let mut changed = false;
                 for (num, active) in updates {
-                    if let Some(c) = self.clients.iter_mut().find(|c| c.number == num) {
-                        if c.set_tray_flash(active) {
-                            changed = true;
+                    if let Some(i) = self.clients.iter().position(|c| c.number == num) {
+                        changed |= self.clients[i].set_tray_flash(active);
+                        if active {
+                            self.sample_client_now(i);
                         }
                     }
                 }
@@ -430,7 +431,9 @@ impl App {
                 return None;
             }
             WM_ACTIVATE if (wp & 0xffff) as u32 != WA_INACTIVE && (wp >> 16) == 0 => {
-                if IsIconic(w) != 0 || IsWindowVisible(w) == 0 {
+                let host_visible = IsWindowVisible(w) != 0;
+                let host_iconic = IsIconic(w) != 0;
+                if !host_visible || host_iconic {
                     return None;
                 }
                 let kind = (wp & 0xffff) as u32;
@@ -439,11 +442,30 @@ impl App {
                     let parked = self.clients[idx].parked();
                     let vis = IsWindowVisible(hwnd) != 0;
                     let iconic = IsIconic(hwnd) != 0;
-                    let want_activate = kind == WA_ACTIVE
-                        && !self.modal_open
-                        && !self.keyboard_focus
-                        && !primary_mouse_down();
-                    if !parked && vis && !iconic {
+                    let dock_visible_unparked = !parked && vis && !iconic;
+                    if should_toggle_minimize_on_taskbar_activate(
+                        self.docked_bar_mode,
+                        self.modal_open,
+                        kind,
+                        host_visible,
+                        host_iconic,
+                        dock_visible_unparked
+                            && !MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null(),
+                        kind == WA_ACTIVE
+                            && is_cursor_on_taskbar_buttons()
+                            && !last_input_was_keyboard(),
+                        LAST_FG_WAS_DOCK_PAIR.load(Ordering::Relaxed),
+                        self.last_host_restore_at
+                            .is_some_and(|t| t.elapsed() < HOST_RESTORE_GUARD),
+                    ) {
+                        self.request_host_minimize(false);
+                        return None;
+                    }
+                    let want_activate = kind == WA_ACTIVE && !self.modal_open && !self.keyboard_focus;
+                    if kind == WA_CLICKACTIVE || want_activate {
+                        LAST_FG_WAS_DOCK_PAIR.store(true, Ordering::Relaxed);
+                    }
+                    if dock_visible_unparked {
                         if want_activate {
                             self.activate_active_native_dock();
                         } else {
@@ -469,6 +491,10 @@ impl App {
             }
             badge::RESULT_READY => {
                 let mut changed = false;
+                let fg = GetForegroundWindow();
+                let viewing_active = IsWindowVisible(w) != 0
+                    && IsIconic(w) == 0
+                    && (fg == w || self.is_active_native_dock_window(fg));
                 while let Ok(res) = self.badge_rx.try_recv() {
                     if let Some(c) = self.clients.iter_mut().find(|c| {
                         c.kind == res.kind
@@ -478,6 +504,16 @@ impl App {
                             && c.native_dock.is_some()
                             && c.valid()
                     }) {
+                        if res.badge == badge::Badge::None
+                            && viewing_active
+                            && self.active_id == Some(c.id)
+                            && !c.parked()
+                            && c.count == 0
+                        {
+                            changed |= c.tray_flash;
+                            c.tray_flash = false;
+                            self.tray_flash.acknowledge(c.number);
+                        }
                         let (c_changed, _) = c.set_badge(res.badge);
                         changed |= c_changed;
                     }
@@ -515,6 +551,7 @@ impl App {
             WM_SYSCOMMAND
                 if self.docked_bar_mode && (wp & 0xfff0) == SC_RESTORE as usize && IsIconic(w) != 0 =>
             {
+                self.mark_host_restored();
                 self.host_minimize_pending = false;
                 self.prewarm_iconic_native_dock();
                 return None;
@@ -567,6 +604,7 @@ impl App {
                             && (c.parked() || IsIconic(c.hwnd) != 0 || IsWindowVisible(c.hwnd) == 0)
                     });
                     if let Some(idx) = restoring_dock {
+                        self.mark_host_restored();
                         // 宿主已主动恢复，解除上一轮最小化的防回弹守卫。
                         self.control_guard = None;
                         self.sync_host_geometry_mode();
@@ -583,6 +621,7 @@ impl App {
                 }
             }
             WM_SHOWWINDOW if wp == 0 => {
+                LAST_FG_WAS_DOCK_PAIR.store(false, Ordering::Relaxed);
                 self.host_minimize_pending = false;
                 self.seam.hide();
                 self.cancel_zorder_settle();
