@@ -303,6 +303,94 @@ pub unsafe fn discover_qq_classic_count(embedded_qq_pids: &[u32]) -> usize {
     count_qq_classic_windows(&obs, embedded_qq_pids)
 }
 
+// 检查系统中是否存在未接入的同类实例（含最小化/关闭到托盘的隐藏主窗以及微信 Qt 托盘窗口进程）。
+// 仅在确认所有同类实例均已接入时，才允许使用无属主 IconGuid 回退隐藏托盘图标，避免多开时误藏未接入账号。
+pub(crate) unsafe fn has_undocked_os_instance(kind: Kind, clients: &[Client]) -> bool {
+    if clients
+        .iter()
+        .any(|c| c.kind == kind && c.valid() && !c.is_docked())
+    {
+        return true;
+    }
+    let docked_hwnds: Vec<HWND> = clients
+        .iter()
+        .filter(|c| c.kind == kind && c.is_docked() && c.valid())
+        .map(|c| c.hwnd)
+        .collect();
+    let docked_pids: Vec<u32> = clients
+        .iter()
+        .filter(|c| c.kind == kind && c.is_docked() && c.valid())
+        .map(|c| c.pid)
+        .collect();
+
+    struct Probe<'a> {
+        kind: Kind,
+        docked_hwnds: &'a [HWND],
+        docked_pids: &'a [u32],
+        found_undocked: bool,
+    }
+
+    unsafe fn check_tray_owner(w: HWND, probe: &mut Probe<'_>) -> bool {
+        if probe.kind != Kind::WeChat {
+            return false;
+        }
+        let mut cls = [0u16; 128];
+        let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32);
+        if n <= 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&cls[..n as usize]);
+        if !name.ends_with("TrayIconMessageWindowClass") {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        pid != 0 && !probe.docked_pids.contains(&pid) && identity(Kind::WeChat, w, pid).is_some()
+    }
+
+    unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
+        let probe = &mut *(data as *mut Probe<'_>);
+        if check_tray_owner(w, probe) {
+            probe.found_undocked = true;
+            return 0;
+        }
+        if classify_window_raw(w, false) != Some(WindowMatch::Client(probe.kind)) {
+            return 1;
+        }
+        if probe.docked_hwnds.contains(&w) {
+            return 1;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(w, &mut pid);
+        if identity(probe.kind, w, pid).is_some() && window_count(probe.kind, w).is_some() {
+            probe.found_undocked = true;
+            return 0;
+        }
+        1
+    }
+
+    let mut probe = Probe {
+        kind,
+        docked_hwnds: &docked_hwnds,
+        docked_pids: &docked_pids,
+        found_undocked: false,
+    };
+    EnumWindows(Some(visit), &mut probe as *mut Probe<'_> as LPARAM);
+    if probe.found_undocked {
+        return true;
+    }
+    if kind == Kind::WeChat {
+        let mut msg_win = FindWindowExW(HWND_MESSAGE, null_mut(), null(), null());
+        while !msg_win.is_null() {
+            if check_tray_owner(msg_win, &mut probe) {
+                return true;
+            }
+            msg_win = FindWindowExW(HWND_MESSAGE, msg_win, null(), null());
+        }
+    }
+    false
+}
+
 pub unsafe fn discover() -> Vec<Client> {
     unsafe extern "system" fn visit(w: HWND, data: LPARAM) -> i32 {
         if let Some(kind) = window_kind(w) {

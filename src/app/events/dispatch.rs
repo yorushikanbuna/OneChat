@@ -254,6 +254,14 @@ impl App {
                 }
                 return Some(0);
             }
+            WM_MOUSEACTIVATE => {
+                if self.docked_bar_mode && !self.modal_open && (lp & 0xffff) as u32 == HTCLIENT {
+                    // 停靠模式下点击页签或顶栏控件时保持聊天窗在顶栏之上，
+                    // 避免宿主临时抢升为前台并向聊天窗标题栏投射向下 DWM 阴影。
+                    return Some(MA_NOACTIVATE as isize);
+                }
+                return None;
+            }
             WM_LBUTTONDOWN => {
                 self.keyboard_focus = false;
                 self.hover_card.hide();
@@ -722,7 +730,11 @@ impl App {
                 self.save_window_rect();
                 self.layout();
                 self.sync_parked_native_dock_sizes();
-                self.sync_native_dock_zorder();
+                if self.docked_bar_mode && !self.modal_open && GetForegroundWindow() == w {
+                    self.activate_active_native_dock();
+                } else {
+                    self.sync_native_dock_zorder();
+                }
                 if self.docked_bar_mode {
                     desktop::invalidate_host_iconic_thumbnail(w);
                 }

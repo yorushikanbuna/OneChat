@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub use avatar::Avatar;
 pub(crate) use avatar::{detect_wechat_rail_avatar_rect, extract_avatar};
 pub use discover::{discover, discover_qq_classic_count, parse_account_name};
+pub(crate) use discover::has_undocked_os_instance;
 pub(crate) use ocr::parse_wechat_ocr_row;
 pub use uia::account_worker;
 pub(crate) use uia::{format_qq_preview_parts, parse_wechat_cell_preview};

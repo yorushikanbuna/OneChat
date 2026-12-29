@@ -707,6 +707,7 @@ unsafe fn reg_string(parent: HKEY, subkey: *const u16, value: *const u16) -> Opt
 #[derive(Default)]
 struct TrayRegistryIds {
     wechat_guids: Vec<GUID>,
+    wechat_uids: Vec<u32>,
     qq_uids: Vec<u32>,
     wecom_guids: Vec<GUID>,
 }
@@ -720,6 +721,17 @@ fn push_unique_guid(list: &mut Vec<GUID>, guid: GUID) {
     }) {
         list.push(guid);
     }
+}
+
+fn guid_fallback_allowed(
+    all_os_instances_docked: bool,
+    live_guid_count: usize,
+    remaining_docked_needing_guid: usize,
+) -> bool {
+    all_os_instances_docked
+        && remaining_docked_needing_guid > 0
+        && live_guid_count > 0
+        && live_guid_count <= remaining_docked_needing_guid
 }
 
 // 分开读取微信、企业微信的 IconGuid 和 QQ 的 UID，不能按托盘排列顺序混用。
@@ -775,6 +787,20 @@ unsafe fn tray_ids() -> TrayRegistryIds {
             }
         }
         if Kind::WeChat.matches_path(path) {
+            let mut uid = 0u32;
+            if RegGetValueW(
+                root,
+                name.as_ptr(),
+                w!("UID"),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut uid as *mut u32).cast(),
+                &mut 4,
+            ) == 0
+                && !ids.wechat_uids.contains(&uid)
+            {
+                ids.wechat_uids.push(uid);
+            }
             if let Some(guid) =
                 reg_string(root, name.as_ptr(), w!("IconGuid")).and_then(|s| parse_guid(&s))
             {
@@ -971,9 +997,11 @@ unsafe fn wechat_tray_rects_snap(clients: &[TrayClient], guids: &[GUID]) -> Vec<
             guid_rects.push(rect);
         }
     }
-    guid_rects.sort_by_key(|r| (r.left, r.top));
-    for (num, rect) in unmatched.into_iter().zip(guid_rects) {
-        assigned.push((num, rect));
+    if guid_rects.len() == unmatched.len() {
+        guid_rects.sort_by_key(|r| (r.left, r.top));
+        for (num, rect) in unmatched.into_iter().zip(guid_rects) {
+            assigned.push((num, rect));
+        }
     }
     assigned
 }
@@ -1061,64 +1089,104 @@ unsafe fn is_tray_icon_visible(target: TrayIconTarget) -> bool {
     tray_icon_rect(target).is_some()
 }
 
-unsafe fn find_wechat_uid_target(w: HWND, taken: &[TrayIconTarget]) -> Option<TrayIconTarget> {
+unsafe fn find_wechat_uid_target(
+    w: HWND,
+    wechat_uids: &[u32],
+    taken: &[TrayIconTarget],
+) -> Option<TrayIconTarget> {
     let mut pid = 0u32;
     let thread = GetWindowThreadProcessId(w, &mut pid);
     if thread == 0 {
         return None;
     }
-    unsafe extern "system" fn visit_thread(hwnd: HWND, data: LPARAM) -> i32 {
-        let (taken, result) = &mut *(data as *mut (&[TrayIconTarget], Option<TrayIconTarget>));
-        if !class(hwnd).ends_with("TrayIconMessageWindowClass") {
-            return 1;
+    let mut candidates = Vec::with_capacity(wechat_uids.len() + 17);
+    for &u in wechat_uids {
+        if !candidates.contains(&u) {
+            candidates.push(u);
         }
-        for uid in [0u32, 1] {
+    }
+    for u in 0u32..=16 {
+        if !candidates.contains(&u) {
+            candidates.push(u);
+        }
+    }
+
+    unsafe fn match_tray_window(
+        hwnd: HWND,
+        candidates: &[u32],
+        taken: &[TrayIconTarget],
+    ) -> Option<TrayIconTarget> {
+        if !class(hwnd).ends_with("TrayIconMessageWindowClass") {
+            return None;
+        }
+        for &uid in candidates {
             let target = TrayIconTarget::Uid {
                 hwnd: hwnd as usize,
                 uid,
             };
             if !taken.contains(&target) && is_tray_icon_visible(target) {
-                *result = Some(target);
-                return 0;
+                return Some(target);
             }
+        }
+        None
+    }
+
+    struct Search<'a> {
+        target_pid: u32,
+        candidates: &'a [u32],
+        taken: &'a [TrayIconTarget],
+        result: Option<TrayIconTarget>,
+    }
+
+    unsafe extern "system" fn visit_thread(hwnd: HWND, data: LPARAM) -> i32 {
+        let s = &mut *(data as *mut Search<'_>);
+        if let Some(target) = match_tray_window(hwnd, s.candidates, s.taken) {
+            s.result = Some(target);
+            return 0;
         }
         1
     }
-    let mut found: (&[TrayIconTarget], Option<TrayIconTarget>) = (taken, None);
-    EnumThreadWindows(
-        thread,
-        Some(visit_thread),
-        &mut found as *mut (&[TrayIconTarget], Option<TrayIconTarget>) as _,
-    );
-    if found.1.is_some() {
-        return found.1;
+    let mut search = Search {
+        target_pid: pid,
+        candidates: &candidates,
+        taken,
+        result: None,
+    };
+    EnumThreadWindows(thread, Some(visit_thread), &mut search as *mut Search<'_> as _);
+    if search.result.is_some() {
+        return search.result;
     }
+
     unsafe extern "system" fn visit_proc(hwnd: HWND, data: LPARAM) -> i32 {
-        let (target_pid, taken, result) =
-            &mut *(data as *mut (u32, &[TrayIconTarget], Option<TrayIconTarget>));
+        let s = &mut *(data as *mut Search<'_>);
         let mut wpid = 0;
         GetWindowThreadProcessId(hwnd, &mut wpid);
-        if wpid != *target_pid || !class(hwnd).ends_with("TrayIconMessageWindowClass") {
+        if wpid != s.target_pid {
             return 1;
         }
-        for uid in [0u32, 1] {
-            let target = TrayIconTarget::Uid {
-                hwnd: hwnd as usize,
-                uid,
-            };
-            if !taken.contains(&target) && is_tray_icon_visible(target) {
-                *result = Some(target);
-                return 0;
-            }
+        if let Some(target) = match_tray_window(hwnd, s.candidates, s.taken) {
+            s.result = Some(target);
+            return 0;
         }
         1
     }
-    let mut found_proc: (u32, &[TrayIconTarget], Option<TrayIconTarget>) = (pid, taken, None);
-    EnumWindows(
-        Some(visit_proc),
-        &mut found_proc as *mut (u32, &[TrayIconTarget], Option<TrayIconTarget>) as _,
-    );
-    found_proc.2
+    EnumWindows(Some(visit_proc), &mut search as *mut Search<'_> as _);
+    if search.result.is_some() {
+        return search.result;
+    }
+
+    let mut msg_win = FindWindowExW(HWND_MESSAGE, null_mut(), null(), null());
+    while !msg_win.is_null() {
+        let mut wpid = 0;
+        GetWindowThreadProcessId(msg_win, &mut wpid);
+        if wpid == pid {
+            if let Some(target) = match_tray_window(msg_win, &candidates, taken) {
+                return Some(target);
+            }
+        }
+        msg_win = FindWindowExW(HWND_MESSAGE, msg_win, null(), null());
+    }
+    None
 }
 
 unsafe fn qq_thread_all_embedded(owner_thread: u32, clients: &[Client]) -> bool {
@@ -1356,7 +1424,27 @@ impl NativeTrayHider {
             self.restore_all();
             return;
         }
-        // Pass 1：恢复已弹出、失效、收至原生托盘或与未接入/经典模式 QQ 共享托盘线程的图标。
+        // Pass 1：恢复已弹出、失效、收至原生托盘、与未接入/经典模式 QQ 共享托盘线程，
+        // 或因新出现未接入同类实例而不再满足全量安全条件的无属主 IconGuid 图标。
+        let has_wechat_guid = self.hidden.iter().any(|&(cid, t)| {
+            matches!(t, TrayIconTarget::Guid(_))
+                && clients.iter().any(|c| c.id == cid && c.kind == Kind::WeChat)
+        });
+        let has_wecom_guid = self.hidden.iter().any(|&(cid, t)| {
+            matches!(t, TrayIconTarget::Guid(_))
+                && clients.iter().any(|c| c.id == cid && c.kind == Kind::WeCom)
+        });
+        let wechat_all_os_docked = if has_wechat_guid {
+            Some(!client::has_undocked_os_instance(Kind::WeChat, clients))
+        } else {
+            None
+        };
+        let wecom_all_os_docked = if has_wecom_guid {
+            Some(!client::has_undocked_os_instance(Kind::WeCom, clients))
+        } else {
+            None
+        };
+
         let mut kept = Vec::with_capacity(self.hidden.len());
         let mut dropped = Vec::new();
         for (cid, target) in self.hidden.drain(..) {
@@ -1368,6 +1456,13 @@ impl NativeTrayHider {
                 && clients.iter().find(|c| c.id == cid).is_some_and(|c| {
                     if !c.is_docked() || !c.valid() {
                         return false;
+                    }
+                    if matches!(target, TrayIconTarget::Guid(_)) {
+                        match c.kind {
+                            Kind::WeChat if wechat_all_os_docked == Some(false) => return false,
+                            Kind::WeCom if wecom_all_os_docked == Some(false) => return false,
+                            _ => {}
+                        }
                     }
                     if c.kind == Kind::Qq {
                         if qq_classic_count > 0 {
@@ -1420,15 +1515,8 @@ impl NativeTrayHider {
             self.cached_ids = tray_ids();
             self.ids_at = Some(Instant::now());
         }
-        let all_wechat_embedded = clients
-            .iter()
-            .filter(|c| c.kind == Kind::WeChat && c.valid())
-            .all(Client::is_docked);
-        let all_wecom_embedded = clients
-            .iter()
-            .filter(|c| c.kind == Kind::WeCom && c.valid())
-            .all(Client::is_docked);
 
+        // Pass 3a：优先绑定精确归属进程/窗口句柄的 uID 图标（微信 4.x 与 QQ），多开部分接入也绝不误伤其他实例。
         for c in clients {
             if !c.is_docked()
                 || !c.valid()
@@ -1438,33 +1526,9 @@ impl NativeTrayHider {
             }
             let taken: Vec<TrayIconTarget> = self.hidden.iter().map(|&(_, t)| t).collect();
             let target = match c.kind {
-                Kind::WeCom => {
-                    if !all_wecom_embedded {
-                        None
-                    } else {
-                        self.cached_ids.wecom_guids.iter().find_map(|&g| {
-                            let cand = TrayIconTarget::Guid(g);
-                            if taken.contains(&cand) {
-                                return None;
-                            }
-                            let r = tray_icon_rect(cand)?;
-                            ((r.right - r.left) <= 96 && (r.bottom - r.top) <= 96).then_some(cand)
-                        })
-                    }
+                Kind::WeChat => {
+                    find_wechat_uid_target(c.hwnd, &self.cached_ids.wechat_uids, &taken)
                 }
-                Kind::WeChat => find_wechat_uid_target(c.hwnd, &taken).or_else(|| {
-                    if !all_wechat_embedded {
-                        return None;
-                    }
-                    self.cached_ids.wechat_guids.iter().find_map(|&g| {
-                        let cand = TrayIconTarget::Guid(g);
-                        if taken.contains(&cand) {
-                            return None;
-                        }
-                        let r = tray_icon_rect(cand)?;
-                        ((r.right - r.left) <= 96 && (r.bottom - r.top) <= 96).then_some(cand)
-                    })
-                }),
                 Kind::Qq => {
                     if qq_classic_count > 0 {
                         None
@@ -1472,11 +1536,65 @@ impl NativeTrayHider {
                         find_qq_uid_target(c, clients, &self.cached_ids.qq_uids, &self.hidden)
                     }
                 }
+                Kind::WeCom => None,
             };
             if let Some(target) = target {
                 let already_hidden = self.hidden.iter().any(|&(_, t)| t == target);
                 if already_hidden || set_managed_tray_icon_hidden(target, true) {
                     self.hidden.push((c.id, target));
+                }
+            }
+        }
+
+        // Pass 3b：仅在系统中所有同类实例（含隐藏/托盘态）均已接入，且存活 IconGuid 数不超过待匹配接入数时，
+        // 才按 IconGuid 隐藏，彻底杜绝多开部分接入时错藏未接入账号的托盘图标。
+        for kind in [Kind::WeChat, Kind::WeCom] {
+            let pending_ids: Vec<u64> = clients
+                .iter()
+                .filter(|c| {
+                    c.kind == kind
+                        && c.is_docked()
+                        && c.valid()
+                        && !self.hidden.iter().any(|&(id, _)| id == c.id)
+                })
+                .map(|c| c.id)
+                .collect();
+            if pending_ids.is_empty() {
+                continue;
+            }
+            let all_os_docked = match kind {
+                Kind::WeChat => wechat_all_os_docked
+                    .unwrap_or_else(|| !client::has_undocked_os_instance(Kind::WeChat, clients)),
+                Kind::WeCom => wecom_all_os_docked
+                    .unwrap_or_else(|| !client::has_undocked_os_instance(Kind::WeCom, clients)),
+                Kind::Qq => false,
+            };
+            if !all_os_docked {
+                continue;
+            }
+            let taken: Vec<TrayIconTarget> = self.hidden.iter().map(|&(_, t)| t).collect();
+            let guids = match kind {
+                Kind::WeChat => &self.cached_ids.wechat_guids,
+                Kind::WeCom => &self.cached_ids.wecom_guids,
+                Kind::Qq => continue,
+            };
+            let live_guids: Vec<TrayIconTarget> = guids
+                .iter()
+                .filter_map(|&g| {
+                    let cand = TrayIconTarget::Guid(g);
+                    if taken.contains(&cand) {
+                        return None;
+                    }
+                    let r = tray_icon_rect(cand)?;
+                    ((r.right - r.left) <= 96 && (r.bottom - r.top) <= 96).then_some(cand)
+                })
+                .collect();
+            if !guid_fallback_allowed(all_os_docked, live_guids.len(), pending_ids.len()) {
+                continue;
+            }
+            for (cid, target) in pending_ids.into_iter().zip(live_guids) {
+                if set_managed_tray_icon_hidden(target, true) {
+                    self.hidden.push((cid, target));
                 }
             }
         }
@@ -2401,4 +2519,12 @@ fn wecom_tray_registry_path_and_guid_dedup() {
     push_unique_guid(&mut guids, g1);
     push_unique_guid(&mut guids, g2);
     assert_eq!(guids.len(), 2);
+
+    // 3 开微信仅接入 2 个或存活 GUID 超过待匹配接入数时，禁止按无属主 IconGuid 猜测隐藏。
+    assert!(!guid_fallback_allowed(false, 2, 2));
+    assert!(!guid_fallback_allowed(true, 3, 2));
+    assert!(!guid_fallback_allowed(true, 0, 2));
+    assert!(!guid_fallback_allowed(true, 1, 0));
+    assert!(guid_fallback_allowed(true, 2, 2));
+    assert!(guid_fallback_allowed(true, 1, 2));
 }
